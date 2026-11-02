@@ -10,6 +10,8 @@ Usage:
   torcular write <in> <out>             write a PDF (M3)
   torcular overlay <in> <out> --text T [--page N --x X --y Y --size S --font FONT.ttf]
                                         append a text overlay (M3/M4)
+  torcular translate <in> <out> --map MAP.json [--font FONT.ttf]
+                                        line-map translation overlay (M4)
   torcular --help
 
 `info`, `layout dump`, `render` and `write` are wired.  Text rendering is
@@ -46,6 +48,13 @@ fn main() -> ExitCode {
             },
             _ => {
                 eprintln!("usage: torcular layout dump <file> [page]");
+                ExitCode::from(2)
+            }
+        },
+        Some("translate") => match (args.get(1), args.get(2)) {
+            (Some(input), Some(output)) => translate_pdf(input, output, &args),
+            _ => {
+                eprintln!("usage: torcular translate <in> <out> --map MAP.json [--font FONT.ttf]");
                 ExitCode::from(2)
             }
         },
@@ -222,6 +231,142 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
+fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
+    let map_path = match flag_value(args, "--map") {
+        Some(path) => path,
+        None => {
+            eprintln!("torcular translate: missing --map");
+            return ExitCode::from(2);
+        }
+    };
+    let map: std::collections::BTreeMap<String, String> = match std::fs::read_to_string(map_path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+    {
+        Some(map) => map,
+        None => {
+            eprintln!("torcular translate: {map_path}: expected a JSON object");
+            return ExitCode::from(1);
+        }
+    };
+    let bytes = match std::fs::read(input) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("torcular translate: {input}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let document = match file.document() {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("torcular translate: {input}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let info = match torcular_content::document_info(&document) {
+        Ok(info) => info,
+        Err(err) => {
+            eprintln!("torcular translate: {input}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let font_data = flag_value(args, "--font").and_then(|path| std::fs::read(path).ok());
+    let mut overlay = Vec::new();
+    for page in &info.pages {
+        let mut interpreter = torcular_content::Interpreter::for_page(
+            &document,
+            page.object_id,
+            page.index,
+            page.page_box.clone(),
+        );
+        if interpreter.run_page(&document, page.object_id).is_err() {
+            continue;
+        }
+        let layout = interpreter.finish();
+        for block in &layout.blocks {
+            for line in &block.lines {
+                let source: String = line
+                    .runs
+                    .iter()
+                    .map(|run| run.text.as_str())
+                    .collect::<String>()
+                    .trim()
+                    .to_string();
+                let Some(target) = map.get(&source) else {
+                    continue;
+                };
+                let Some(first) = line.runs.first() else {
+                    continue;
+                };
+                let mut size = first.font_size as f32 / 1_000_000.0;
+                if size <= 0.0 {
+                    continue;
+                }
+                if let Some(font_data) = &font_data {
+                    if let Some(width) =
+                        torcular_write::measure_text_width(font_data, target, f64::from(size))
+                    {
+                        let source_width = line.bbox.width() as f64 / 1_000_000.0;
+                        if width > source_width && source_width > 0.0 {
+                            size = (f64::from(size) * source_width / width) as f32;
+                        }
+                    }
+                }
+                overlay.push(torcular_write::OverlayText {
+                    page: page.index,
+                    x: first.origin.x as f32 / 1_000_000.0,
+                    y: line.baseline as f32 / 1_000_000.0,
+                    size: size.max(5.0),
+                    text: target.clone(),
+                    cover: if args.iter().any(|arg| arg == "--bilingual") {
+                        None
+                    } else {
+                        Some([
+                            line.bbox.left as f32 / 1_000_000.0 - 0.5,
+                            line.bbox.bottom as f32 / 1_000_000.0 - 0.5,
+                            line.bbox.width() as f32 / 1_000_000.0 + 1.0,
+                            line.bbox.height() as f32 / 1_000_000.0 + 1.0,
+                        ])
+                    },
+                });
+            }
+        }
+    }
+
+    let result = if let Some(font_path) = flag_value(args, "--font") {
+        match std::fs::read(font_path) {
+            Ok(font_data) => torcular_write::PdfWriter::append_text_overlay_with_font(
+                &file, &overlay, &font_data,
+            ),
+            Err(err) => {
+                eprintln!("torcular translate: {font_path}: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        torcular_write::PdfWriter::append_text_overlay(&file, &overlay)
+    };
+    let written = match result {
+        Ok(written) => written,
+        Err(err) => {
+            eprintln!("torcular translate: {input}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(err) = std::fs::write(output, &written) {
+        eprintln!("torcular translate: {output}: {err}");
+        return ExitCode::from(1);
+    }
+    println!(
+        "wrote {output} ({} bytes, {} translated lines)",
+        written.len(),
+        overlay.len()
+    );
+    ExitCode::SUCCESS
+}
+
 fn overlay_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     let text = match flag_value(args, "--text") {
         Some(text) => text,
@@ -257,6 +402,7 @@ fn overlay_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         y,
         size,
         text: text.to_string(),
+        cover: None,
     }];
     let result = if let Some(font_path) = flag_value(args, "--font") {
         match std::fs::read(font_path) {
