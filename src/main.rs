@@ -11,11 +11,10 @@ Usage:
   torcular overlay <in> <out> --text T [--page N --x X --y Y --size S --font FONT.ttf]
                                         append a text overlay (M3/M4)
   torcular translate <in> <out> --map MAP.json [--font FONT.ttf]
-                                        line-map translation overlay (M4)
+                     [--reflow] [--bilingual]   translation overlay (M4)
   torcular --help
 
-`info`, `layout dump`, `render` and `write` are wired.  Text rendering is
-currently a layout-box placeholder; paths and colours are real.
+`info`, `layout dump`, `render`, `write`, `overlay` and `translate` are wired.
 ";
 
 fn main() -> ExitCode {
@@ -273,6 +272,8 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     };
 
     let font_data = flag_value(args, "--font").and_then(|path| std::fs::read(path).ok());
+    let reflow = args.iter().any(|arg| arg == "--reflow");
+    let bilingual = args.iter().any(|arg| arg == "--bilingual");
     let mut overlay = Vec::new();
     let mut placements: Vec<serde_json::Value> = Vec::new();
     for page in &info.pages {
@@ -286,101 +287,179 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
             continue;
         }
         let layout = interpreter.finish();
-        for block in &layout.blocks {
-            for line in &block.lines {
-                let source: String = line
-                    .runs
+        if reflow {
+            for block in &layout.blocks {
+                let sources: Vec<String> = block
+                    .lines
                     .iter()
-                    .map(|run| run.text.as_str())
-                    .collect::<String>()
-                    .trim()
-                    .to_string();
-                let Some(target) = map.get(&source) else {
+                    .map(line_text)
+                    .filter(|text| !text.is_empty())
+                    .collect();
+                if sources.is_empty() {
+                    continue;
+                }
+                let block_source = sources.join(" ");
+                let target = map.get(&block_source).cloned().or_else(|| {
+                    let joined = sources
+                        .iter()
+                        .filter_map(|source| map.get(source))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    (!joined.is_empty()).then_some(joined)
+                });
+                let Some(target) = target else {
                     continue;
                 };
-                let Some(first) = line.runs.first() else {
+                let first = &block.lines[0];
+                let Some(first_run) = first.runs.first() else {
                     continue;
                 };
-                let mut size = first.font_size as f32 / 1_000_000.0;
-                if size <= 0.0 {
+                let base_size = first_run.font_size as f32 / 1_000_000.0;
+                if base_size <= 0.0 {
                     continue;
                 }
-                let original_size = size;
-                let source_width = line.bbox.width() as f64 / 1_000_000.0;
-                let mut target_width = f64::from(size) * target.chars().count() as f64 * 0.5;
-                if let Some(font_data) = &font_data {
-                    if let Some(width) =
-                        torcular_write::measure_text_width(font_data, target, f64::from(size))
-                    {
-                        target_width = width;
-                        if width > source_width && source_width > 0.0 {
-                            size = (f64::from(size) * source_width / width) as f32;
-                        }
-                    }
+                let width = block.bbox.width() as f64 / 1_000_000.0;
+                let height = block.bbox.height() as f64 / 1_000_000.0;
+                let mut size = base_size;
+                let mut lines = wrap_text(font_data.as_deref(), &target, size, width);
+                let mut line_height = f64::from(size) * 1.2;
+                while !lines.is_empty() && lines.len() as f64 * line_height > height && size > 5.0 {
+                    size *= 0.9;
+                    line_height = f64::from(size) * 1.2;
+                    lines = wrap_text(font_data.as_deref(), &target, size, width);
                 }
-                let target_box = [
-                    first.origin.x as f32 / 1_000_000.0,
-                    line.baseline as f32 / 1_000_000.0 - size * 0.25,
-                    first.origin.x as f32 / 1_000_000.0 + target_width as f32,
-                    line.baseline as f32 / 1_000_000.0 + size * 0.95,
-                ];
-                let mut collisions = 0;
-                for other_block in &layout.blocks {
-                    for other_line in &other_block.lines {
-                        let other_box = [
-                            other_line.bbox.left as f32 / 1_000_000.0,
-                            other_line.bbox.bottom as f32 / 1_000_000.0,
-                            other_line.bbox.right as f32 / 1_000_000.0,
-                            other_line.bbox.top as f32 / 1_000_000.0,
-                        ];
-                        if other_box
-                            == [
-                                line.bbox.left as f32 / 1_000_000.0,
-                                line.bbox.bottom as f32 / 1_000_000.0,
-                                line.bbox.right as f32 / 1_000_000.0,
-                                line.bbox.top as f32 / 1_000_000.0,
-                            ]
-                        {
-                            continue;
-                        }
-                        if overlap_area(target_box, other_box) > 1.0 {
-                            collisions += 1;
-                        }
-                    }
-                }
-                let overflow = if source_width > 0.0 {
-                    ((target_width - source_width).max(0.0) / source_width) as f32
+                let cover = if bilingual {
+                    None
                 } else {
-                    0.0
+                    Some([
+                        block.bbox.left as f32 / 1_000_000.0,
+                        block.bbox.bottom as f32 / 1_000_000.0,
+                        block.bbox.width() as f32 / 1_000_000.0,
+                        block.bbox.height() as f32 / 1_000_000.0,
+                    ])
                 };
+                let start_y = first.baseline as f64 / 1_000_000.0;
+                for (index, line) in lines.iter().enumerate() {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    overlay.push(torcular_write::OverlayText {
+                        page: page.index,
+                        x: first_run.origin.x as f32 / 1_000_000.0,
+                        y: (start_y - index as f64 * line_height) as f32,
+                        size,
+                        text: line.clone(),
+                        cover: if index == 0 { cover } else { None },
+                    });
+                }
                 placements.push(serde_json::json!({
                     "page": page.index,
-                    "source": source,
+                    "source": block_source,
                     "target": target,
-                    "source_width": source_width as f32,
-                    "target_width": target_width as f32,
+                    "mode": "reflow",
+                    "lines": lines.len(),
                     "font_size": size,
-                    "scale": if original_size > 0.0 { size / original_size } else { 1.0 },
-                    "overflow": overflow,
-                    "collisions": collisions,
+                    "scale": size / base_size,
                 }));
-                overlay.push(torcular_write::OverlayText {
-                    page: page.index,
-                    x: first.origin.x as f32 / 1_000_000.0,
-                    y: line.baseline as f32 / 1_000_000.0,
-                    size: size.max(5.0),
-                    text: target.clone(),
-                    cover: if args.iter().any(|arg| arg == "--bilingual") {
-                        None
+            }
+        } else {
+            for block in &layout.blocks {
+                for line in &block.lines {
+                    let source: String = line
+                        .runs
+                        .iter()
+                        .map(|run| run.text.as_str())
+                        .collect::<String>()
+                        .trim()
+                        .to_string();
+                    let Some(target) = map.get(&source) else {
+                        continue;
+                    };
+                    let Some(first) = line.runs.first() else {
+                        continue;
+                    };
+                    let mut size = first.font_size as f32 / 1_000_000.0;
+                    if size <= 0.0 {
+                        continue;
+                    }
+                    let original_size = size;
+                    let source_width = line.bbox.width() as f64 / 1_000_000.0;
+                    let mut target_width = f64::from(size) * target.chars().count() as f64 * 0.5;
+                    if let Some(font_data) = &font_data {
+                        if let Some(width) =
+                            torcular_write::measure_text_width(font_data, target, f64::from(size))
+                        {
+                            target_width = width;
+                            if width > source_width && source_width > 0.0 {
+                                size = (f64::from(size) * source_width / width) as f32;
+                            }
+                        }
+                    }
+                    let target_box = [
+                        first.origin.x as f32 / 1_000_000.0,
+                        line.baseline as f32 / 1_000_000.0 - size * 0.25,
+                        first.origin.x as f32 / 1_000_000.0 + target_width as f32,
+                        line.baseline as f32 / 1_000_000.0 + size * 0.95,
+                    ];
+                    let mut collisions = 0;
+                    for other_block in &layout.blocks {
+                        for other_line in &other_block.lines {
+                            let other_box = [
+                                other_line.bbox.left as f32 / 1_000_000.0,
+                                other_line.bbox.bottom as f32 / 1_000_000.0,
+                                other_line.bbox.right as f32 / 1_000_000.0,
+                                other_line.bbox.top as f32 / 1_000_000.0,
+                            ];
+                            if other_box
+                                == [
+                                    line.bbox.left as f32 / 1_000_000.0,
+                                    line.bbox.bottom as f32 / 1_000_000.0,
+                                    line.bbox.right as f32 / 1_000_000.0,
+                                    line.bbox.top as f32 / 1_000_000.0,
+                                ]
+                            {
+                                continue;
+                            }
+                            if overlap_area(target_box, other_box) > 1.0 {
+                                collisions += 1;
+                            }
+                        }
+                    }
+                    let overflow = if source_width > 0.0 {
+                        ((target_width - source_width).max(0.0) / source_width) as f32
                     } else {
-                        Some([
-                            line.bbox.left as f32 / 1_000_000.0 - 0.5,
-                            line.bbox.bottom as f32 / 1_000_000.0 - 0.5,
-                            line.bbox.width() as f32 / 1_000_000.0 + 1.0,
-                            line.bbox.height() as f32 / 1_000_000.0 + 1.0,
-                        ])
-                    },
-                });
+                        0.0
+                    };
+                    placements.push(serde_json::json!({
+                        "page": page.index,
+                        "source": source,
+                        "target": target,
+                        "source_width": source_width as f32,
+                        "target_width": target_width as f32,
+                        "font_size": size,
+                        "scale": if original_size > 0.0 { size / original_size } else { 1.0 },
+                        "overflow": overflow,
+                        "collisions": collisions,
+                    }));
+                    overlay.push(torcular_write::OverlayText {
+                        page: page.index,
+                        x: first.origin.x as f32 / 1_000_000.0,
+                        y: line.baseline as f32 / 1_000_000.0,
+                        size: size.max(5.0),
+                        text: target.clone(),
+                        cover: if args.iter().any(|arg| arg == "--bilingual") {
+                            None
+                        } else {
+                            Some([
+                                line.bbox.left as f32 / 1_000_000.0 - 0.5,
+                                line.bbox.bottom as f32 / 1_000_000.0 - 0.5,
+                                line.bbox.width() as f32 / 1_000_000.0 + 1.0,
+                                line.bbox.height() as f32 / 1_000_000.0 + 1.0,
+                            ])
+                        },
+                    });
+                }
             }
         }
     }
@@ -435,6 +514,75 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+fn line_text(line: &torcular_layout::Line) -> String {
+    line.runs
+        .iter()
+        .map(|run| run.text.as_str())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF
+    )
+}
+
+fn wrap_text(font_data: Option<&[u8]>, text: &str, size: f32, max_width: f64) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut word = String::new();
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !word.is_empty() {
+                tokens.push(std::mem::take(&mut word));
+            }
+        } else if is_cjk(ch) {
+            if !word.is_empty() {
+                tokens.push(std::mem::take(&mut word));
+            }
+            tokens.push(ch.to_string());
+        } else {
+            word.push(ch);
+        }
+    }
+    if !word.is_empty() {
+        tokens.push(word);
+    }
+
+    let width_of = |value: &str| {
+        font_data
+            .and_then(|data| torcular_write::measure_text_width(data, value, f64::from(size)))
+            .unwrap_or_else(|| value.chars().count() as f64 * f64::from(size) * 0.5)
+    };
+
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for token in tokens {
+        let separator = if current.is_empty()
+            || token.chars().next().is_some_and(is_cjk)
+            || current.chars().last().is_some_and(is_cjk)
+        {
+            ""
+        } else {
+            " "
+        };
+        let candidate = format!("{current}{separator}{token}");
+        if !current.is_empty() && width_of(&candidate) > max_width {
+            lines.push(current);
+            current = token;
+        } else {
+            current = candidate;
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
 }
 
 fn overlap_area(a: [f32; 4], b: [f32; 4]) -> f32 {
