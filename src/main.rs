@@ -10,8 +10,8 @@ Usage:
   torcular write <in> <out>             write a PDF (M3)
   torcular --help
 
-`info` and `layout dump` are wired; `render` and `write` print a placeholder
-until their milestone lands.
+`info`, `layout dump` and `write` are wired; `render` prints a placeholder
+until its milestone lands.
 ";
 
 fn main() -> ExitCode {
@@ -47,7 +47,17 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
-        Some("render") | Some("write") => {
+        Some("write") => match (args.get(1), args.get(2)) {
+            (Some(input), Some(output)) => {
+                let full = args.iter().any(|arg| arg == "--full");
+                write_pdf(input, output, full)
+            }
+            _ => {
+                eprintln!("usage: torcular write <in> <out> [--full]");
+                ExitCode::from(2)
+            }
+        },
+        Some("render") => {
             eprintln!("torcular: this command is not implemented yet (see docs/04-roadmap.md)");
             ExitCode::from(2)
         }
@@ -113,6 +123,42 @@ fn info(path: &str) -> ExitCode {
     for diagnostic in &info.diagnostics {
         eprintln!("warning: {diagnostic}");
     }
+    ExitCode::SUCCESS
+}
+
+fn write_pdf(input: &str, output: &str, full: bool) -> ExitCode {
+    let bytes = match std::fs::read(input) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("torcular write: {input}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let options = torcular_write::WriteOptions {
+        mode: if full {
+            torcular_write::WriteMode::Full
+        } else {
+            torcular_write::WriteMode::Incremental
+        },
+        ..torcular_write::WriteOptions::default()
+    };
+    let written = match torcular_write::PdfWriter.write(&file, &options) {
+        Ok(written) => written,
+        Err(err) => {
+            eprintln!("torcular write: {input}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(err) = std::fs::write(output, &written) {
+        eprintln!("torcular write: {output}: {err}");
+        return ExitCode::from(1);
+    }
+    println!(
+        "wrote {output} ({} bytes, {:?})",
+        written.len(),
+        options.mode
+    );
     ExitCode::SUCCESS
 }
 

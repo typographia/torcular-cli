@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 torcular-syntax = { path = "../torcular-syntax" }
 torcular-content = { path = "../torcular-content" }
+torcular-write = { path = "../torcular-write" }
 serde_json.workspace = true
 
 [lints]
