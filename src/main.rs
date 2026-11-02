@@ -49,17 +49,54 @@ fn info(path: &str) -> ExitCode {
         }
     };
     let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    match file.version {
-        Some(version) => {
-            println!("file:    {path}");
-            println!("version: PDF {}.{}", version.major, version.minor);
-            println!("bytes:   {}", file.len());
-            println!("pages:   not parsed yet (M0)");
-            ExitCode::SUCCESS
+    let Some(version) = file.version else {
+        eprintln!("torcular info: {path}: no %PDF- header");
+        return ExitCode::from(1);
+    };
+
+    let document = match file.document() {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("torcular info: {path}: parse failed: {err}");
+            return ExitCode::from(1);
         }
-        None => {
-            eprintln!("torcular info: {path}: no %PDF- header");
-            ExitCode::from(1)
+    };
+    let info = match torcular_content::document_info(&document) {
+        Ok(info) => info,
+        Err(err) => {
+            eprintln!("torcular info: {path}: page tree: {err}");
+            return ExitCode::from(1);
         }
+    };
+
+    println!("file:    {path}");
+    println!("version: PDF {}.{}", version.major, version.minor);
+    println!("bytes:   {}", file.len());
+    println!("pages:   {}", info.pages.len());
+    for page in &info.pages {
+        let media = page.page_box.media;
+        let crop = page.page_box.crop;
+        println!(
+            "page {}: media=[{:.3} {:.3} {:.3} {:.3}] crop=[{:.3} {:.3} {:.3} {:.3}] rotate={} user_unit={:.3}",
+            page.index,
+            points(media.left),
+            points(media.bottom),
+            points(media.right),
+            points(media.top),
+            points(crop.left),
+            points(crop.bottom),
+            points(crop.right),
+            points(crop.top),
+            page.page_box.rotate,
+            points(page.page_box.user_unit_micro),
+        );
     }
+    for diagnostic in &info.diagnostics {
+        eprintln!("warning: {diagnostic}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn points(micro: i64) -> f64 {
+    micro as f64 / 1_000_000.0
 }

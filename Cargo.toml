@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 torcular-syntax = { path = "../torcular-syntax" }
+torcular-content = { path = "../torcular-content" }
 
 [lints]
 workspace = true
