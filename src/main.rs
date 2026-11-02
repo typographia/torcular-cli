@@ -8,7 +8,7 @@ Usage:
   torcular layout dump <file> [page]    dump the layout IR as JSON (M1)
   torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
   torcular write <in> <out>             write a PDF (M3)
-  torcular overlay <in> <out> --text T [--page N --x X --y Y --size S]
+  torcular overlay <in> <out> --text T [--page N --x X --y Y --size S --font FONT.ttf]
                                         append a text overlay (M3/M4)
   torcular --help
 
@@ -251,16 +251,27 @@ fn overlay_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         }
     };
     let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let written = match torcular_write::PdfWriter::append_text_overlay(
-        &file,
-        &[torcular_write::OverlayText {
-            page,
-            x,
-            y,
-            size,
-            text: text.to_string(),
-        }],
-    ) {
+    let overlay = [torcular_write::OverlayText {
+        page,
+        x,
+        y,
+        size,
+        text: text.to_string(),
+    }];
+    let result = if let Some(font_path) = flag_value(args, "--font") {
+        match std::fs::read(font_path) {
+            Ok(font_data) => torcular_write::PdfWriter::append_text_overlay_with_font(
+                &file, &overlay, &font_data,
+            ),
+            Err(err) => {
+                eprintln!("torcular overlay: {font_path}: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        torcular_write::PdfWriter::append_text_overlay(&file, &overlay)
+    };
+    let written = match result {
         Ok(written) => written,
         Err(err) => {
             eprintln!("torcular overlay: {input}: {err}");
