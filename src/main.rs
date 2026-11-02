@@ -205,7 +205,7 @@ fn render_page(path: &str, page_number: u32, dpi: f32, output: &str) -> ExitCode
         eprintln!("torcular render: {err}");
         return ExitCode::from(1);
     }
-    eprintln!("note: embedded TrueType/CFF/Type1 outlines are drawn where available; Type3 falls back to layout boxes");
+    eprintln!("note: embedded TrueType/CFF/Type1/Type3 outlines are drawn where available; unsupported glyphs fall back to layout boxes");
     println!(
         "wrote {output} ({}x{} px, {} ops)",
         pixmap.width(),
