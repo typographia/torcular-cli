@@ -6,12 +6,12 @@ torcular — a pure-Rust PDF engine
 Usage:
   torcular info <file>                 show the header, size and page count (M0)
   torcular layout dump <file> [page]    dump the layout IR as JSON (M1)
-  torcular render <file> [page]         rasterise a page (M2)
+  torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
   torcular write <in> <out>             write a PDF (M3)
   torcular --help
 
-`info`, `layout dump` and `write` are wired; `render` prints a placeholder
-until its milestone lands.
+`info`, `layout dump`, `render` and `write` are wired.  Text rendering is
+currently a layout-box placeholder; paths and colours are real.
 ";
 
 fn main() -> ExitCode {
@@ -57,10 +57,23 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
-        Some("render") => {
-            eprintln!("torcular: this command is not implemented yet (see docs/04-roadmap.md)");
-            ExitCode::from(2)
-        }
+        Some("render") => match args.get(1) {
+            Some(path) => {
+                let page = args
+                    .get(2)
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(1);
+                let dpi = flag_value(&args, "--dpi")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(144.0);
+                let output = flag_value(&args, "--out").unwrap_or("page.png");
+                render_page(path, page, dpi, output)
+            }
+            None => {
+                eprintln!("usage: torcular render <file> [page] --out page.png [--dpi 144]");
+                ExitCode::from(2)
+            }
+        },
         Some(other) => {
             eprintln!("torcular: unknown command `{other}`\n");
             print!("{USAGE}");
@@ -124,6 +137,80 @@ fn info(path: &str) -> ExitCode {
         eprintln!("warning: {diagnostic}");
     }
     ExitCode::SUCCESS
+}
+
+fn render_page(path: &str, page_number: u32, dpi: f32, output: &str) -> ExitCode {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("torcular render: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let document = match file.document() {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("torcular render: {path}: parse failed: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let info = match torcular_content::document_info(&document) {
+        Ok(info) => info,
+        Err(err) => {
+            eprintln!("torcular render: {path}: page tree: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let Some(page) = info.pages.iter().find(|page| page.index == page_number) else {
+        eprintln!(
+            "torcular render: {path}: page {page_number} not found (1..={})",
+            info.pages.len()
+        );
+        return ExitCode::from(1);
+    };
+
+    let mut interpreter = torcular_content::Interpreter::for_page(
+        &document,
+        page.object_id,
+        page.index,
+        page.page_box.clone(),
+    );
+    if let Err(err) = interpreter.run_page(&document, page.object_id) {
+        eprintln!("torcular render: {path}: {err}");
+        return ExitCode::from(1);
+    }
+    for diagnostic in interpreter.diagnostics() {
+        eprintln!("warning: {diagnostic}");
+    }
+    let (_layout, display_list) = interpreter.finish_page();
+    let viewport = torcular_render::Viewport::from_page_box(&page.page_box, dpi);
+    let pixmap = match torcular_render::render(&display_list, &viewport) {
+        Ok(pixmap) => pixmap,
+        Err(err) => {
+            eprintln!("torcular render: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(err) = torcular_render::write_png(&pixmap, std::path::Path::new(output)) {
+        eprintln!("torcular render: {err}");
+        return ExitCode::from(1);
+    }
+    eprintln!("note: text is drawn as layout boxes until embedded glyph outlines are implemented");
+    println!(
+        "wrote {output} ({}x{} px, {} ops)",
+        pixmap.width(),
+        pixmap.height(),
+        display_list.ops.len()
+    );
+    ExitCode::SUCCESS
+}
+
+fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|arg| arg == flag)
+        .and_then(|index| args.get(index + 1))
+        .map(String::as_str)
 }
 
 fn write_pdf(input: &str, output: &str, full: bool) -> ExitCode {
