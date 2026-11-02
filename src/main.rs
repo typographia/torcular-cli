@@ -8,6 +8,8 @@ Usage:
   torcular layout dump <file> [page]    dump the layout IR as JSON (M1)
   torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
   torcular write <in> <out>             write a PDF (M3)
+  torcular overlay <in> <out> --text T [--page N --x X --y Y --size S]
+                                        append a text overlay (M3/M4)
   torcular --help
 
 `info`, `layout dump`, `render` and `write` are wired.  Text rendering is
@@ -44,6 +46,13 @@ fn main() -> ExitCode {
             },
             _ => {
                 eprintln!("usage: torcular layout dump <file> [page]");
+                ExitCode::from(2)
+            }
+        },
+        Some("overlay") => match (args.get(1), args.get(2)) {
+            (Some(input), Some(output)) => overlay_pdf(input, output, &args),
+            _ => {
+                eprintln!("usage: torcular overlay <in> <out> --text TEXT [--page N --x X --y Y --size S]");
                 ExitCode::from(2)
             }
         },
@@ -211,6 +220,62 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         .position(|arg| arg == flag)
         .and_then(|index| args.get(index + 1))
         .map(String::as_str)
+}
+
+fn overlay_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
+    let text = match flag_value(args, "--text") {
+        Some(text) => text,
+        None => {
+            eprintln!("torcular overlay: missing --text");
+            return ExitCode::from(2);
+        }
+    };
+    let page = flag_value(args, "--page")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1);
+    let x = flag_value(args, "--x")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(72.0);
+    let y = flag_value(args, "--y")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(720.0);
+    let size = flag_value(args, "--size")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(12.0);
+
+    let bytes = match std::fs::read(input) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("torcular overlay: {input}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let written = match torcular_write::PdfWriter::append_text_overlay(
+        &file,
+        &[torcular_write::OverlayText {
+            page,
+            x,
+            y,
+            size,
+            text: text.to_string(),
+        }],
+    ) {
+        Ok(written) => written,
+        Err(err) => {
+            eprintln!("torcular overlay: {input}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(err) = std::fs::write(output, &written) {
+        eprintln!("torcular overlay: {output}: {err}");
+        return ExitCode::from(1);
+    }
+    println!(
+        "wrote {output} ({} bytes, text overlay on page {page})",
+        written.len()
+    );
+    ExitCode::SUCCESS
 }
 
 fn write_pdf(input: &str, output: &str, full: bool) -> ExitCode {
