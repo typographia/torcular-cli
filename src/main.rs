@@ -11,7 +11,7 @@ Usage:
   torcular overlay <in> <out> --text T [--page N --x X --y Y --size S --font FONT.ttf]
                                         append a text overlay (M3/M4)
   torcular translate <in> <out> --map MAP.json [--font FONT.ttf]
-                     [--reflow] [--bilingual]   translation overlay (M4)
+                     [--reflow] [--bilingual] [--in-place]  translation (M4)
   torcular --help
 
 `info`, `layout dump`, `render`, `write`, `overlay` and `translate` are wired.
@@ -274,7 +274,17 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     let font_data = flag_value(args, "--font").and_then(|path| std::fs::read(path).ok());
     let reflow = args.iter().any(|arg| arg == "--reflow");
     let bilingual = args.iter().any(|arg| arg == "--bilingual");
+    let in_place = args.iter().any(|arg| arg == "--in-place");
+    if in_place && reflow {
+        eprintln!("torcular translate: --in-place cannot be combined with --reflow");
+        return ExitCode::from(2);
+    }
+    if in_place && bilingual {
+        eprintln!("torcular translate: --in-place cannot be combined with --bilingual");
+        return ExitCode::from(2);
+    }
     let mut overlay = Vec::new();
+    let mut replacements = Vec::new();
     let mut placements: Vec<serde_json::Value> = Vec::new();
     for page in &info.pages {
         let mut interpreter = torcular_content::Interpreter::for_page(
@@ -433,6 +443,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                     };
                     placements.push(serde_json::json!({
                         "page": page.index,
+                        "mode": if in_place { "in-place" } else { "overlay" },
                         "source": source,
                         "target": target,
                         "source_width": source_width as f32,
@@ -442,29 +453,39 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                         "overflow": overflow,
                         "collisions": collisions,
                     }));
-                    overlay.push(torcular_write::OverlayText {
-                        page: page.index,
-                        x: first.origin.x as f32 / 1_000_000.0,
-                        y: line.baseline as f32 / 1_000_000.0,
-                        size: size.max(5.0),
-                        text: target.clone(),
-                        cover: if args.iter().any(|arg| arg == "--bilingual") {
-                            None
-                        } else {
-                            Some([
-                                line.bbox.left as f32 / 1_000_000.0 - 0.5,
-                                line.bbox.bottom as f32 / 1_000_000.0 - 0.5,
-                                line.bbox.width() as f32 / 1_000_000.0 + 1.0,
-                                line.bbox.height() as f32 / 1_000_000.0 + 1.0,
-                            ])
-                        },
-                    });
+                    if in_place {
+                        replacements.push(torcular_write::TextReplacement {
+                            page: page.index,
+                            source: source.clone(),
+                            target: target.clone(),
+                        });
+                    } else {
+                        overlay.push(torcular_write::OverlayText {
+                            page: page.index,
+                            x: first.origin.x as f32 / 1_000_000.0,
+                            y: line.baseline as f32 / 1_000_000.0,
+                            size: size.max(5.0),
+                            text: target.clone(),
+                            cover: if args.iter().any(|arg| arg == "--bilingual") {
+                                None
+                            } else {
+                                Some([
+                                    line.bbox.left as f32 / 1_000_000.0 - 0.5,
+                                    line.bbox.bottom as f32 / 1_000_000.0 - 0.5,
+                                    line.bbox.width() as f32 / 1_000_000.0 + 1.0,
+                                    line.bbox.height() as f32 / 1_000_000.0 + 1.0,
+                                ])
+                            },
+                        });
+                    }
                 }
             }
         }
     }
 
-    let result = if let Some(font_path) = flag_value(args, "--font") {
+    let result = if in_place {
+        torcular_write::PdfWriter::replace_text_in_place(&file, &replacements)
+    } else if let Some(font_path) = flag_value(args, "--font") {
         match std::fs::read(font_path) {
             Ok(font_data) => torcular_write::PdfWriter::append_text_overlay_with_font(
                 &file, &overlay, &font_data,
@@ -496,13 +517,21 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         .iter()
         .map(|item| item["collisions"].as_u64().unwrap_or(0))
         .sum();
-    println!(
-        "wrote {output} ({} bytes, {} translated lines, {} shrunken, {} collisions)",
-        written.len(),
-        overlay.len(),
-        shrunken,
-        collisions
-    );
+    if in_place {
+        println!(
+            "wrote {output} ({} bytes, {} replaced text operators, in-place)",
+            written.len(),
+            replacements.len()
+        );
+    } else {
+        println!(
+            "wrote {output} ({} bytes, {} translated lines, {} shrunken, {} collisions)",
+            written.len(),
+            overlay.len(),
+            shrunken,
+            collisions
+        );
+    }
     if let Some(path) = flag_value(args, "--report") {
         let report = serde_json::json!({
             "file": input,
