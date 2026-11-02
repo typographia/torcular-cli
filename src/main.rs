@@ -10,8 +10,8 @@ Usage:
   torcular write <in> <out>             write a PDF (M3)
   torcular --help
 
-The engine is at M0: only `info` is wired.  The other commands print a
-placeholder until their milestone lands.
+`info` and `layout dump` are wired; `render` and `write` print a placeholder
+until their milestone lands.
 ";
 
 fn main() -> ExitCode {
@@ -28,7 +28,26 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
-        Some("layout") | Some("render") | Some("write") => {
+        Some("layout") => match args.get(1).map(String::as_str) {
+            Some("dump") => match args.get(2) {
+                Some(path) => {
+                    let page = args
+                        .get(3)
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(1);
+                    layout_dump(path, page)
+                }
+                None => {
+                    eprintln!("torcular layout dump: missing file");
+                    ExitCode::from(2)
+                }
+            },
+            _ => {
+                eprintln!("usage: torcular layout dump <file> [page]");
+                ExitCode::from(2)
+            }
+        },
+        Some("render") | Some("write") => {
             eprintln!("torcular: this command is not implemented yet (see docs/04-roadmap.md)");
             ExitCode::from(2)
         }
@@ -95,6 +114,63 @@ fn info(path: &str) -> ExitCode {
         eprintln!("warning: {diagnostic}");
     }
     ExitCode::SUCCESS
+}
+
+fn layout_dump(path: &str, page_number: u32) -> ExitCode {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("torcular layout dump: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let document = match file.document() {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("torcular layout dump: {path}: parse failed: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let info = match torcular_content::document_info(&document) {
+        Ok(info) => info,
+        Err(err) => {
+            eprintln!("torcular layout dump: {path}: page tree: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let Some(page) = info.pages.iter().find(|page| page.index == page_number) else {
+        eprintln!(
+            "torcular layout dump: {path}: page {page_number} not found (1..={})",
+            info.pages.len()
+        );
+        return ExitCode::from(1);
+    };
+
+    let mut interpreter = torcular_content::Interpreter::for_page(
+        &document,
+        page.object_id,
+        page.index,
+        page.page_box.clone(),
+    );
+    if let Err(err) = interpreter.run_page(&document, page.object_id) {
+        eprintln!("torcular layout dump: {path}: {err}");
+        return ExitCode::from(1);
+    }
+    for diagnostic in interpreter.diagnostics() {
+        eprintln!("warning: {diagnostic}");
+    }
+    let layout = interpreter.finish();
+    match serde_json::to_string_pretty(&layout) {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("torcular layout dump: JSON: {err}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn points(micro: i64) -> f64 {
