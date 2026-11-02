@@ -274,6 +274,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
 
     let font_data = flag_value(args, "--font").and_then(|path| std::fs::read(path).ok());
     let mut overlay = Vec::new();
+    let mut placements: Vec<serde_json::Value> = Vec::new();
     for page in &info.pages {
         let mut interpreter = torcular_content::Interpreter::for_page(
             &document,
@@ -304,16 +305,65 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 if size <= 0.0 {
                     continue;
                 }
+                let original_size = size;
+                let source_width = line.bbox.width() as f64 / 1_000_000.0;
+                let mut target_width = f64::from(size) * target.chars().count() as f64 * 0.5;
                 if let Some(font_data) = &font_data {
                     if let Some(width) =
                         torcular_write::measure_text_width(font_data, target, f64::from(size))
                     {
-                        let source_width = line.bbox.width() as f64 / 1_000_000.0;
+                        target_width = width;
                         if width > source_width && source_width > 0.0 {
                             size = (f64::from(size) * source_width / width) as f32;
                         }
                     }
                 }
+                let target_box = [
+                    first.origin.x as f32 / 1_000_000.0,
+                    line.baseline as f32 / 1_000_000.0 - size * 0.25,
+                    first.origin.x as f32 / 1_000_000.0 + target_width as f32,
+                    line.baseline as f32 / 1_000_000.0 + size * 0.95,
+                ];
+                let mut collisions = 0;
+                for other_block in &layout.blocks {
+                    for other_line in &other_block.lines {
+                        let other_box = [
+                            other_line.bbox.left as f32 / 1_000_000.0,
+                            other_line.bbox.bottom as f32 / 1_000_000.0,
+                            other_line.bbox.right as f32 / 1_000_000.0,
+                            other_line.bbox.top as f32 / 1_000_000.0,
+                        ];
+                        if other_box
+                            == [
+                                line.bbox.left as f32 / 1_000_000.0,
+                                line.bbox.bottom as f32 / 1_000_000.0,
+                                line.bbox.right as f32 / 1_000_000.0,
+                                line.bbox.top as f32 / 1_000_000.0,
+                            ]
+                        {
+                            continue;
+                        }
+                        if overlap_area(target_box, other_box) > 1.0 {
+                            collisions += 1;
+                        }
+                    }
+                }
+                let overflow = if source_width > 0.0 {
+                    ((target_width - source_width).max(0.0) / source_width) as f32
+                } else {
+                    0.0
+                };
+                placements.push(serde_json::json!({
+                    "page": page.index,
+                    "source": source,
+                    "target": target,
+                    "source_width": source_width as f32,
+                    "target_width": target_width as f32,
+                    "font_size": size,
+                    "scale": if original_size > 0.0 { size / original_size } else { 1.0 },
+                    "overflow": overflow,
+                    "collisions": collisions,
+                }));
                 overlay.push(torcular_write::OverlayText {
                     page: page.index,
                     x: first.origin.x as f32 / 1_000_000.0,
@@ -359,12 +409,38 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         eprintln!("torcular translate: {output}: {err}");
         return ExitCode::from(1);
     }
+    let shrunken = placements
+        .iter()
+        .filter(|item| item["scale"].as_f64().unwrap_or(1.0) < 0.999)
+        .count();
+    let collisions: u64 = placements
+        .iter()
+        .map(|item| item["collisions"].as_u64().unwrap_or(0))
+        .sum();
     println!(
-        "wrote {output} ({} bytes, {} translated lines)",
+        "wrote {output} ({} bytes, {} translated lines, {} shrunken, {} collisions)",
         written.len(),
-        overlay.len()
+        overlay.len(),
+        shrunken,
+        collisions
     );
+    if let Some(path) = flag_value(args, "--report") {
+        let report = serde_json::json!({
+            "file": input,
+            "placed": placements,
+        });
+        if let Err(err) = std::fs::write(path, serde_json::to_string_pretty(&report).unwrap()) {
+            eprintln!("torcular translate: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    }
     ExitCode::SUCCESS
+}
+
+fn overlap_area(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let width = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
+    let height = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
+    width * height
 }
 
 fn overlay_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
