@@ -6,12 +6,15 @@ torcular — a pure-Rust PDF engine
 Usage:
   torcular info <file>                 show the header, size and page count (M0)
   torcular layout dump <file> [page]    dump the layout IR as JSON (M1)
+                     [--font-dir DIR]
   torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
+                     [--font-dir DIR]
   torcular write <in> <out>             write a PDF (M3)
   torcular overlay <in> <out> --text T [--page N --x X --y Y --size S --font FONT.ttf]
                                         append a text overlay (M3/M4)
   torcular translate <in> <out> --map MAP.json [--font FONT.ttf]
-                     [--reflow] [--bilingual] [--in-place]  translation (M4)
+                     [--font-dir DIR] [--reflow] [--bilingual] [--in-place]
+                                        translation (M4)
   torcular --help
 
 `info`, `layout dump`, `render`, `write`, `overlay` and `translate` are wired.
@@ -38,7 +41,7 @@ fn main() -> ExitCode {
                         .get(3)
                         .and_then(|value| value.parse().ok())
                         .unwrap_or(1);
-                    layout_dump(path, page)
+                    layout_dump(path, page, &args)
                 }
                 None => {
                     eprintln!("torcular layout dump: missing file");
@@ -84,7 +87,7 @@ fn main() -> ExitCode {
                     .and_then(|value| value.parse().ok())
                     .unwrap_or(144.0);
                 let output = flag_value(&args, "--out").unwrap_or("page.png");
-                render_page(path, page, dpi, output)
+                render_page(path, page, dpi, output, &args)
             }
             None => {
                 eprintln!("usage: torcular render <file> [page] --out page.png [--dpi 144]");
@@ -156,7 +159,7 @@ fn info(path: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn render_page(path: &str, page_number: u32, dpi: f32, output: &str) -> ExitCode {
+fn render_page(path: &str, page_number: u32, dpi: f32, output: &str, args: &[String]) -> ExitCode {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -187,11 +190,12 @@ fn render_page(path: &str, page_number: u32, dpi: f32, output: &str) -> ExitCode
         return ExitCode::from(1);
     };
 
-    let mut interpreter = torcular_content::Interpreter::for_page(
+    let mut interpreter = torcular_content::Interpreter::for_page_with_search(
         &document,
         page.object_id,
         page.index,
         page.page_box.clone(),
+        &font_search(args),
     );
     if let Err(err) = interpreter.run_page(&document, page.object_id) {
         eprintln!("torcular render: {path}: {err}");
@@ -228,6 +232,22 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         .position(|arg| arg == flag)
         .and_then(|index| args.get(index + 1))
         .map(String::as_str)
+}
+
+fn flag_values<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
+    args.iter()
+        .enumerate()
+        .filter(|(_, arg)| *arg == flag)
+        .filter_map(|(index, _)| args.get(index + 1).map(String::as_str))
+        .collect()
+}
+
+fn font_search(args: &[String]) -> torcular_content::FontSearch {
+    let directories = flag_values(args, "--font-dir")
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .collect();
+    torcular_content::FontSearch::from_environment_with(directories)
 }
 
 fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
@@ -286,12 +306,14 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     let mut overlay = Vec::new();
     let mut replacements = Vec::new();
     let mut placements: Vec<serde_json::Value> = Vec::new();
+    let search = font_search(args);
     for page in &info.pages {
-        let mut interpreter = torcular_content::Interpreter::for_page(
+        let mut interpreter = torcular_content::Interpreter::for_page_with_search(
             &document,
             page.object_id,
             page.index,
             page.page_box.clone(),
+            &search,
         );
         if interpreter.run_page(&document, page.object_id).is_err() {
             continue;
@@ -484,7 +506,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     }
 
     let result = if in_place {
-        torcular_write::PdfWriter::replace_text_in_place(&file, &replacements)
+        torcular_write::PdfWriter::replace_text_in_place_with_search(&file, &replacements, &search)
     } else if let Some(font_path) = flag_value(args, "--font") {
         match std::fs::read(font_path) {
             Ok(font_data) => torcular_write::PdfWriter::append_text_overlay_with_font(
@@ -724,7 +746,7 @@ fn write_pdf(input: &str, output: &str, full: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn layout_dump(path: &str, page_number: u32) -> ExitCode {
+fn layout_dump(path: &str, page_number: u32, args: &[String]) -> ExitCode {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -755,11 +777,12 @@ fn layout_dump(path: &str, page_number: u32) -> ExitCode {
         return ExitCode::from(1);
     };
 
-    let mut interpreter = torcular_content::Interpreter::for_page(
+    let mut interpreter = torcular_content::Interpreter::for_page_with_search(
         &document,
         page.object_id,
         page.index,
         page.page_box.clone(),
+        &font_search(args),
     );
     if let Err(err) = interpreter.run_page(&document, page.object_id) {
         eprintln!("torcular layout dump: {path}: {err}");
