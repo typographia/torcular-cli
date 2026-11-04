@@ -190,16 +190,20 @@ fn render_page(path: &str, page_number: u32, dpi: f32, output: &str, args: &[Str
         return ExitCode::from(1);
     };
 
+    let search = font_search(args);
     let mut interpreter = torcular_content::Interpreter::for_page_with_search(
         &document,
         page.object_id,
         page.index,
         page.page_box.clone(),
-        &font_search(args),
+        &search,
     );
     if let Err(err) = interpreter.run_page(&document, page.object_id) {
         eprintln!("torcular render: {path}: {err}");
         return ExitCode::from(1);
+    }
+    if let Err(err) = interpreter.run_annotations(&document, page.object_id, &search) {
+        eprintln!("warning: annotation appearances: {err}");
     }
     for diagnostic in interpreter.diagnostics() {
         eprintln!("warning: {diagnostic}");
