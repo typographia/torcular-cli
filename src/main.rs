@@ -465,7 +465,12 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                     }
                     let original_size = size;
                     let source_width = line.bbox.width() as f64 / 1_000_000.0;
-                    let mut target_width = f64::from(size) * target.chars().count() as f64 * 0.5;
+                    let mut target_width = match &font_data {
+                        Some(_) => 0.0,
+                        None => {
+                            torcular_write::measure_standard_text_width(target, f64::from(size))
+                        }
+                    };
                     if let Some(font_data) = &font_data {
                         if let Some(width) =
                             torcular_write::measure_text_width(font_data, target, f64::from(size))
@@ -660,7 +665,7 @@ fn wrap_text(font_data: Option<&[u8]>, text: &str, size: f32, max_width: f64) ->
     let width_of = |value: &str| {
         font_data
             .and_then(|data| torcular_write::measure_text_width(data, value, f64::from(size)))
-            .unwrap_or_else(|| value.chars().count() as f64 * f64::from(size) * 0.5)
+            .unwrap_or_else(|| torcular_write::measure_standard_text_width(value, f64::from(size)))
     };
 
     let mut lines = Vec::new();
