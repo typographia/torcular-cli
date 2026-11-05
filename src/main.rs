@@ -9,6 +9,8 @@ Usage:
                      [--font-dir DIR]
   torcular text <file> [page]           extract line text (M1)
                      [--json | --map] [--font-dir DIR] [--pages N[-M],...]
+  torcular search <file> <query>        find text lines (M1)
+                     [--json] [--font-dir DIR] [--pages N[-M],...]
   torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
                      [--font-dir DIR]
   torcular write <in> <out>             write a PDF (M3)
@@ -20,7 +22,8 @@ Usage:
                                         translation (M4)
   torcular --help
 
-`info`, `layout dump`, `text`, `render`, `write`, `overlay` and `translate` are wired.
+`info`, `layout dump`, `text`, `search`, `render`, `write`, `overlay` and
+`translate` are wired.
 ";
 
 fn main() -> ExitCode {
@@ -66,6 +69,13 @@ fn main() -> ExitCode {
             }
             None => {
                 eprintln!("torcular text: missing file");
+                ExitCode::from(2)
+            }
+        },
+        Some("search") => match (args.get(1), args.get(2)) {
+            (Some(path), Some(query)) => search_text(path, query, &args),
+            _ => {
+                eprintln!("usage: torcular search <file> <query> [--json] [--pages N[-M],...]");
                 ExitCode::from(2)
             }
         },
@@ -985,6 +995,99 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
         }
     }
     ExitCode::SUCCESS
+}
+
+fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
+    let json = args.iter().any(|arg| arg == "--json");
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("torcular search: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let document = match file.document() {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("torcular search: {path}: parse failed: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let info = match torcular_content::document_info(&document) {
+        Ok(info) => info,
+        Err(err) => {
+            eprintln!("torcular search: {path}: page tree: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let page_filter = match parse_page_range(flag_value(args, "--pages")) {
+        Ok(filter) => filter,
+        Err(message) => {
+            eprintln!("torcular search: --pages: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    let needle = query.to_lowercase();
+    let search = font_search(args);
+    let mut records = Vec::new();
+    let mut found = false;
+    for page in info.pages.iter().filter(|page| {
+        page_filter
+            .as_ref()
+            .is_none_or(|filter| filter.contains(&page.index))
+    }) {
+        let mut interpreter = torcular_content::Interpreter::for_page_with_search(
+            &document,
+            page.object_id,
+            page.index,
+            page.page_box.clone(),
+            &search,
+        );
+        if let Err(err) = interpreter.run_page(&document, page.object_id) {
+            eprintln!("warning: page {}: {err}", page.index);
+            continue;
+        }
+        let layout = interpreter.finish();
+        for block in &layout.blocks {
+            for line in &block.lines {
+                let text = line_text(line);
+                if text.is_empty() || !text.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                found = true;
+                if json {
+                    records.push(serde_json::json!({
+                        "page": page.index,
+                        "text": text,
+                        "baseline": points(line.baseline),
+                        "bbox": [
+                            points(line.bbox.left),
+                            points(line.bbox.bottom),
+                            points(line.bbox.right),
+                            points(line.bbox.top),
+                        ],
+                    }));
+                } else {
+                    println!("{}: {text}", page.index);
+                }
+            }
+        }
+    }
+    if json {
+        match serde_json::to_string_pretty(&records) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("torcular search: JSON: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if found {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
 }
 
 fn parse_page_range(
