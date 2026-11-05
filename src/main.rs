@@ -295,7 +295,16 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         }
     };
 
-    let font_data = flag_value(args, "--font").and_then(|path| std::fs::read(path).ok());
+    let font_data = match flag_value(args, "--font") {
+        Some(path) => match std::fs::read(path) {
+            Ok(data) => Some(data),
+            Err(err) => {
+                eprintln!("torcular translate: {path}: {err}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
     let reflow = args.iter().any(|arg| arg == "--reflow");
     let bilingual = args.iter().any(|arg| arg == "--bilingual");
     let in_place = args.iter().any(|arg| arg == "--in-place");
@@ -510,17 +519,21 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     }
 
     let result = if in_place {
-        torcular_write::PdfWriter::replace_text_in_place_with_search(&file, &replacements, &search)
-    } else if let Some(font_path) = flag_value(args, "--font") {
-        match std::fs::read(font_path) {
-            Ok(font_data) => torcular_write::PdfWriter::append_text_overlay_with_font(
-                &file, &overlay, &font_data,
+        match font_data.as_deref() {
+            Some(data) => torcular_write::PdfWriter::replace_text_in_place_with_search_and_font(
+                &file,
+                &replacements,
+                &search,
+                data,
             ),
-            Err(err) => {
-                eprintln!("torcular translate: {font_path}: {err}");
-                return ExitCode::from(1);
-            }
+            None => torcular_write::PdfWriter::replace_text_in_place_with_search(
+                &file,
+                &replacements,
+                &search,
+            ),
         }
+    } else if let Some(data) = font_data.as_deref() {
+        torcular_write::PdfWriter::append_text_overlay_with_font(&file, &overlay, data)
     } else {
         torcular_write::PdfWriter::append_text_overlay(&file, &overlay)
     };
