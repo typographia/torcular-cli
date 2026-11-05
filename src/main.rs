@@ -7,6 +7,8 @@ Usage:
   torcular info <file>                 show the header, size and page count (M0)
   torcular layout dump <file> [page]    dump the layout IR as JSON (M1)
                      [--font-dir DIR]
+  torcular text <file> [page]           extract line text (M1)
+                     [--json | --map] [--font-dir DIR] [--pages N[-M],...]
   torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
                      [--font-dir DIR]
   torcular write <in> <out>             write a PDF (M3)
@@ -14,10 +16,11 @@ Usage:
                                         append a text overlay (M3/M4)
   torcular translate <in> <out> --map MAP.json [--font FONT.ttf]
                      [--font-dir DIR] [--reflow] [--bilingual] [--in-place]
+                     [--pages N[-M],...]
                                         translation (M4)
   torcular --help
 
-`info`, `layout dump`, `render`, `write`, `overlay` and `translate` are wired.
+`info`, `layout dump`, `text`, `render`, `write`, `overlay` and `translate` are wired.
 ";
 
 fn main() -> ExitCode {
@@ -50,6 +53,19 @@ fn main() -> ExitCode {
             },
             _ => {
                 eprintln!("usage: torcular layout dump <file> [page]");
+                ExitCode::from(2)
+            }
+        },
+        Some("text") => match args.get(1) {
+            Some(path) => {
+                let page = args
+                    .get(2)
+                    .filter(|value| !value.starts_with('-'))
+                    .and_then(|value| value.parse().ok());
+                extract_text(path, page, &args)
+            }
+            None => {
+                eprintln!("torcular text: missing file");
                 ExitCode::from(2)
             }
         },
@@ -316,11 +332,30 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         eprintln!("torcular translate: --in-place cannot be combined with --bilingual");
         return ExitCode::from(2);
     }
+    let page_filter = match parse_page_range(flag_value(args, "--pages")) {
+        Ok(filter) => filter,
+        Err(message) => {
+            eprintln!("torcular translate: --pages: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(filter) = &page_filter {
+        if !info.pages.iter().any(|page| filter.contains(&page.index)) {
+            eprintln!("torcular translate: --pages selects no page in this document");
+            return ExitCode::from(1);
+        }
+    }
     let mut overlay = Vec::new();
     let mut replacements = Vec::new();
     let mut placements: Vec<serde_json::Value> = Vec::new();
     let search = font_search(args);
     for page in &info.pages {
+        if page_filter
+            .as_ref()
+            .is_some_and(|filter| !filter.contains(&page.index))
+        {
+            continue;
+        }
         let mut interpreter = torcular_content::Interpreter::for_page_with_search(
             &document,
             page.object_id,
@@ -819,6 +854,174 @@ fn layout_dump(path: &str, page_number: u32, args: &[String]) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCode {
+    let json = args.iter().any(|arg| arg == "--json");
+    let map = args.iter().any(|arg| arg == "--map");
+    if json && map {
+        eprintln!("torcular text: --json and --map cannot be combined");
+        return ExitCode::from(2);
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("torcular text: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let document = match file.document() {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("torcular text: {path}: parse failed: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let info = match torcular_content::document_info(&document) {
+        Ok(info) => info,
+        Err(err) => {
+            eprintln!("torcular text: {path}: page tree: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Some(number) = page_number {
+        if !info.pages.iter().any(|page| page.index == number) {
+            eprintln!(
+                "torcular text: {path}: page {number} not found (1..={})",
+                info.pages.len()
+            );
+            return ExitCode::from(1);
+        }
+    }
+
+    let page_filter = match parse_page_range(flag_value(args, "--pages")) {
+        Ok(filter) => filter,
+        Err(message) => {
+            eprintln!("torcular text: --pages: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    let search = font_search(args);
+    let mut plain = Vec::new();
+    let mut records = Vec::new();
+    let mut map_out = std::collections::BTreeMap::new();
+    for page in info.pages.iter().filter(|page| {
+        page_number.is_none_or(|number| page.index == number)
+            && page_filter
+                .as_ref()
+                .is_none_or(|filter| filter.contains(&page.index))
+    }) {
+        let mut interpreter = torcular_content::Interpreter::for_page_with_search(
+            &document,
+            page.object_id,
+            page.index,
+            page.page_box.clone(),
+            &search,
+        );
+        if let Err(err) = interpreter.run_page(&document, page.object_id) {
+            eprintln!("warning: page {}: {err}", page.index);
+            continue;
+        }
+        let layout = interpreter.finish();
+        for block in &layout.blocks {
+            for line in &block.lines {
+                let text = line_text(line);
+                if text.is_empty() {
+                    continue;
+                }
+                if map {
+                    map_out.entry(text).or_insert_with(String::new);
+                } else if json {
+                    records.push(serde_json::json!({
+                        "page": page.index,
+                        "text": text,
+                        "baseline": points(line.baseline),
+                        "bbox": [
+                            points(line.bbox.left),
+                            points(line.bbox.bottom),
+                            points(line.bbox.right),
+                            points(line.bbox.top),
+                        ],
+                    }));
+                } else {
+                    plain.push(text);
+                }
+            }
+        }
+        if !json && !map {
+            plain.push(String::new());
+        }
+    }
+
+    if map {
+        match serde_json::to_string_pretty(&map_out) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("torcular text: JSON: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else if json {
+        match serde_json::to_string_pretty(&records) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("torcular text: JSON: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        // Drop the trailing blank separator so the last page ends cleanly.
+        while plain.last().is_some_and(String::is_empty) {
+            plain.pop();
+        }
+        for line in plain {
+            println!("{line}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn parse_page_range(
+    value: Option<&str>,
+) -> Result<Option<std::collections::BTreeSet<u32>>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let mut pages = std::collections::BTreeSet::new();
+    for part in value.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err("empty range".to_string());
+        }
+        let (start, end) = match part.split_once('-') {
+            Some((start, end)) => (
+                start
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid page {start:?}"))?,
+                end.trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid page {end:?}"))?,
+            ),
+            None => {
+                let page = part
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid page {part:?}"))?;
+                (page, page)
+            }
+        };
+        if start == 0 || end < start {
+            return Err(format!("invalid range {part:?}"));
+        }
+        for page in start..=end {
+            pages.insert(page);
+        }
+    }
+    if pages.is_empty() {
+        return Err("empty range".to_string());
+    }
+    Ok(Some(pages))
 }
 
 fn points(micro: i64) -> f64 {
