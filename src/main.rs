@@ -15,6 +15,8 @@ Usage:
                      [--json] [--font-dir DIR] [--pages N[-M],...]
   torcular outline <file>               list bookmarks/outlines
                      [--json]
+  torcular links <file>                 list link annotations
+                     [--json]
   torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
                      [--font-dir DIR]
   torcular write <in> <out>             write a PDF (M3)
@@ -88,6 +90,13 @@ fn main() -> ExitCode {
             Some(path) => show_outlines(path, &args),
             None => {
                 eprintln!("usage: torcular outline <file> [--json]");
+                ExitCode::from(2)
+            }
+        },
+        Some("links") => match args.get(1) {
+            Some(path) => show_links(path, &args),
+            None => {
+                eprintln!("usage: torcular links <file> [--json]");
                 ExitCode::from(2)
             }
         },
@@ -1447,6 +1456,87 @@ fn print_outline(outline: &torcular_content::OutlineItem, depth: usize) {
     for child in &outline.children {
         print_outline(child, depth + 1);
     }
+}
+
+fn show_links(path: &str, args: &[String]) -> ExitCode {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("torcular links: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let document = match open_document(&file, args) {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("torcular links: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let links = torcular_content::document_links(&document);
+    if args.iter().any(|arg| arg == "--json") {
+        let records = links
+            .iter()
+            .map(|link| {
+                let (kind, target) = match &link.target {
+                    torcular_content::LinkTarget::Page(page) => ("page", page.to_string()),
+                    torcular_content::LinkTarget::Uri(uri) => ("uri", uri.clone()),
+                    torcular_content::LinkTarget::Named(name) => ("named", name.clone()),
+                    torcular_content::LinkTarget::Remote { file, page } => (
+                        "remote",
+                        format!(
+                            "{}{}",
+                            file.as_deref().unwrap_or(""),
+                            page.map(|page| format!("#{page}")).unwrap_or_default()
+                        ),
+                    ),
+                    torcular_content::LinkTarget::None => ("none", String::new()),
+                };
+                serde_json::json!({
+                    "page": link.page,
+                    "rect": [
+                        points(link.rect.left),
+                        points(link.rect.bottom),
+                        points(link.rect.right),
+                        points(link.rect.top),
+                    ],
+                    "type": kind,
+                    "target": target,
+                })
+            })
+            .collect::<Vec<_>>();
+        match serde_json::to_string_pretty(&records) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("torcular links: JSON: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        for link in &links {
+            let target = match &link.target {
+                torcular_content::LinkTarget::Page(page) => format!("page {page}"),
+                torcular_content::LinkTarget::Uri(uri) => uri.clone(),
+                torcular_content::LinkTarget::Named(name) => format!("named {name}"),
+                torcular_content::LinkTarget::Remote { file, page } => format!(
+                    "remote {}{}",
+                    file.as_deref().unwrap_or(""),
+                    page.map(|page| format!("#{page}")).unwrap_or_default()
+                ),
+                torcular_content::LinkTarget::None => "none".to_string(),
+            };
+            println!(
+                "page {} [{:.1}, {:.1}, {:.1}, {:.1}] -> {target}",
+                link.page,
+                points(link.rect.left),
+                points(link.rect.bottom),
+                points(link.rect.right),
+                points(link.rect.top),
+            );
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn points(micro: i64) -> f64 {
