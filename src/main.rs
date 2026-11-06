@@ -18,7 +18,7 @@ Usage:
                                         append a text overlay (M3/M4)
   torcular translate <in> <out> --map MAP.json [--font FONT.ttf]
                      [--font-dir DIR] [--reflow] [--bilingual] [--in-place]
-                     [--incremental] [--pages N[-M],...] [--report FILE] [--dry-run]
+                     [--incremental] [--pages N[-M],...] [--report FILE] [--dry-run] [--verify]
                                         translation (M4)
   torcular --help
 
@@ -630,6 +630,15 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         eprintln!("torcular translate: {output}: {err}");
         return ExitCode::from(1);
     }
+    if args.iter().any(|arg| arg == "--verify") {
+        match verify_output(output, &placements) {
+            Ok(()) => eprintln!("verified {output}: every translation is extractable"),
+            Err(message) => {
+                eprintln!("torcular translate: verify: {message}");
+                return ExitCode::from(1);
+            }
+        }
+    }
     let shrunken = placements
         .iter()
         .filter(|item| item["scale"].as_f64().unwrap_or(1.0) < 0.999)
@@ -1147,6 +1156,58 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
     } else {
         ExitCode::from(1)
     }
+}
+
+fn verify_output(path: &str, placements: &[serde_json::Value]) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let document = file.document().map_err(|error| error.to_string())?;
+    let info = torcular_content::document_info(&document).map_err(|error| error.to_string())?;
+    let mut page_text = std::collections::BTreeMap::new();
+    for page in &info.pages {
+        let mut interpreter = torcular_content::Interpreter::for_page(
+            &document,
+            page.object_id,
+            page.index,
+            page.page_box.clone(),
+        );
+        if interpreter.run_page(&document, page.object_id).is_err() {
+            continue;
+        }
+        let layout = interpreter.finish();
+        let text = layout
+            .blocks
+            .iter()
+            .flat_map(|block| block.lines.iter())
+            .map(line_text)
+            .collect::<Vec<_>>()
+            .join(" ");
+        page_text.insert(page.index, text.split_whitespace().collect::<String>());
+    }
+    for placement in placements {
+        let Some(page) = placement["page"].as_u64().map(|page| page as u32) else {
+            continue;
+        };
+        let Some(target) = placement["target"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+        else {
+            continue;
+        };
+        let wanted = target.split_whitespace().collect::<String>();
+        if wanted.is_empty() {
+            continue;
+        }
+        let found = page_text
+            .get(&page)
+            .is_some_and(|text| text.contains(&wanted));
+        if !found {
+            return Err(format!(
+                "page {page}: translated text {target:?} was not extracted from the output"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn translated<'a>(
