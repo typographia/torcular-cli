@@ -390,15 +390,16 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                     continue;
                 }
                 let block_source = sources.join(" ");
-                let target = map.get(&block_source).cloned().or_else(|| {
-                    let joined = sources
-                        .iter()
-                        .filter_map(|source| map.get(source))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    (!joined.is_empty()).then_some(joined)
-                });
+                let target = translated(&map, &block_source)
+                    .map(str::to_string)
+                    .or_else(|| {
+                        let joined = sources
+                            .iter()
+                            .filter_map(|source| translated(&map, source))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        (!joined.is_empty()).then_some(joined)
+                    });
                 let Some(target) = target else {
                     continue;
                 };
@@ -464,7 +465,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                         .collect::<String>()
                         .trim()
                         .to_string();
-                    let Some(target) = map.get(&source) else {
+                    let Some(target) = translated(&map, &source) else {
                         continue;
                     };
                     let Some(first) = line.runs.first() else {
@@ -543,7 +544,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                         replacements.push(torcular_write::TextReplacement {
                             page: page.index,
                             source: source.clone(),
-                            target: target.clone(),
+                            target: target.to_string(),
                         });
                     } else {
                         overlay.push(torcular_write::OverlayText {
@@ -551,7 +552,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                             x: first.origin.x as f32 / 1_000_000.0,
                             y: line.baseline as f32 / 1_000_000.0,
                             size: size.max(5.0),
-                            text: target.clone(),
+                            text: target.to_string(),
                             cover: if args.iter().any(|arg| arg == "--bilingual") {
                                 None
                             } else {
@@ -567,6 +568,13 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 }
             }
         }
+    }
+
+    if !args.iter().any(|arg| arg == "--dry-run")
+        && ((in_place && replacements.is_empty()) || (!in_place && overlay.is_empty()))
+    {
+        eprintln!("torcular translate: no non-empty translations found in the map");
+        return ExitCode::from(1);
     }
 
     if args.iter().any(|arg| arg == "--dry-run") {
@@ -1120,6 +1128,15 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
     } else {
         ExitCode::from(1)
     }
+}
+
+fn translated<'a>(
+    map: &'a std::collections::BTreeMap<String, String>,
+    key: &str,
+) -> Option<&'a str> {
+    map.get(key)
+        .map(String::as_str)
+        .filter(|target| !target.trim().is_empty())
 }
 
 fn parse_page_range(
