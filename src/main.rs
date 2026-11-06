@@ -18,7 +18,7 @@ Usage:
                                         append a text overlay (M3/M4)
   torcular translate <in> <out> --map MAP.json [--font FONT.ttf]
                      [--font-dir DIR] [--reflow] [--bilingual] [--in-place]
-                     [--incremental] [--pages N[-M],...]
+                     [--incremental] [--pages N[-M],...] [--report FILE] [--dry-run]
                                         translation (M4)
   torcular --help
 
@@ -569,6 +569,38 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                         });
                     }
                 }
+            }
+        }
+    }
+
+    if args.iter().any(|arg| arg == "--dry-run") {
+        let report = match serde_json::to_string_pretty(&placements) {
+            Ok(report) => report,
+            Err(err) => {
+                eprintln!("torcular translate: report: {err}");
+                return ExitCode::from(1);
+            }
+        };
+        if let Some(path) = flag_value(args, "--report") {
+            if let Err(err) = std::fs::write(path, &report) {
+                eprintln!("torcular translate: {path}: {err}");
+                return ExitCode::from(1);
+            }
+        }
+        println!("{report}");
+        return ExitCode::SUCCESS;
+    }
+    if let Some(path) = flag_value(args, "--report") {
+        match serde_json::to_string_pretty(&placements) {
+            Ok(report) => {
+                if let Err(err) = std::fs::write(path, report) {
+                    eprintln!("torcular translate: {path}: {err}");
+                    return ExitCode::from(1);
+                }
+            }
+            Err(err) => {
+                eprintln!("torcular translate: report: {err}");
+                return ExitCode::from(1);
             }
         }
     }
