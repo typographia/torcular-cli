@@ -8,7 +8,7 @@ Usage:
   torcular layout dump <file> [page]    dump the layout IR as JSON (M1)
                      [--font-dir DIR]
   torcular text <file> [page]           extract line text (M1)
-                     [--json | --map] [--font-dir DIR] [--pages N[-M],...]
+                     [--json | --map [--blocks]] [--font-dir DIR] [--pages N[-M],...]
   torcular search <file> <query>        find text lines (M1)
                      [--json] [--font-dir DIR] [--pages N[-M],...]
   torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
@@ -914,8 +914,13 @@ fn layout_dump(path: &str, page_number: u32, args: &[String]) -> ExitCode {
 fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCode {
     let json = args.iter().any(|arg| arg == "--json");
     let map = args.iter().any(|arg| arg == "--map");
+    let blocks = args.iter().any(|arg| arg == "--blocks");
     if json && map {
         eprintln!("torcular text: --json and --map cannot be combined");
+        return ExitCode::from(2);
+    }
+    if blocks && !map {
+        eprintln!("torcular text: --blocks requires --map");
         return ExitCode::from(2);
     }
     let bytes = match std::fs::read(path) {
@@ -979,6 +984,20 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
             continue;
         }
         let layout = interpreter.finish();
+        if blocks {
+            for block in &layout.blocks {
+                let sources = block
+                    .lines
+                    .iter()
+                    .map(line_text)
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>();
+                if !sources.is_empty() {
+                    map_out.entry(sources.join(" ")).or_insert_with(String::new);
+                }
+            }
+            continue;
+        }
         for block in &layout.blocks {
             for line in &block.lines {
                 let text = line_text(line);
