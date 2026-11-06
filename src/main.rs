@@ -18,7 +18,7 @@ Usage:
                                         append a text overlay (M3/M4)
   torcular translate <in> <out> --map MAP.json [--font FONT.ttf]
                      [--font-dir DIR] [--reflow] [--bilingual] [--in-place]
-                     [--pages N[-M],...]
+                     [--incremental] [--pages N[-M],...]
                                         translation (M4)
   torcular --help
 
@@ -334,6 +334,11 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     let reflow = args.iter().any(|arg| arg == "--reflow");
     let bilingual = args.iter().any(|arg| arg == "--bilingual");
     let in_place = args.iter().any(|arg| arg == "--in-place");
+    let incremental = args.iter().any(|arg| arg == "--incremental");
+    if incremental && !in_place {
+        eprintln!("torcular translate: --incremental requires --in-place");
+        return ExitCode::from(2);
+    }
     if in_place && reflow {
         eprintln!("torcular translate: --in-place cannot be combined with --reflow");
         return ExitCode::from(2);
@@ -569,19 +574,18 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     }
 
     let result = if in_place {
-        match font_data.as_deref() {
-            Some(data) => torcular_write::PdfWriter::replace_text_in_place_with_search_and_font(
-                &file,
-                &replacements,
-                &search,
-                data,
-            ),
-            None => torcular_write::PdfWriter::replace_text_in_place_with_search(
-                &file,
-                &replacements,
-                &search,
-            ),
-        }
+        let mode = if incremental {
+            torcular_write::WriteMode::Incremental
+        } else {
+            torcular_write::WriteMode::Full
+        };
+        torcular_write::PdfWriter::replace_text_in_place_with_options(
+            &file,
+            &replacements,
+            &search,
+            font_data.as_deref(),
+            mode,
+        )
     } else if let Some(data) = font_data.as_deref() {
         torcular_write::PdfWriter::append_text_overlay_with_font(&file, &overlay, data)
     } else {
@@ -608,9 +612,10 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         .sum();
     if in_place {
         println!(
-            "wrote {output} ({} bytes, {} replaced text operators, in-place)",
+            "wrote {output} ({} bytes, {} replaced text operators, in-place{})",
             written.len(),
-            replacements.len()
+            replacements.len(),
+            if incremental { ", incremental" } else { "" },
         );
     } else {
         println!(
