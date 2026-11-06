@@ -1,5 +1,7 @@
 use std::process::ExitCode;
 
+use torcular_syntax::Object;
+
 const USAGE: &str = "\
 torcular — a pure-Rust PDF engine
 
@@ -22,6 +24,7 @@ Usage:
                                         translation (M4)
   torcular --help
 
+Reading commands accept `--password PASSWORD` for encrypted PDFs.
 `info`, `layout dump`, `text`, `search`, `render`, `write`, `overlay` and
 `translate` are wired.
 ";
@@ -34,7 +37,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("info") => match args.get(1) {
-            Some(path) => info(path),
+            Some(path) => info(path, &args),
             None => {
                 eprintln!("torcular info: missing file");
                 ExitCode::from(2)
@@ -128,7 +131,26 @@ fn main() -> ExitCode {
     }
 }
 
-fn info(path: &str) -> ExitCode {
+fn password(args: &[String]) -> Option<&str> {
+    flag_value(args, "--password")
+}
+
+fn open_document(
+    file: &torcular_syntax::PdfFile,
+    args: &[String],
+) -> Result<torcular_syntax::Document, String> {
+    file.document_with_password(password(args))
+        .map_err(|error| error.to_string())
+}
+
+fn ensure_editable(file: &torcular_syntax::PdfFile) -> Result<(), String> {
+    if file.was_encrypted().map_err(|error| error.to_string())? {
+        return Err("encrypted PDFs are read-only in this build; decrypt them first".to_string());
+    }
+    Ok(())
+}
+
+fn info(path: &str, args: &[String]) -> ExitCode {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -142,45 +164,98 @@ fn info(path: &str) -> ExitCode {
         return ExitCode::from(1);
     };
 
-    let document = match file.document() {
+    let mut document = match file.document() {
         Ok(document) => document,
         Err(err) => {
             eprintln!("torcular info: {path}: parse failed: {err}");
             return ExitCode::from(1);
         }
     };
-    let info = match torcular_content::document_info(&document) {
-        Ok(info) => info,
-        Err(err) => {
-            eprintln!("torcular info: {path}: page tree: {err}");
-            return ExitCode::from(1);
+    // lopdf decrypts an empty user password during load, so `is_encrypted`
+    // may already be false while `was_encrypted` records the file's origin.
+    let originally_encrypted = document.was_encrypted() || document.is_encrypted();
+    let mut decrypted = document.was_encrypted() && !document.is_encrypted();
+    let mut password_error = None;
+    if document.is_encrypted() {
+        if let Some(password) = password(args) {
+            match file.document_with_password(Some(password)) {
+                Ok(opened) => {
+                    document = opened;
+                    decrypted = true;
+                }
+                Err(err) => password_error = Some(err.to_string()),
+            }
         }
-    };
+    }
+    let info = torcular_content::document_info(&document).ok();
 
     println!("file:    {path}");
     println!("version: PDF {}.{}", version.major, version.minor);
     println!("bytes:   {}", file.len());
-    println!("pages:   {}", info.pages.len());
-    for page in &info.pages {
-        let media = page.page_box.media;
-        let crop = page.page_box.crop;
-        println!(
-            "page {}: media=[{:.3} {:.3} {:.3} {:.3}] crop=[{:.3} {:.3} {:.3} {:.3}] rotate={} user_unit={:.3}",
-            page.index,
-            points(media.left),
-            points(media.bottom),
-            points(media.right),
-            points(media.top),
-            points(crop.left),
-            points(crop.bottom),
-            points(crop.right),
-            points(crop.top),
-            page.page_box.rotate,
-            points(page.page_box.user_unit_micro),
-        );
+    if let Some(info) = &info {
+        println!("pages:   {}", info.pages.len());
+    } else {
+        println!("pages:   unavailable");
     }
-    for diagnostic in &info.diagnostics {
-        eprintln!("warning: {diagnostic}");
+    if originally_encrypted {
+        println!(
+            "encrypted: yes (decrypted: {})",
+            if decrypted { "yes" } else { "no" }
+        );
+        if let Some(error) = password_error {
+            eprintln!("torcular info: {path}: password: {error}");
+        }
+        if let Some(state) = document.encryption_state.as_ref() {
+            println!(
+                "encryption: V{} R{} key={:?}",
+                state.version(),
+                state.revision(),
+                state.key_length()
+            );
+            println!("permissions: 0x{:x}", state.permissions().bits());
+        } else if let Ok(encrypt) = document.get_encrypted() {
+            let value = |key: &[u8]| {
+                encrypt
+                    .get(key)
+                    .and_then(Object::as_i64)
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|_| "?".to_string())
+            };
+            println!(
+                "encryption: V{} R{} length={}",
+                value(b"V"),
+                value(b"R"),
+                value(b"Length")
+            );
+        }
+    } else {
+        println!("encrypted: no");
+    }
+    if let Some(info) = &info {
+        for page in &info.pages {
+            let media = page.page_box.media;
+            let crop = page.page_box.crop;
+            println!(
+                "page {}: media=[{:.3} {:.3} {:.3} {:.3}] crop=[{:.3} {:.3} {:.3} {:.3}] rotate={} user_unit={:.3}",
+                page.index,
+                points(media.left),
+                points(media.bottom),
+                points(media.right),
+                points(media.top),
+                points(crop.left),
+                points(crop.bottom),
+                points(crop.right),
+                points(crop.top),
+                page.page_box.rotate,
+                points(page.page_box.user_unit_micro),
+            );
+        }
+        for diagnostic in &info.diagnostics {
+            eprintln!("warning: {diagnostic}");
+        }
+    } else if !originally_encrypted {
+        eprintln!("torcular info: {path}: page tree: document has no catalog");
+        return ExitCode::from(1);
     }
     ExitCode::SUCCESS
 }
@@ -194,10 +269,10 @@ fn render_page(path: &str, page_number: u32, dpi: f32, output: &str, args: &[Str
         }
     };
     let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match file.document() {
+    let document = match open_document(&file, args) {
         Ok(document) => document,
         Err(err) => {
-            eprintln!("torcular render: {path}: parse failed: {err}");
+            eprintln!("torcular render: {path}: {err}");
             return ExitCode::from(1);
         }
     };
@@ -306,7 +381,13 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         }
     };
     let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match file.document() {
+    if !args.iter().any(|arg| arg == "--dry-run") {
+        if let Err(message) = ensure_editable(&file) {
+            eprintln!("torcular translate: {message}");
+            return ExitCode::from(1);
+        }
+    }
+    let document = match open_document(&file, args) {
         Ok(document) => document,
         Err(err) => {
             eprintln!("torcular translate: {input}: {err}");
@@ -787,6 +868,10 @@ fn overlay_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         }
     };
     let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    if let Err(message) = ensure_editable(&file) {
+        eprintln!("torcular overlay: {message}");
+        return ExitCode::from(1);
+    }
     let overlay = [torcular_write::OverlayText {
         page,
         x,
@@ -835,6 +920,10 @@ fn write_pdf(input: &str, output: &str, full: bool) -> ExitCode {
         }
     };
     let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    if let Err(message) = ensure_editable(&file) {
+        eprintln!("torcular write: {message}");
+        return ExitCode::from(1);
+    }
     let options = torcular_write::WriteOptions {
         mode: if full {
             torcular_write::WriteMode::Full
@@ -871,10 +960,10 @@ fn layout_dump(path: &str, page_number: u32, args: &[String]) -> ExitCode {
         }
     };
     let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match file.document() {
+    let document = match open_document(&file, args) {
         Ok(document) => document,
         Err(err) => {
-            eprintln!("torcular layout dump: {path}: parse failed: {err}");
+            eprintln!("torcular layout dump: {path}: {err}");
             return ExitCode::from(1);
         }
     };
@@ -940,10 +1029,10 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
         }
     };
     let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match file.document() {
+    let document = match open_document(&file, args) {
         Ok(document) => document,
         Err(err) => {
-            eprintln!("torcular text: {path}: parse failed: {err}");
+            eprintln!("torcular text: {path}: {err}");
             return ExitCode::from(1);
         }
     };
@@ -1075,10 +1164,10 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
         }
     };
     let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match file.document() {
+    let document = match open_document(&file, args) {
         Ok(document) => document,
         Err(err) => {
-            eprintln!("torcular search: {path}: parse failed: {err}");
+            eprintln!("torcular search: {path}: {err}");
             return ExitCode::from(1);
         }
     };
