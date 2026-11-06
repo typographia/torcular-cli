@@ -13,6 +13,8 @@ Usage:
                      [--json | --map [--blocks]] [--font-dir DIR] [--pages N[-M],...]
   torcular search <file> <query>        find text lines (M1)
                      [--json] [--font-dir DIR] [--pages N[-M],...]
+  torcular outline <file>               list bookmarks/outlines
+                     [--json]
   torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
                      [--font-dir DIR]
   torcular write <in> <out>             write a PDF (M3)
@@ -79,6 +81,13 @@ fn main() -> ExitCode {
             (Some(path), Some(query)) => search_text(path, query, &args),
             _ => {
                 eprintln!("usage: torcular search <file> <query> [--json] [--pages N[-M],...]");
+                ExitCode::from(2)
+            }
+        },
+        Some("outline") => match args.get(1) {
+            Some(path) => show_outlines(path, &args),
+            None => {
+                eprintln!("usage: torcular outline <file> [--json]");
                 ExitCode::from(2)
             }
         },
@@ -230,6 +239,27 @@ fn info(path: &str, args: &[String]) -> ExitCode {
         }
     } else {
         println!("encrypted: no");
+    }
+    let metadata = torcular_content::document_metadata(&document);
+    for (label, value) in [
+        ("title", metadata.title.as_deref()),
+        ("author", metadata.author.as_deref()),
+        ("subject", metadata.subject.as_deref()),
+        ("keywords", metadata.keywords.as_deref()),
+        ("creator", metadata.creator.as_deref()),
+        ("producer", metadata.producer.as_deref()),
+        ("created", metadata.creation_date.as_deref()),
+        ("modified", metadata.modification_date.as_deref()),
+    ] {
+        if let Some(value) = value {
+            println!("{label}: {value}");
+        }
+    }
+    for (key, value) in &metadata.custom {
+        println!("info-{key}: {value}");
+    }
+    if let Some(xmp) = &metadata.xmp {
+        println!("xmp: {} bytes", xmp.len());
     }
     if let Some(info) = &info {
         for page in &info.pages {
@@ -1348,6 +1378,65 @@ fn parse_page_range(
         return Err("empty range".to_string());
     }
     Ok(Some(pages))
+}
+
+fn show_outlines(path: &str, args: &[String]) -> ExitCode {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("torcular outline: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let document = match open_document(&file, args) {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("torcular outline: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let outlines = match torcular_content::document_outlines(&document) {
+        Ok(outlines) => outlines,
+        Err(err) => {
+            eprintln!("torcular outline: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    if args.iter().any(|arg| arg == "--json") {
+        let value = serde_json::Value::Array(outlines.iter().map(outline_json).collect());
+        match serde_json::to_string_pretty(&value) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("torcular outline: JSON: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        for outline in &outlines {
+            print_outline(outline, 0);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn outline_json(outline: &torcular_content::OutlineItem) -> serde_json::Value {
+    serde_json::json!({
+        "title": outline.title,
+        "page": outline.page,
+        "children": outline.children.iter().map(outline_json).collect::<Vec<_>>(),
+    })
+}
+
+fn print_outline(outline: &torcular_content::OutlineItem, depth: usize) {
+    let page = outline
+        .page
+        .map(|page| format!(" (page {page})"))
+        .unwrap_or_default();
+    println!("{}{}{}", "  ".repeat(depth), outline.title, page);
+    for child in &outline.children {
+        print_outline(child, depth + 1);
+    }
 }
 
 fn points(micro: i64) -> f64 {
