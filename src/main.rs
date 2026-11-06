@@ -335,10 +335,6 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     let bilingual = args.iter().any(|arg| arg == "--bilingual");
     let in_place = args.iter().any(|arg| arg == "--in-place");
     let incremental = args.iter().any(|arg| arg == "--incremental");
-    if incremental && !in_place {
-        eprintln!("torcular translate: --incremental requires --in-place");
-        return ExitCode::from(2);
-    }
     if in_place && reflow {
         eprintln!("torcular translate: --in-place cannot be combined with --reflow");
         return ExitCode::from(2);
@@ -574,7 +570,10 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     }
 
     if args.iter().any(|arg| arg == "--dry-run") {
-        let report = match serde_json::to_string_pretty(&placements) {
+        let report = match serde_json::to_string_pretty(&serde_json::json!({
+            "file": input,
+            "placed": placements,
+        })) {
             Ok(report) => report,
             Err(err) => {
                 eprintln!("torcular translate: report: {err}");
@@ -590,27 +589,13 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         println!("{report}");
         return ExitCode::SUCCESS;
     }
-    if let Some(path) = flag_value(args, "--report") {
-        match serde_json::to_string_pretty(&placements) {
-            Ok(report) => {
-                if let Err(err) = std::fs::write(path, report) {
-                    eprintln!("torcular translate: {path}: {err}");
-                    return ExitCode::from(1);
-                }
-            }
-            Err(err) => {
-                eprintln!("torcular translate: report: {err}");
-                return ExitCode::from(1);
-            }
-        }
-    }
 
+    let mode = if incremental {
+        torcular_write::WriteMode::Incremental
+    } else {
+        torcular_write::WriteMode::Full
+    };
     let result = if in_place {
-        let mode = if incremental {
-            torcular_write::WriteMode::Incremental
-        } else {
-            torcular_write::WriteMode::Full
-        };
         torcular_write::PdfWriter::replace_text_in_place_with_options(
             &file,
             &replacements,
@@ -618,10 +603,13 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
             font_data.as_deref(),
             mode,
         )
-    } else if let Some(data) = font_data.as_deref() {
-        torcular_write::PdfWriter::append_text_overlay_with_font(&file, &overlay, data)
     } else {
-        torcular_write::PdfWriter::append_text_overlay(&file, &overlay)
+        torcular_write::PdfWriter::append_text_overlay_with_options(
+            &file,
+            &overlay,
+            font_data.as_deref(),
+            mode,
+        )
     };
     let written = match result {
         Ok(written) => written,
@@ -651,19 +639,26 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         );
     } else {
         println!(
-            "wrote {output} ({} bytes, {} translated lines, {} shrunken, {} collisions)",
+            "wrote {output} ({} bytes, {} translated lines, {} shrunken, {} collisions{})",
             written.len(),
             overlay.len(),
             shrunken,
-            collisions
+            collisions,
+            if incremental { ", incremental" } else { "" },
         );
     }
     if let Some(path) = flag_value(args, "--report") {
-        let report = serde_json::json!({
+        let report = match serde_json::to_string_pretty(&serde_json::json!({
             "file": input,
             "placed": placements,
-        });
-        if let Err(err) = std::fs::write(path, serde_json::to_string_pretty(&report).unwrap()) {
+        })) {
+            Ok(report) => report,
+            Err(err) => {
+                eprintln!("torcular translate: report: {err}");
+                return ExitCode::from(1);
+            }
+        };
+        if let Err(err) = std::fs::write(path, report) {
             eprintln!("torcular translate: {path}: {err}");
             return ExitCode::from(1);
         }
