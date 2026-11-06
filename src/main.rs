@@ -19,6 +19,8 @@ Usage:
                      [--json]
   torcular forms <file>                 list AcroForm fields
                      [--json]
+  torcular attachments <file>           list embedded files
+                     [--json] [--save DIR]
   torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
                      [--font-dir DIR]
   torcular write <in> <out>             write a PDF (M3)
@@ -106,6 +108,13 @@ fn main() -> ExitCode {
             Some(path) => show_forms(path, &args),
             None => {
                 eprintln!("usage: torcular forms <file> [--json]");
+                ExitCode::from(2)
+            }
+        },
+        Some("attachments") => match args.get(1) {
+            Some(path) => show_attachments(path, &args),
+            None => {
+                eprintln!("usage: torcular attachments <file> [--json] [--save DIR]");
                 ExitCode::from(2)
             }
         },
@@ -1621,6 +1630,92 @@ fn show_forms(path: &str, args: &[String]) -> ExitCode {
                 field.name,
                 field.field_type.as_str()
             );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn show_attachments(path: &str, args: &[String]) -> ExitCode {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("torcular attachments: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let document = match open_document(&file, args) {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("torcular attachments: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let attachments = torcular_content::document_attachments(&document);
+    if let Some(dir) = flag_value(args, "--save") {
+        let dir = std::path::Path::new(dir);
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            eprintln!("torcular attachments: {}: {err}", dir.display());
+            return ExitCode::from(1);
+        }
+        for attachment in &attachments {
+            let Some(stream_id) = attachment.stream else {
+                continue;
+            };
+            let Ok(stream) = document.get_object(stream_id).and_then(Object::as_stream) else {
+                continue;
+            };
+            let Ok(data) = stream.get_plain_content() else {
+                continue;
+            };
+            let name = attachment.name.replace(['/', '\\'], "_");
+            let target = dir.join(name);
+            if let Err(err) = std::fs::write(&target, &data) {
+                eprintln!("torcular attachments: {}: {err}", target.display());
+                return ExitCode::from(1);
+            }
+            println!("saved {}", target.display());
+        }
+        return ExitCode::SUCCESS;
+    }
+    if args.iter().any(|arg| arg == "--json") {
+        let records = attachments
+            .iter()
+            .map(|attachment| {
+                serde_json::json!({
+                    "name": attachment.name,
+                    "description": attachment.description,
+                    "mime_type": attachment.mime_type,
+                    "size": attachment.size,
+                    "modification_date": attachment.modification_date,
+                })
+            })
+            .collect::<Vec<_>>();
+        match serde_json::to_string_pretty(&records) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("torcular attachments: JSON: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        for attachment in &attachments {
+            let mut notes: Vec<String> = Vec::new();
+            if let Some(mime) = &attachment.mime_type {
+                notes.push(mime.clone());
+            }
+            if let Some(size) = attachment.size {
+                notes.push(format!("{size} bytes"));
+            }
+            if let Some(date) = &attachment.modification_date {
+                notes.push(date.clone());
+            }
+            let suffix = if notes.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", notes.join(", "))
+            };
+            println!("{}{}", attachment.name, suffix);
         }
     }
     ExitCode::SUCCESS
