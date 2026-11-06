@@ -262,11 +262,21 @@ fn info(path: &str, args: &[String]) -> ExitCode {
         println!("xmp: {} bytes", xmp.len());
     }
     if let Some(info) = &info {
+        let labels = torcular_content::document_page_labels(&document);
         for page in &info.pages {
             let media = page.page_box.media;
             let crop = page.page_box.crop;
+            let label = labels
+                .get(page.index.saturating_sub(1) as usize)
+                .map(|label| label.label.as_str())
+                .unwrap_or("");
+            let label_suffix = if label.is_empty() || label == page.index.to_string() {
+                String::new()
+            } else {
+                format!(" label={label}")
+            };
             println!(
-                "page {}: media=[{:.3} {:.3} {:.3} {:.3}] crop=[{:.3} {:.3} {:.3} {:.3}] rotate={} user_unit={:.3}",
+                "page {}: media=[{:.3} {:.3} {:.3} {:.3}] crop=[{:.3} {:.3} {:.3} {:.3}] rotate={} user_unit={:.3}{label_suffix}",
                 page.index,
                 points(media.left),
                 points(media.bottom),
