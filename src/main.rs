@@ -17,6 +17,8 @@ Usage:
                      [--json]
   torcular links <file>                 list link annotations
                      [--json]
+  torcular forms <file>                 list AcroForm fields
+                     [--json]
   torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
                      [--font-dir DIR]
   torcular write <in> <out>             write a PDF (M3)
@@ -97,6 +99,13 @@ fn main() -> ExitCode {
             Some(path) => show_links(path, &args),
             None => {
                 eprintln!("usage: torcular links <file> [--json]");
+                ExitCode::from(2)
+            }
+        },
+        Some("forms") => match args.get(1) {
+            Some(path) => show_forms(path, &args),
+            None => {
+                eprintln!("usage: torcular forms <file> [--json]");
                 ExitCode::from(2)
             }
         },
@@ -1533,6 +1542,84 @@ fn show_links(path: &str, args: &[String]) -> ExitCode {
                 points(link.rect.bottom),
                 points(link.rect.right),
                 points(link.rect.top),
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn show_forms(path: &str, args: &[String]) -> ExitCode {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("torcular forms: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let document = match open_document(&file, args) {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("torcular forms: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let fields = torcular_content::document_form_fields(&document);
+    if args.iter().any(|arg| arg == "--json") {
+        let records = fields
+            .iter()
+            .map(|field| {
+                serde_json::json!({
+                    "name": field.name,
+                    "type": field.field_type.as_str(),
+                    "value": field.value,
+                    "options": field.options,
+                    "read_only": field.read_only,
+                    "required": field.required,
+                    "rect": field.rect.map(|rect| [
+                        points(rect.left),
+                        points(rect.bottom),
+                        points(rect.right),
+                        points(rect.top),
+                    ]),
+                })
+            })
+            .collect::<Vec<_>>();
+        match serde_json::to_string_pretty(&records) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("torcular forms: JSON: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        for field in &fields {
+            let mut notes = Vec::new();
+            if field.read_only {
+                notes.push("read-only");
+            }
+            if field.required {
+                notes.push("required");
+            }
+            let note = if notes.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", notes.join(", "))
+            };
+            let value = field
+                .value
+                .as_deref()
+                .map(|value| format!(" = {value:?}"))
+                .unwrap_or_default();
+            let options = if field.options.is_empty() {
+                String::new()
+            } else {
+                format!(" options=[{}]", field.options.join(", "))
+            };
+            println!(
+                "{} ({}){value}{options}{note}",
+                field.name,
+                field.field_type.as_str()
             );
         }
     }
