@@ -21,6 +21,8 @@ Usage:
                      [--json]
   torcular attachments <file>           list embedded files
                      [--json] [--save DIR]
+  torcular structure <file>             dump the Tagged PDF structure tree
+                     [--json] [--page N]
   torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
                      [--font-dir DIR]
   torcular write <in> <out>             write a PDF (M3)
@@ -115,6 +117,13 @@ fn main() -> ExitCode {
             Some(path) => show_attachments(path, &args),
             None => {
                 eprintln!("usage: torcular attachments <file> [--json] [--save DIR]");
+                ExitCode::from(2)
+            }
+        },
+        Some("structure") => match args.get(1) {
+            Some(path) => show_structure(path, &args),
+            None => {
+                eprintln!("usage: torcular structure <file> [--json] [--page N]");
                 ExitCode::from(2)
             }
         },
@@ -1632,6 +1641,153 @@ fn show_forms(path: &str, args: &[String]) -> ExitCode {
             );
         }
     }
+    ExitCode::SUCCESS
+}
+
+/// Dumps the Tagged PDF structure tree (plain text or JSON).
+fn show_structure(path: &str, args: &[String]) -> ExitCode {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("torcular structure: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let document = match open_document(&file, args) {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("torcular structure: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let Some(tree) = torcular_content::structure::document_structure(&document) else {
+        eprintln!("torcular structure: {path}: document has no /StructTreeRoot");
+        return ExitCode::from(1);
+    };
+    let page_filter = flag_value(args, "--page").and_then(|value| value.parse::<u32>().ok());
+    let page_id = page_filter.and_then(|page| {
+        torcular_content::document_info(&document)
+            .ok()?
+            .pages
+            .into_iter()
+            .find(|candidate| candidate.index == page)
+            .map(|candidate| candidate.object_id)
+    });
+    let as_json = args.iter().any(|arg| arg == "--json");
+    let _ = page_filter;
+
+    fn element_json(element: &torcular_content::structure::StructureElement) -> serde_json::Value {
+        serde_json::json!({
+            "type": element.structure_type,
+            "title": element.title,
+            "lang": element.language,
+            "alt": element.alt_text,
+            "actual_text": element.actual_text,
+            "page": element.page.map(|id| id.0),
+            "mcid": element.mcid,
+            "kids": element.kids.iter().map(|kid| match kid {
+                torcular_content::structure::StructureKid::Element(element) => element_json(element),
+                torcular_content::structure::StructureKid::MarkedContent { page, mcid } => {
+                    serde_json::json!({"marked_content": {"page": page.map(|id| id.0), "mcid": mcid}})
+                }
+                torcular_content::structure::StructureKid::ObjectReference { page, object } => {
+                    serde_json::json!({"object_reference": {"page": page.map(|id| id.0), "object": object.0}})
+                }
+            }).collect::<Vec<_>>(),
+        })
+    }
+
+    fn element_text(element: &torcular_content::structure::StructureElement, depth: usize) {
+        let indent = "  ".repeat(depth);
+        let mut notes = Vec::new();
+        if let Some(mcid) = element.mcid {
+            match element.page {
+                Some(id) => notes.push(format!("mcid {mcid} @ page obj {}/{}", id.0, id.1)),
+                None => notes.push(format!("mcid {mcid}")),
+            }
+        }
+        if let Some(title) = &element.title {
+            notes.push(format!("title {title:?}"));
+        }
+        if let Some(alt) = &element.alt_text {
+            notes.push(format!("alt {alt:?}"));
+        }
+        if let Some(actual) = &element.actual_text {
+            notes.push(format!("actual {actual:?}"));
+        }
+        if let Some(lang) = &element.language {
+            notes.push(format!("lang {lang}"));
+        }
+        let notes = if notes.is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", notes.join(", "))
+        };
+        println!("{}{}{}", indent, element.structure_type, notes);
+        for kid in &element.kids {
+            match kid {
+                torcular_content::structure::StructureKid::Element(element) => {
+                    element_text(element, depth + 1);
+                }
+                torcular_content::structure::StructureKid::MarkedContent { page, mcid } => {
+                    let at = page
+                        .map(|id| format!("page obj {}/{}", id.0, id.1))
+                        .unwrap_or_else(|| "unknown page".to_string());
+                    println!("{}  [content mcid {mcid} @ {at}]", "  ".repeat(depth));
+                }
+                torcular_content::structure::StructureKid::ObjectReference { object, .. } => {
+                    println!("{}  [object {}]", "  ".repeat(depth), object.0);
+                }
+            }
+        }
+    }
+
+    if as_json {
+        let kids = tree
+            .kids
+            .iter()
+            .map(|kid| match kid {
+                torcular_content::structure::StructureKid::Element(element) => element_json(element),
+                torcular_content::structure::StructureKid::MarkedContent { page, mcid } => {
+                    serde_json::json!({"marked_content": {"page": page.map(|id| id.0), "mcid": mcid}})
+                }
+                torcular_content::structure::StructureKid::ObjectReference { page, object } => {
+                    serde_json::json!({"object_reference": {"page": page.map(|id| id.0), "object": object.0}})
+                }
+            })
+            .collect::<Vec<_>>();
+        let payload = serde_json::json!({
+            "role_map": tree.role_map,
+            "parent_tree_keys": tree.parent_tree.keys().cloned().collect::<Vec<_>>(),
+            "kids": kids,
+        });
+        match serde_json::to_string_pretty(&payload) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("torcular structure: JSON: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        for kid in &tree.kids {
+            match kid {
+                torcular_content::structure::StructureKid::Element(element) => {
+                    element_text(element, 0);
+                }
+                torcular_content::structure::StructureKid::MarkedContent { page, mcid } => {
+                    let at = page
+                        .map(|id| format!("page obj {}/{}", id.0, id.1))
+                        .unwrap_or_else(|| "unknown page".to_string());
+                    println!("[content mcid {mcid} @ {at}]");
+                }
+                torcular_content::structure::StructureKid::ObjectReference { object, .. } => {
+                    println!("[object {}]", object.0);
+                }
+            }
+        }
+    }
+    let _ = page_id;
     ExitCode::SUCCESS
 }
 
