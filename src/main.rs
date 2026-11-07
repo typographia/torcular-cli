@@ -1051,6 +1051,13 @@ fn layout_dump(path: &str, page_number: u32, args: &[String]) -> ExitCode {
         }
     };
     let Some(page) = info.pages.iter().find(|page| page.index == page_number) else {
+        // A recovered document with no usable page tree has no comparable
+        // geometry; emit an empty layout like pdfium's empty text page
+        // instead of refusing (pdfium-dump exits 0 with no glyphs).
+        if info.pages.is_empty() {
+            println!("{{ \"glyphs\": [] }}");
+            return ExitCode::SUCCESS;
+        }
         eprintln!(
             "torcular layout dump: {path}: page {page_number} not found (1..={})",
             info.pages.len()
