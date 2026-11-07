@@ -17,12 +17,17 @@ Usage:
                      [--json]
   torcular links <file>                 list link annotations
                      [--json]
-  torcular forms <file>                 list AcroForm fields
+  torcular forms <file>                 list AcroForm fields and their /AA scripts
                      [--json]
   torcular attachments <file>           list embedded files
                      [--json] [--save DIR]
   torcular structure <file>             dump the Tagged PDF structure tree
                      [--json] [--page N]
+  torcular js <file>                    list field JavaScript actions
+                     [--json] [--field NAME --run calculate|format|validate|keystroke]
+                                        (--run needs the js-qjs cargo feature)
+  torcular xfa <file>                   read static XFA packets and data
+                     [--json] [--packet NAME]
   torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
                      [--font-dir DIR]
   torcular write <in> <out>             write a PDF (M3)
@@ -35,8 +40,8 @@ Usage:
   torcular --help
 
 Reading commands accept `--password PASSWORD` for encrypted PDFs.
-`info`, `layout dump`, `text`, `search`, `render`, `write`, `overlay` and
-`translate` are wired.
+`info`, `layout dump`, `text`, `search`, `forms`, `js`, `xfa`, `structure`,
+`render`, `write`, `overlay` and `translate` are wired.
 ";
 
 fn main() -> ExitCode {
@@ -124,6 +129,23 @@ fn main() -> ExitCode {
             Some(path) => show_structure(path, &args),
             None => {
                 eprintln!("usage: torcular structure <file> [--json] [--page N]");
+                ExitCode::from(2)
+            }
+        },
+        Some("xfa") => match args.get(1) {
+            Some(path) => show_xfa(path, &args),
+            None => {
+                eprintln!("usage: torcular xfa <file> [--json] [--packet NAME]");
+                ExitCode::from(2)
+            }
+        },
+        Some("js") => match args.get(1) {
+            Some(path) => show_js(path, &args),
+            None => {
+                eprintln!(
+                    "usage: torcular js <file> [--json] \
+                     [--field NAME --run calculate|format|validate|keystroke]"
+                );
                 ExitCode::from(2)
             }
         },
@@ -1886,4 +1908,277 @@ fn show_attachments(path: &str, args: &[String]) -> ExitCode {
 
 fn points(micro: i64) -> f64 {
     micro as f64 / 1_000_000.0
+}
+
+/// Reads static XFA packets and dataset values (R7 read-only slice).
+fn show_xfa(path: &str, args: &[String]) -> ExitCode {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("torcular xfa: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let document = match open_document(&file, args) {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("torcular xfa: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let form = match torcular_xfa::XfaForm::from_document(&document) {
+        Ok(Some(form)) => form,
+        Ok(None) => {
+            eprintln!("torcular xfa: {path}: document has no /XFA");
+            return ExitCode::from(1);
+        }
+        Err(err) => {
+            eprintln!("torcular xfa: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let kind = match form.kind() {
+        torcular_xfa::XfaKind::Static => "static",
+        torcular_xfa::XfaKind::Dynamic => "dynamic",
+        torcular_xfa::XfaKind::Unknown => "unknown",
+    };
+    let requested = flag_value(args, "--packet");
+    let packets = form
+        .packets()
+        .iter()
+        .filter(|packet| {
+            requested
+                .map(|name| packet.name.eq_ignore_ascii_case(name))
+                .unwrap_or(true)
+        })
+        .collect::<Vec<_>>();
+    if requested.is_some() && packets.is_empty() {
+        eprintln!(
+            "torcular xfa: {path}: no packet named {:?} (have: {})",
+            requested.unwrap_or_default(),
+            form.packet_names().collect::<Vec<_>>().join(", ")
+        );
+        return ExitCode::from(1);
+    }
+    let values = form.field_values();
+    if args.iter().any(|arg| arg == "--json") {
+        let record = serde_json::json!({
+            "kind": kind,
+            "packets": packets
+                .iter()
+                .map(|packet| serde_json::json!({
+                    "name": packet.name,
+                    "bytes": packet.data.len(),
+                }))
+                .collect::<Vec<_>>(),
+            "values": values
+                .iter()
+                .map(|value| serde_json::json!({
+                    "path": value.path,
+                    "value": value.value,
+                }))
+                .collect::<Vec<_>>(),
+        });
+        match serde_json::to_string_pretty(&record) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("torcular xfa: JSON: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else if requested.is_some() {
+        for packet in &packets {
+            println!("{}", packet.data);
+        }
+    } else {
+        println!(
+            "XFA packets ({kind}): {}",
+            form.packet_names().collect::<Vec<_>>().join(", ")
+        );
+        for packet in &packets {
+            println!("  {} ({} bytes)", packet.name, packet.data.len());
+        }
+        if !values.is_empty() {
+            println!("static data:");
+            for value in &values {
+                println!("  {} = {:?}", value.path, value.value);
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// Lists `/AA` field scripts, and optionally runs one through a provider.
+fn show_js(path: &str, args: &[String]) -> ExitCode {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("torcular js: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let document = match open_document(&file, args) {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("torcular js: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let fields = torcular_content::document_form_fields(&document);
+
+    if let Some(name) = flag_value(args, "--field") {
+        let Some(action) = flag_value(args, "--run") else {
+            eprintln!("torcular js: --field needs --run");
+            return ExitCode::from(2);
+        };
+        let kind = match action {
+            "calculate" => torcular_js::ActionKind::Calculate,
+            "format" => torcular_js::ActionKind::Format,
+            "validate" => torcular_js::ActionKind::Validate,
+            "keystroke" => torcular_js::ActionKind::Keystroke,
+            other => {
+                eprintln!(
+                    "torcular js: unknown action {other:?} \
+                     (calculate, format, validate, keystroke)"
+                );
+                return ExitCode::from(2);
+            }
+        };
+        let Some(field) = fields.iter().find(|field| field.name == name) else {
+            eprintln!("torcular js: no field named {name:?}");
+            return ExitCode::from(1);
+        };
+        let script = match kind {
+            torcular_js::ActionKind::Calculate => field.actions.calculate.as_deref(),
+            torcular_js::ActionKind::Format => field.actions.format.as_deref(),
+            torcular_js::ActionKind::Validate => field.actions.validate.as_deref(),
+            torcular_js::ActionKind::Keystroke => field.actions.keystroke.as_deref(),
+        };
+        let Some(script) = script else {
+            eprintln!(
+                "torcular js: field {name:?} has no {} action",
+                kind.as_str()
+            );
+            return ExitCode::from(1);
+        };
+        #[cfg(feature = "js-qjs")]
+        let outcome = {
+            let value = field
+                .value
+                .clone()
+                .map(torcular_js::JsValue::String)
+                .unwrap_or(torcular_js::JsValue::String(String::new()));
+            let event = torcular_js::FieldEvent::new(field.name.clone(), value)
+                .with_target(field.name.clone());
+            let entries = fields
+                .iter()
+                .map(|candidate| {
+                    torcular_js::FieldEntry::new(
+                        candidate.name.clone(),
+                        candidate
+                            .value
+                            .clone()
+                            .map(torcular_js::JsValue::String)
+                            .unwrap_or(torcular_js::JsValue::String(String::new())),
+                    )
+                })
+                .collect::<Vec<_>>();
+            torcular_js::qjs::run_once(kind, &event, script, &entries)
+        };
+        #[cfg(not(feature = "js-qjs"))]
+        let outcome: Result<torcular_js::ActionResult, torcular_js::JsError> = {
+            let _ = script;
+            Err(torcular_js::JsError::Unavailable)
+        };
+
+        match outcome {
+            Ok(result) if kind.produces_value() => {
+                println!(
+                    "{} {} -> {}",
+                    kind.as_str(),
+                    field.name,
+                    result.value_string().unwrap_or_else(|| "null".to_string())
+                );
+            }
+            Ok(result) => {
+                println!(
+                    "{} {} -> {}",
+                    kind.as_str(),
+                    field.name,
+                    if result.accepted {
+                        "accepted"
+                    } else {
+                        "rejected"
+                    }
+                );
+            }
+            Err(torcular_js::JsError::Unavailable) => {
+                eprintln!(
+                    "torcular js: no JavaScript engine in this build \
+                     (rebuild with --features js-qjs, or host a provider)"
+                );
+                return ExitCode::from(1);
+            }
+            Err(err) => {
+                eprintln!("torcular js: {err}");
+                return ExitCode::from(1);
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let with_actions = fields
+        .iter()
+        .filter(|field| !field.actions.is_empty())
+        .collect::<Vec<_>>();
+    if args.iter().any(|arg| arg == "--json") {
+        let records = with_actions
+            .iter()
+            .map(|field| {
+                serde_json::json!({
+                    "name": field.name,
+                    "type": field.field_type.as_str(),
+                    "value": field.value,
+                    "calculate": field.actions.calculate,
+                    "format": field.actions.format,
+                    "validate": field.actions.validate,
+                    "keystroke": field.actions.keystroke,
+                })
+            })
+            .collect::<Vec<_>>();
+        match serde_json::to_string_pretty(&records) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("torcular js: JSON: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else if with_actions.is_empty() {
+        println!("no field JavaScript actions");
+    } else {
+        for field in with_actions {
+            let mut actions = Vec::new();
+            if field.actions.calculate.is_some() {
+                actions.push("calculate");
+            }
+            if field.actions.format.is_some() {
+                actions.push("format");
+            }
+            if field.actions.validate.is_some() {
+                actions.push("validate");
+            }
+            if field.actions.keystroke.is_some() {
+                actions.push("keystroke");
+            }
+            println!(
+                "{} ({}) [{}]",
+                field.name,
+                field.field_type.as_str(),
+                actions.join(", ")
+            );
+        }
+    }
+    ExitCode::SUCCESS
 }

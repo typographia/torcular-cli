@@ -16,7 +16,13 @@ torcular-content = { path = "../torcular-content" }
 torcular-layout = { path = "../torcular-layout" }
 torcular-write = { path = "../torcular-write" }
 torcular-render = { path = "../torcular-render" }
+torcular-js = { path = "../torcular-js" }
+torcular-xfa = { path = "../torcular-xfa" }
 serde_json.workspace = true
+
+[features]
+default = []
+js-qjs = ["torcular-js/qjs"]
 
 [lints]
 workspace = true
