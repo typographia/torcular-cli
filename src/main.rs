@@ -1548,12 +1548,35 @@ fn show_links(path: &str, args: &[String]) -> ExitCode {
                     torcular_content::LinkTarget::Page(page) => ("page", page.to_string()),
                     torcular_content::LinkTarget::Uri(uri) => ("uri", uri.clone()),
                     torcular_content::LinkTarget::Named(name) => ("named", name.clone()),
+                    torcular_content::LinkTarget::NamedAction(name) => ("action", name.clone()),
+                    torcular_content::LinkTarget::JavaScript(script) => {
+                        ("javascript", script.clone())
+                    }
                     torcular_content::LinkTarget::Remote { file, page } => (
                         "remote",
                         format!(
                             "{}{}",
                             file.as_deref().unwrap_or(""),
                             page.map(|page| format!("#{page}")).unwrap_or_default()
+                        ),
+                    ),
+                    torcular_content::LinkTarget::Embedded { name, file, page } => (
+                        "embedded",
+                        format!(
+                            "{}{}",
+                            file.as_deref().or(name.as_deref()).unwrap_or(""),
+                            page.map(|page| format!("#{page}")).unwrap_or_default()
+                        ),
+                    ),
+                    torcular_content::LinkTarget::SetOcgState {
+                        states,
+                        preserve_rb,
+                    } => (
+                        "ocgstate",
+                        format!(
+                            "{}{}",
+                            states.join(","),
+                            if *preserve_rb { "" } else { " no-preserve-rb" }
                         ),
                     ),
                     torcular_content::LinkTarget::None => ("none", String::new()),
@@ -1584,10 +1607,27 @@ fn show_links(path: &str, args: &[String]) -> ExitCode {
                 torcular_content::LinkTarget::Page(page) => format!("page {page}"),
                 torcular_content::LinkTarget::Uri(uri) => uri.clone(),
                 torcular_content::LinkTarget::Named(name) => format!("named {name}"),
+                torcular_content::LinkTarget::NamedAction(name) => format!("action {name}"),
+                torcular_content::LinkTarget::JavaScript(script) => {
+                    format!("javascript {script}")
+                }
                 torcular_content::LinkTarget::Remote { file, page } => format!(
                     "remote {}{}",
                     file.as_deref().unwrap_or(""),
                     page.map(|page| format!("#{page}")).unwrap_or_default()
+                ),
+                torcular_content::LinkTarget::Embedded { name, file, page } => format!(
+                    "embedded {}{}",
+                    file.as_deref().or(name.as_deref()).unwrap_or(""),
+                    page.map(|page| format!("#{page}")).unwrap_or_default()
+                ),
+                torcular_content::LinkTarget::SetOcgState {
+                    states,
+                    preserve_rb,
+                } => format!(
+                    "ocgstate {}{}",
+                    states.join(","),
+                    if *preserve_rb { "" } else { " no-preserve-rb" }
                 ),
                 torcular_content::LinkTarget::None => "none".to_string(),
             };
