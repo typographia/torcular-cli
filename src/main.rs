@@ -1499,6 +1499,10 @@ fn outline_json(outline: &torcular_content::OutlineItem) -> serde_json::Value {
     serde_json::json!({
         "title": outline.title,
         "page": outline.page,
+        "count": outline.count,
+        "style": outline.style,
+        "color": outline.color,
+        "action": outline.action,
         "children": outline.children.iter().map(outline_json).collect::<Vec<_>>(),
     })
 }
@@ -1508,7 +1512,12 @@ fn print_outline(outline: &torcular_content::OutlineItem, depth: usize) {
         .page
         .map(|page| format!(" (page {page})"))
         .unwrap_or_default();
-    println!("{}{}{}", "  ".repeat(depth), outline.title, page);
+    let action = outline
+        .action
+        .as_ref()
+        .map(|action| format!(" [{action}]"))
+        .unwrap_or_default();
+    println!("{}{}{}{}", "  ".repeat(depth), outline.title, page, action);
     for child in &outline.children {
         print_outline(child, depth + 1);
     }
