@@ -40,6 +40,9 @@ Usage:
                      [--font-dir DIR] [--reflow] [--bilingual] [--in-place]
                      [--incremental] [--pages N[-M],...] [--report FILE] [--dry-run] [--verify]
                                         translation (M4)
+  torcular translate-dual <in> <out> --font FONT.ttf [--seed N]
+                     [--scale-floor F] [--line-skip F] [--report FILE]
+                                        whole-page dual translation (M4)
   torcular --help
 
 Reading commands accept `--password PASSWORD` for encrypted PDFs.
@@ -47,7 +50,7 @@ Reading commands accept `--password PASSWORD` for encrypted PDFs.
 `--eager` (or `TORCULAR_EAGER=1`) loads the whole file instead when CPU time
 matters more than peak memory.
 `info`, `layout dump`, `text`, `search`, `forms`, `js`, `xfa`, `structure`,
-`render`, `write`, `overlay` and `translate` are wired.
+`render`, `write`, `overlay`, `translate` and `translate-dual` are wired.
 ";
 
 fn main() -> ExitCode {
@@ -159,6 +162,15 @@ fn main() -> ExitCode {
             (Some(input), Some(output)) => translate_pdf(input, output, &args),
             _ => {
                 eprintln!("usage: torcular translate <in> <out> --map MAP.json [--font FONT.ttf]");
+                ExitCode::from(2)
+            }
+        },
+        Some("translate-dual") => match (args.get(1), args.get(2)) {
+            (Some(input), Some(output)) => translate_dual_cli(input, output, &args),
+            _ => {
+                eprintln!(
+                    "usage: torcular translate-dual <in> <out> --font FONT.ttf [--seed N] [--report FILE]"
+                );
                 ExitCode::from(2)
             }
         },
@@ -587,6 +599,78 @@ fn font_search(args: &[String]) -> torcular_content::FontSearch {
         .map(std::path::PathBuf::from)
         .collect();
     torcular_content::FontSearch::from_environment_with(directories)
+}
+
+/// The whole-page dual translation entry: original pages untouched, a
+/// text-stripped clone right after each carrying the simulated translation.
+fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
+    let font_path = match flag_value(args, "--font") {
+        Some(path) => path,
+        None => {
+            eprintln!("torcular translate-dual: --font FONT.ttf is required (output face)");
+            return ExitCode::from(2);
+        }
+    };
+    let font_data = match std::fs::read(&font_path) {
+        Ok(data) => data,
+        Err(err) => {
+            eprintln!("torcular translate-dual: {font_path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let seed = flag_value(args, "--seed")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0x5EED);
+    let scale_floor = flag_value(args, "--scale-floor")
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(0.3)
+        .clamp(0.1, 1.0);
+    let line_skip = flag_value(args, "--line-skip")
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(1.5)
+        .clamp(1.0, 3.0);
+    let options = torcular_write::translate::TypesetOptions { line_skip, scale_floor, usable_height: 0.92 };
+
+    let bytes = match std::fs::read(input) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("torcular translate-dual: {input}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let input_file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let started = std::time::Instant::now();
+    let (out_bytes, report) =
+        match torcular_write::translate::translate_dual(&input_file, &font_data, &options, seed) {
+            Ok(result) => result,
+            Err(err) => {
+                eprintln!("torcular translate-dual: {input}: {err}");
+                return ExitCode::from(1);
+            }
+        };
+    if let Err(err) = std::fs::write(output, &out_bytes) {
+        eprintln!("torcular translate-dual: {output}: {err}");
+        return ExitCode::from(1);
+    }
+
+    let report_json = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into());
+    if let Some(report_path) = flag_value(args, "--report") {
+        if let Err(err) = std::fs::write(report_path, &report_json) {
+            eprintln!("torcular translate-dual: report: {err}");
+            return ExitCode::from(1);
+        }
+    }
+    println!(
+        "torcular translate-dual: {} pages, {} paragraphs translated ({} overflowed) in {:.1}s -> {output}",
+        report.pages.len(),
+        report.translated,
+        report.overflowed,
+        started.elapsed().as_secs_f64()
+    );
+    if flag_value(args, "--report").is_none() {
+        println!("{report_json}");
+    }
+    ExitCode::SUCCESS
 }
 
 fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
