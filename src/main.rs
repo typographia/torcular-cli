@@ -219,12 +219,14 @@ fn open_document(
 fn lazy_page(
     path: &str,
     page_number: u32,
+    password: Option<&str>,
 ) -> Option<(
     torcular_syntax::Document,
     torcular_content::PageInfo,
     usize,
 )> {
-    let mut lazy = torcular_syntax::LazyDocument::open_file(path).ok()?;
+    let mut lazy =
+        torcular_syntax::LazyDocument::open_file_with_password(path, password).ok()?;
     let info = torcular_content::document_info(lazy.shell()).ok()?;
     let page = info
         .pages
@@ -255,7 +257,9 @@ fn info(path: &str, args: &[String]) -> ExitCode {
     // page-label and outline objects that `info` prints.  Encrypted or
     // malformed files fall through to the eager loader below.
     if !force_eager(args) {
-        if let Ok(mut lazy) = torcular_syntax::LazyDocument::open_file(path) {
+        if let Ok(mut lazy) =
+            torcular_syntax::LazyDocument::open_file_with_password(path, password(args))
+        {
             if let Some(version) = torcular_syntax::PdfVersion::parse(&lazy.shell().version) {
                 let file_len = std::fs::metadata(path)
                     .map(|metadata| metadata.len() as usize)
@@ -263,7 +267,16 @@ fn info(path: &str, args: &[String]) -> ExitCode {
                 if let Ok(document) =
                     lazy.catalog_document(&[b"Metadata", b"PageLabels"])
                 {
-                    return print_info(path, file_len, version, &document, false, false, None);
+                    let encrypted = document.was_encrypted() || document.is_encrypted();
+                    return print_info(
+                        path,
+                        file_len,
+                        version,
+                        &document,
+                        encrypted,
+                        encrypted,
+                        None,
+                    );
                 }
             }
         }
@@ -436,7 +449,7 @@ fn render_page(path: &str, page_number: u32, dpi: f32, output: &str, args: &[Str
     // One page means the on-demand closure is exactly what a render needs:
     // the page, its content stream, resources and annotation appearances.
     if !force_eager(args) {
-        if let Some((document, page, _pages)) = lazy_page(path, page_number) {
+        if let Some((document, page, _pages)) = lazy_page(path, page_number, password(args)) {
             return render_page_document(path, dpi, output, &document, &page, args);
         }
     }
@@ -1148,7 +1161,7 @@ fn write_pdf(input: &str, output: &str, full: bool) -> ExitCode {
 
 fn layout_dump(path: &str, page_number: u32, args: &[String]) -> ExitCode {
     if !force_eager(args) {
-        if let Some((document, page, _pages)) = lazy_page(path, page_number) {
+        if let Some((document, page, _pages)) = lazy_page(path, page_number, password(args)) {
             return layout_dump_page(path, &page, &document, args);
         }
     }
@@ -1256,7 +1269,9 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
     // the case where an on-demand closure cannot re-fetch shared resources
     // repeatedly; multi-page scans keep the eager loader.
     if !force_eager(args) {
-        if let Ok(mut lazy) = torcular_syntax::LazyDocument::open_file(path) {
+        if let Ok(mut lazy) =
+            torcular_syntax::LazyDocument::open_file_with_password(path, password(args))
+        {
             if let Ok(info) = torcular_content::document_info(lazy.shell()) {
                 let pages: Vec<torcular_content::PageInfo> =
                     info.pages.iter().filter(|page| selected(page)).cloned().collect();
