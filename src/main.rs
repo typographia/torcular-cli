@@ -8,9 +8,10 @@ torcular — a pure-Rust PDF engine
 Usage:
   torcular info <file>                 show the header, size and page count (M0)
   torcular layout dump <file> [page]    dump the layout IR as JSON (M1)
-                     [--font-dir DIR]
+                     [--font-dir DIR] [--eager]
   torcular text <file> [page]           extract line text (M1)
                      [--json | --map [--blocks]] [--font-dir DIR] [--pages N[-M],...]
+                     [--eager]
   torcular search <file> <query>        find text lines (M1)
                      [--json] [--font-dir DIR] [--pages N[-M],...]
   torcular outline <file>               list bookmarks/outlines
@@ -29,7 +30,7 @@ Usage:
   torcular xfa <file>                   read static XFA packets and data
                      [--json] [--packet NAME]
   torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
-                     [--font-dir DIR]
+                     [--font-dir DIR] [--eager]
   torcular write <in> <out>             write a PDF (M3)
   torcular overlay <in> <out> --text T [--page N --x X --y Y --size S --font FONT.ttf]
                                         append a text overlay (M3/M4)
@@ -40,6 +41,9 @@ Usage:
   torcular --help
 
 Reading commands accept `--password PASSWORD` for encrypted PDFs.
+`text`, `layout dump` and `render` use the on-demand reader by default;
+`--eager` (or `TORCULAR_EAGER=1`) loads the whole file instead when CPU time
+matters more than peak memory.
 `info`, `layout dump`, `text`, `search`, `forms`, `js`, `xfa`, `structure`,
 `render`, `write`, `overlay` and `translate` are wired.
 ";
@@ -210,6 +214,27 @@ fn open_document(
         .map_err(|error| error.to_string())
 }
 
+/// Resolves one page through the on-demand reader.  Returns the page plus a
+/// document containing the shell and that page's transitive object closure.
+fn lazy_page(
+    path: &str,
+    page_number: u32,
+) -> Option<(
+    torcular_syntax::Document,
+    torcular_content::PageInfo,
+    usize,
+)> {
+    let mut lazy = torcular_syntax::LazyDocument::open_file(path).ok()?;
+    let info = torcular_content::document_info(lazy.shell()).ok()?;
+    let page = info
+        .pages
+        .iter()
+        .find(|page| page.index == page_number)?
+        .clone();
+    let document = lazy.page_document(page.object_id).ok()?;
+    Some((document, page, info.pages.len()))
+}
+
 fn ensure_editable(file: &torcular_syntax::PdfFile) -> Result<(), String> {
     if file.was_encrypted().map_err(|error| error.to_string())? {
         return Err("encrypted PDFs are read-only in this build; decrypt them first".to_string());
@@ -217,7 +242,32 @@ fn ensure_editable(file: &torcular_syntax::PdfFile) -> Result<(), String> {
     Ok(())
 }
 
+/// `--eager` (or `TORCULAR_EAGER=1`) forces the whole-file loader for
+/// commands that otherwise use the on-demand reader.  Useful when CPU time
+/// matters more than peak memory on a form-heavy single page.
+fn force_eager(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--eager") || std::env::var_os("TORCULAR_EAGER").is_some()
+}
+
 fn info(path: &str, args: &[String]) -> ExitCode {
+    // Reuse the wasm adapter's shell/on-demand path: read the catalog, page
+    // tree and page dictionaries, then materialise only the metadata,
+    // page-label and outline objects that `info` prints.  Encrypted or
+    // malformed files fall through to the eager loader below.
+    if !force_eager(args) {
+        if let Ok(mut lazy) = torcular_syntax::LazyDocument::open_file(path) {
+            if let Some(version) = torcular_syntax::PdfVersion::parse(&lazy.shell().version) {
+                let file_len = std::fs::metadata(path)
+                    .map(|metadata| metadata.len() as usize)
+                    .unwrap_or(0);
+                if let Ok(document) =
+                    lazy.catalog_document(&[b"Metadata", b"PageLabels"])
+                {
+                    return print_info(path, file_len, version, &document, false, false, None);
+                }
+            }
+        }
+    }
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -258,7 +308,27 @@ fn info(path: &str, args: &[String]) -> ExitCode {
     // The document owns its parsed objects; keep the source buffer only until
     // the password re-open has finished, then return it to the OS.
     drop(file);
-    let info = torcular_content::document_info(&document).ok();
+    print_info(
+        path,
+        file_len,
+        version,
+        &document,
+        originally_encrypted,
+        decrypted,
+        password_error,
+    )
+}
+
+fn print_info(
+    path: &str,
+    file_len: usize,
+    version: torcular_syntax::PdfVersion,
+    document: &torcular_syntax::Document,
+    originally_encrypted: bool,
+    decrypted: bool,
+    password_error: Option<String>,
+) -> ExitCode {
+    let info = torcular_content::document_info(document).ok();
 
     println!("file:    {path}");
     println!("version: PDF {}.{}", version.major, version.minor);
@@ -302,7 +372,7 @@ fn info(path: &str, args: &[String]) -> ExitCode {
     } else {
         println!("encrypted: no");
     }
-    let metadata = torcular_content::document_metadata(&document);
+    let metadata = torcular_content::document_metadata(document);
     for (label, value) in [
         ("title", metadata.title.as_deref()),
         ("author", metadata.author.as_deref()),
@@ -324,7 +394,7 @@ fn info(path: &str, args: &[String]) -> ExitCode {
         println!("xmp: {} bytes", xmp.len());
     }
     if let Some(info) = &info {
-        let labels = torcular_content::document_page_labels(&document);
+        let labels = torcular_content::document_page_labels(document);
         for page in &info.pages {
             let media = page.page_box.media;
             let crop = page.page_box.crop;
@@ -363,6 +433,14 @@ fn info(path: &str, args: &[String]) -> ExitCode {
 }
 
 fn render_page(path: &str, page_number: u32, dpi: f32, output: &str, args: &[String]) -> ExitCode {
+    // One page means the on-demand closure is exactly what a render needs:
+    // the page, its content stream, resources and annotation appearances.
+    if !force_eager(args) {
+        if let Some((document, page, _pages)) = lazy_page(path, page_number) {
+            return render_page_document(path, dpi, output, &document, &page, args);
+        }
+    }
+
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -393,20 +471,30 @@ fn render_page(path: &str, page_number: u32, dpi: f32, output: &str, args: &[Str
         );
         return ExitCode::from(1);
     };
+    render_page_document(path, dpi, output, &document, page, args)
+}
 
+fn render_page_document(
+    path: &str,
+    dpi: f32,
+    output: &str,
+    document: &torcular_syntax::Document,
+    page: &torcular_content::PageInfo,
+    args: &[String],
+) -> ExitCode {
     let search = font_search(args);
     let mut interpreter = torcular_content::Interpreter::for_page_with_search(
-        &document,
+        document,
         page.object_id,
         page.index,
         page.page_box.clone(),
         &search,
     );
-    if let Err(err) = interpreter.run_page(&document, page.object_id) {
+    if let Err(err) = interpreter.run_page(document, page.object_id) {
         eprintln!("torcular render: {path}: {err}");
         return ExitCode::from(1);
     }
-    if let Err(err) = interpreter.run_annotations(&document, page.object_id, &search) {
+    if let Err(err) = interpreter.run_annotations(document, page.object_id, &search) {
         eprintln!("warning: annotation appearances: {err}");
     }
     for diagnostic in interpreter.diagnostics() {
@@ -1055,6 +1143,12 @@ fn write_pdf(input: &str, output: &str, full: bool) -> ExitCode {
 }
 
 fn layout_dump(path: &str, page_number: u32, args: &[String]) -> ExitCode {
+    if !force_eager(args) {
+        if let Some((document, page, _pages)) = lazy_page(path, page_number) {
+            return layout_dump_page(path, &page, &document, args);
+        }
+    }
+
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -1092,15 +1186,23 @@ fn layout_dump(path: &str, page_number: u32, args: &[String]) -> ExitCode {
         );
         return ExitCode::from(1);
     };
+    layout_dump_page(path, page, &document, args)
+}
 
+fn layout_dump_page(
+    path: &str,
+    page: &torcular_content::PageInfo,
+    document: &torcular_syntax::Document,
+    args: &[String],
+) -> ExitCode {
     let mut interpreter = torcular_content::Interpreter::for_text_with_search(
-        &document,
+        document,
         page.object_id,
         page.index,
         page.page_box.clone(),
         &font_search(args),
     );
-    if let Err(err) = interpreter.run_page(&document, page.object_id) {
+    if let Err(err) = interpreter.run_page(document, page.object_id) {
         eprintln!("torcular layout dump: {path}: {err}");
         return ExitCode::from(1);
     }
@@ -1132,6 +1234,47 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
         eprintln!("torcular text: --blocks requires --map");
         return ExitCode::from(2);
     }
+    let page_filter = match parse_page_range(flag_value(args, "--pages")) {
+        Ok(filter) => filter,
+        Err(message) => {
+            eprintln!("torcular text: --pages: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    let selected = |page: &torcular_content::PageInfo| {
+        page_number.is_none_or(|number| page.index == number)
+            && page_filter
+                .as_ref()
+                .is_none_or(|filter| filter.contains(&page.index))
+    };
+
+    // One selected page is the common `torcular text file.pdf N` case and
+    // the case where an on-demand closure cannot re-fetch shared resources
+    // repeatedly; multi-page scans keep the eager loader.
+    if !force_eager(args) {
+        if let Ok(mut lazy) = torcular_syntax::LazyDocument::open_file(path) {
+            if let Ok(info) = torcular_content::document_info(lazy.shell()) {
+                let pages: Vec<torcular_content::PageInfo> =
+                    info.pages.iter().filter(|page| selected(page)).cloned().collect();
+                if pages.len() == 1 {
+                    if let Ok(document) = lazy.page_document(pages[0].object_id) {
+                        return emit_text_pages(
+                            path,
+                            &document,
+                            &info,
+                            page_number,
+                            &page_filter,
+                            json,
+                            map,
+                            blocks,
+                            args,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -1164,14 +1307,31 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
             return ExitCode::from(1);
         }
     }
+    emit_text_pages(
+        path,
+        &document,
+        &info,
+        page_number,
+        &page_filter,
+        json,
+        map,
+        blocks,
+        args,
+    )
+}
 
-    let page_filter = match parse_page_range(flag_value(args, "--pages")) {
-        Ok(filter) => filter,
-        Err(message) => {
-            eprintln!("torcular text: --pages: {message}");
-            return ExitCode::from(2);
-        }
-    };
+#[allow(clippy::too_many_arguments)]
+fn emit_text_pages(
+    path: &str,
+    document: &torcular_syntax::Document,
+    info: &torcular_content::DocumentInfo,
+    page_number: Option<u32>,
+    page_filter: &Option<std::collections::BTreeSet<u32>>,
+    json: bool,
+    map: bool,
+    blocks: bool,
+    args: &[String],
+) -> ExitCode {
     let search = font_search(args);
     let mut plain = Vec::new();
     let mut records = Vec::new();
@@ -1183,13 +1343,13 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
                 .is_none_or(|filter| filter.contains(&page.index))
     }) {
         let mut interpreter = torcular_content::Interpreter::for_text_with_search(
-            &document,
+            document,
             page.object_id,
             page.index,
             page.page_box.clone(),
             &search,
         );
-        if let Err(err) = interpreter.run_page(&document, page.object_id) {
+        if let Err(err) = interpreter.run_page(document, page.object_id) {
             eprintln!("warning: page {}: {err}", page.index);
             continue;
         }
@@ -1263,6 +1423,7 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
             println!("{line}");
         }
     }
+    let _ = path;
     ExitCode::SUCCESS
 }
 
@@ -1481,13 +1642,20 @@ fn show_outlines(path: &str, args: &[String]) -> ExitCode {
         }
     };
     drop(file);
-    let outlines = match torcular_content::document_outlines(&document) {
-        Ok(outlines) => outlines,
+    match torcular_content::document_outlines(&document) {
+        Ok(outlines) => print_outlines(path, &outlines, args),
         Err(err) => {
             eprintln!("torcular outline: {path}: {err}");
-            return ExitCode::from(1);
+            ExitCode::from(1)
         }
-    };
+    }
+}
+
+fn print_outlines(
+    path: &str,
+    outlines: &[torcular_content::OutlineItem],
+    args: &[String],
+) -> ExitCode {
     if args.iter().any(|arg| arg == "--json") {
         let value = serde_json::Value::Array(outlines.iter().map(outline_json).collect());
         match serde_json::to_string_pretty(&value) {
@@ -1498,10 +1666,11 @@ fn show_outlines(path: &str, args: &[String]) -> ExitCode {
             }
         }
     } else {
-        for outline in &outlines {
+        for outline in outlines {
             print_outline(outline, 0);
         }
     }
+    let _ = path;
     ExitCode::SUCCESS
 }
 
