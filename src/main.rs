@@ -226,6 +226,7 @@ fn info(path: &str, args: &[String]) -> ExitCode {
         }
     };
     let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let file_len = file.len();
     let Some(version) = file.version else {
         eprintln!("torcular info: {path}: no %PDF- header");
         return ExitCode::from(1);
@@ -254,11 +255,14 @@ fn info(path: &str, args: &[String]) -> ExitCode {
             }
         }
     }
+    // The document owns its parsed objects; keep the source buffer only until
+    // the password re-open has finished, then return it to the OS.
+    drop(file);
     let info = torcular_content::document_info(&document).ok();
 
     println!("file:    {path}");
     println!("version: PDF {}.{}", version.major, version.minor);
-    println!("bytes:   {}", file.len());
+    println!("bytes:   {file_len}");
     if let Some(info) = &info {
         println!("pages:   {}", info.pages.len());
     } else {
@@ -374,6 +378,7 @@ fn render_page(path: &str, page_number: u32, dpi: f32, output: &str, args: &[Str
             return ExitCode::from(1);
         }
     };
+    drop(file);
     let info = match torcular_content::document_info(&document) {
         Ok(info) => info,
         Err(err) => {
@@ -1065,6 +1070,7 @@ fn layout_dump(path: &str, page_number: u32, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    drop(file);
     let info = match torcular_content::document_info(&document) {
         Ok(info) => info,
         Err(err) => {
@@ -1141,6 +1147,7 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
             return ExitCode::from(1);
         }
     };
+    drop(file);
     let info = match torcular_content::document_info(&document) {
         Ok(info) => info,
         Err(err) => {
@@ -1276,6 +1283,7 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    drop(file);
     let info = match torcular_content::document_info(&document) {
         Ok(info) => info,
         Err(err) => {
@@ -1356,6 +1364,7 @@ fn verify_output(path: &str, placements: &[serde_json::Value]) -> Result<(), Str
     let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
     let file = torcular_syntax::PdfFile::from_bytes(bytes);
     let document = file.document().map_err(|error| error.to_string())?;
+    drop(file);
     let info = torcular_content::document_info(&document).map_err(|error| error.to_string())?;
     let mut page_text = std::collections::BTreeMap::new();
     for page in &info.pages {
@@ -1471,6 +1480,7 @@ fn show_outlines(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    drop(file);
     let outlines = match torcular_content::document_outlines(&document) {
         Ok(outlines) => outlines,
         Err(err) => {
@@ -1539,6 +1549,7 @@ fn show_links(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    drop(file);
     let links = torcular_content::document_links(&document);
     if args.iter().any(|arg| arg == "--json") {
         let records = links
@@ -1660,6 +1671,7 @@ fn show_forms(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    drop(file);
     let fields = torcular_content::document_form_fields(&document);
     if args.iter().any(|arg| arg == "--json") {
         let records = fields
@@ -1739,6 +1751,7 @@ fn show_structure(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    drop(file);
     let Some(tree) = torcular_content::structure::document_structure(&document) else {
         eprintln!("torcular structure: {path}: document has no /StructTreeRoot");
         return ExitCode::from(1);
@@ -1885,6 +1898,7 @@ fn show_attachments(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    drop(file);
     let attachments = torcular_content::document_attachments(&document);
     if let Some(dir) = flag_value(args, "--save") {
         let dir = std::path::Path::new(dir);
@@ -1976,6 +1990,7 @@ fn show_xfa(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    drop(file);
     let form = match torcular_xfa::XfaForm::from_document(&document) {
         Ok(Some(form)) => form,
         Ok(None) => {
@@ -2075,6 +2090,7 @@ fn show_js(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    drop(file);
     let fields = torcular_content::document_form_fields(&document);
 
     if let Some(name) = flag_value(args, "--field") {
