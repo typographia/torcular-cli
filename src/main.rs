@@ -42,6 +42,7 @@ Usage:
                                         translation (M4)
   torcular translate-dual <in> <out> --font FONT.ttf [--seed N]
                      [--scale-floor F] [--line-skip F] [--report FILE]
+                     [--verify]
                                         whole-page dual translation (M4)
   torcular --help
 
@@ -651,6 +652,29 @@ fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
     if let Err(err) = std::fs::write(output, &out_bytes) {
         eprintln!("torcular translate-dual: {output}: {err}");
         return ExitCode::from(1);
+    }
+
+    if args.iter().any(|arg| arg == "--verify") {
+        match torcular_write::translate::verify_dual(&out_bytes, &report) {
+            Ok(verification) => {
+                println!(
+                    "verify: {} pages (expected {}), {} checks, {} missing, {} leaked -> {}",
+                    verification.pages_found,
+                    verification.pages_expected,
+                    verification.checked,
+                    verification.missing.len(),
+                    verification.leaked.len(),
+                    if verification.passed { "PASS" } else { "FAIL" }
+                );
+                if !verification.passed {
+                    return ExitCode::from(1);
+                }
+            }
+            Err(err) => {
+                eprintln!("torcular translate-dual: verify: {err}");
+                return ExitCode::from(1);
+            }
+        }
     }
 
     let report_json = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into());
