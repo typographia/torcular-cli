@@ -546,7 +546,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         {
             continue;
         }
-        let mut interpreter = torcular_content::Interpreter::for_page_with_search(
+        let mut interpreter = torcular_content::Interpreter::for_text_with_search(
             &document,
             page.object_id,
             page.index,
@@ -1087,7 +1087,7 @@ fn layout_dump(path: &str, page_number: u32, args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     };
 
-    let mut interpreter = torcular_content::Interpreter::for_page_with_search(
+    let mut interpreter = torcular_content::Interpreter::for_text_with_search(
         &document,
         page.object_id,
         page.index,
@@ -1175,7 +1175,7 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
                 .as_ref()
                 .is_none_or(|filter| filter.contains(&page.index))
     }) {
-        let mut interpreter = torcular_content::Interpreter::for_page_with_search(
+        let mut interpreter = torcular_content::Interpreter::for_text_with_search(
             &document,
             page.object_id,
             page.index,
@@ -1299,7 +1299,7 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
             .as_ref()
             .is_none_or(|filter| filter.contains(&page.index))
     }) {
-        let mut interpreter = torcular_content::Interpreter::for_page_with_search(
+        let mut interpreter = torcular_content::Interpreter::for_text_with_search(
             &document,
             page.object_id,
             page.index,
@@ -1359,7 +1359,7 @@ fn verify_output(path: &str, placements: &[serde_json::Value]) -> Result<(), Str
     let info = torcular_content::document_info(&document).map_err(|error| error.to_string())?;
     let mut page_text = std::collections::BTreeMap::new();
     for page in &info.pages {
-        let mut interpreter = torcular_content::Interpreter::for_page(
+        let mut interpreter = torcular_content::Interpreter::for_text(
             &document,
             page.object_id,
             page.index,
