@@ -649,6 +649,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     let mut replacements = Vec::new();
     let mut placements: Vec<serde_json::Value> = Vec::new();
     let search = font_search(args);
+    let mut font_cache = torcular_content::FontCache::new();
     for page in &info.pages {
         if page_filter
             .as_ref()
@@ -656,12 +657,13 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         {
             continue;
         }
-        let mut interpreter = torcular_content::Interpreter::for_text_with_search(
+        let mut interpreter = torcular_content::Interpreter::for_text_with_search_and_fonts(
             &document,
             page.object_id,
             page.index,
             page.page_box.clone(),
             &search,
+            &mut font_cache,
         );
         if interpreter.run_page(&document, page.object_id).is_err() {
             continue;
@@ -1352,6 +1354,7 @@ fn emit_text_pages(
     args: &[String],
 ) -> ExitCode {
     let search = font_search(args);
+    let mut font_cache = torcular_content::FontCache::new();
     let mut plain = Vec::new();
     let mut records = Vec::new();
     let mut map_out = std::collections::BTreeMap::new();
@@ -1361,12 +1364,13 @@ fn emit_text_pages(
                 .as_ref()
                 .is_none_or(|filter| filter.contains(&page.index))
     }) {
-        let mut interpreter = torcular_content::Interpreter::for_text_with_search(
+        let mut interpreter = torcular_content::Interpreter::for_text_with_search_and_fonts(
             document,
             page.object_id,
             page.index,
             page.page_box.clone(),
             &search,
+            &mut font_cache,
         );
         if let Err(err) = interpreter.run_page(document, page.object_id) {
             eprintln!("warning: page {}: {err}", page.index);
@@ -1480,6 +1484,7 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
     };
     let needle = query.to_lowercase();
     let search = font_search(args);
+    let mut font_cache = torcular_content::FontCache::new();
     let mut records = Vec::new();
     let mut found = false;
     for page in info.pages.iter().filter(|page| {
@@ -1487,12 +1492,13 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
             .as_ref()
             .is_none_or(|filter| filter.contains(&page.index))
     }) {
-        let mut interpreter = torcular_content::Interpreter::for_text_with_search(
+        let mut interpreter = torcular_content::Interpreter::for_text_with_search_and_fonts(
             &document,
             page.object_id,
             page.index,
             page.page_box.clone(),
             &search,
+            &mut font_cache,
         );
         if let Err(err) = interpreter.run_page(&document, page.object_id) {
             eprintln!("warning: page {}: {err}", page.index);
@@ -1547,12 +1553,15 @@ fn verify_output(path: &str, placements: &[serde_json::Value]) -> Result<(), Str
     drop(file);
     let info = torcular_content::document_info(&document).map_err(|error| error.to_string())?;
     let mut page_text = std::collections::BTreeMap::new();
+    let mut font_cache = torcular_content::FontCache::new();
     for page in &info.pages {
-        let mut interpreter = torcular_content::Interpreter::for_text(
+        let mut interpreter = torcular_content::Interpreter::for_text_with_search_and_fonts(
             &document,
             page.object_id,
             page.index,
             page.page_box.clone(),
+            &torcular_content::substitute::FontSearch::default(),
+            &mut font_cache,
         );
         if interpreter.run_page(&document, page.object_id).is_err() {
             continue;
