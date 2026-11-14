@@ -665,6 +665,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
             &search,
             &mut font_cache,
         );
+        interpreter.set_duplicate_flags(false);
         if interpreter.run_page(&document, page.object_id).is_err() {
             continue;
         }
@@ -1372,6 +1373,7 @@ fn emit_text_pages(
             &search,
             &mut font_cache,
         );
+        interpreter.set_duplicate_flags(false);
         if let Err(err) = interpreter.run_page(document, page.object_id) {
             eprintln!("warning: page {}: {err}", page.index);
             continue;
@@ -1500,6 +1502,7 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
             &search,
             &mut font_cache,
         );
+        interpreter.set_duplicate_flags(false);
         if let Err(err) = interpreter.run_page(&document, page.object_id) {
             eprintln!("warning: page {}: {err}", page.index);
             continue;
@@ -1563,6 +1566,7 @@ fn verify_output(path: &str, placements: &[serde_json::Value]) -> Result<(), Str
             &torcular_content::substitute::FontSearch::default(),
             &mut font_cache,
         );
+        interpreter.set_duplicate_flags(false);
         if interpreter.run_page(&document, page.object_id).is_err() {
             continue;
         }
