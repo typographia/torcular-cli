@@ -30,7 +30,7 @@ Usage:
   torcular xfa <file>                   read static XFA packets and data
                      [--json] [--packet NAME]
   torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
-                     [--font-dir DIR] [--eager]
+                     [--font-dir DIR] [--eager] [--fast-png]
   torcular write <in> <out>             write a PDF (M3)
   torcular overlay <in> <out> --text T [--page N --x X --y Y --size S --font FONT.ttf]
                                         append a text overlay (M3/M4)
@@ -509,7 +509,11 @@ fn render_page_document(
             return ExitCode::from(1);
         }
     };
-    if let Err(err) = torcular_render::write_png(&pixmap, std::path::Path::new(output)) {
+    let fast_png = args.iter().any(|arg| arg == "--fast-png")
+        || std::env::var_os("TORCULAR_FAST_PNG").is_some();
+    if let Err(err) =
+        torcular_render::write_png_with_speed(&pixmap, std::path::Path::new(output), fast_png)
+    {
         eprintln!("torcular render: {err}");
         return ExitCode::from(1);
     }
