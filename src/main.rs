@@ -1023,6 +1023,20 @@ fn print_json_pretty<T: serde::Serialize>(value: &T) -> serde_json::Result<()> {
     Ok(())
 }
 
+fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let needle = needle.as_bytes();
+        return haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle));
+    }
+    haystack.to_lowercase().contains(needle)
+}
+
 fn is_cjk(ch: char) -> bool {
     matches!(
         ch as u32,
@@ -1549,6 +1563,7 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
     let needle = query.to_lowercase();
     let search = font_search(args);
     let mut font_cache = torcular_content::FontCache::new();
+    let mut recycled_page: Option<torcular_layout::LayoutPage> = None;
     let mut records = Vec::new();
     let mut found = false;
     for page in info.pages.iter().filter(|page| {
@@ -1556,14 +1571,21 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
             .as_ref()
             .is_none_or(|filter| filter.contains(&page.index))
     }) {
-        let mut interpreter = torcular_content::Interpreter::for_text_with_search_and_fonts(
-            &document,
-            page.object_id,
-            page.index,
-            page.page_box.clone(),
-            &search,
-            &mut font_cache,
+        let page_layout = recycled_page.take().map_or_else(
+            || torcular_layout::LayoutPage::new(page.index, page.page_box.clone()),
+            |mut layout| {
+                layout.reset(page.index, page.page_box.clone());
+                layout
+            },
         );
+        let mut interpreter =
+            torcular_content::Interpreter::for_text_with_search_and_fonts_on_page(
+                &document,
+                page.object_id,
+                page_layout,
+                &search,
+                &mut font_cache,
+            );
         interpreter.set_duplicate_flags(false);
         interpreter.set_line_text(false);
         if let Err(err) = interpreter.run_page(&document, page.object_id) {
@@ -1574,7 +1596,7 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
         for block in &layout.blocks {
             for line in &block.lines {
                 let text = line_text(&layout, line);
-                if text.is_empty() || !text.to_lowercase().contains(&needle) {
+                if text.is_empty() || !contains_case_insensitive(&text, &needle) {
                     continue;
                 }
                 found = true;
@@ -1595,6 +1617,7 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
                 }
             }
         }
+        recycled_page = Some(layout);
     }
     if json {
         match serde_json::to_string_pretty(&records) {
