@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use std::process::ExitCode;
 
 use torcular_syntax::Object;
@@ -976,13 +977,36 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
 }
 
 fn line_text(line: &torcular_layout::Line) -> String {
-    line.runs
-        .iter()
-        .map(|run| run.text.as_str())
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    // Equivalent to concatenating run texts, splitting on Unicode
+    // whitespace and joining with single spaces, but in one pass and one
+    // allocation.
+    let mut text = String::with_capacity(line.text.len());
+    let mut pending_space = false;
+    for run in &line.runs {
+        for ch in run.text.chars() {
+            if ch.is_whitespace() {
+                pending_space = !text.is_empty();
+            } else {
+                if pending_space {
+                    text.push(' ');
+                    pending_space = false;
+                }
+                text.push(ch);
+            }
+        }
+    }
+    text
+}
+
+/// Stream pretty JSON straight to stdout instead of materialising the whole
+/// document string and printing it.
+fn print_json_pretty<T: serde::Serialize>(value: &T) -> serde_json::Result<()> {
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    serde_json::to_writer_pretty(&mut out, value)?;
+    let _ = writeln!(out);
+    let _ = out.flush();
+    Ok(())
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -1230,11 +1254,8 @@ fn layout_dump_page(
         eprintln!("warning: {diagnostic}");
     }
     let layout = interpreter.finish();
-    match serde_json::to_string_pretty(&layout) {
-        Ok(json) => {
-            println!("{json}");
-            ExitCode::SUCCESS
-        }
+    match print_json_pretty(&layout) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("torcular layout dump: JSON: {err}");
             ExitCode::from(1)
@@ -1356,6 +1377,12 @@ fn emit_text_pages(
 ) -> ExitCode {
     let search = font_search(args);
     let mut font_cache = torcular_content::FontCache::new();
+    // Plain text is written as pages finish instead of retaining every line
+    // until the end; trailing page separators are discarded at EOF.
+    let plain_output = !json && !map && !blocks;
+    let stdout = std::io::stdout();
+    let mut plain_out = std::io::BufWriter::new(stdout.lock());
+    let mut pending_blank_lines = 0usize;
     let mut plain = Vec::new();
     let mut records = Vec::new();
     let mut map_out = std::collections::BTreeMap::new();
@@ -1413,32 +1440,42 @@ fn emit_text_pages(
                             points(line.bbox.top),
                         ],
                     }));
+                } else if plain_output {
+                    for _ in 0..pending_blank_lines {
+                        let _ = writeln!(plain_out);
+                    }
+                    pending_blank_lines = 0;
+                    let _ = writeln!(plain_out, "{text}");
                 } else {
                     plain.push(text);
                 }
             }
         }
-        if !json && !map {
+        if plain_output {
+            pending_blank_lines += 1;
+        } else if !json && !map {
             plain.push(String::new());
         }
     }
 
     if map {
-        match serde_json::to_string_pretty(&map_out) {
-            Ok(text) => println!("{text}"),
+        match print_json_pretty(&map_out) {
+            Ok(()) => {}
             Err(err) => {
                 eprintln!("torcular text: JSON: {err}");
                 return ExitCode::from(1);
             }
         }
     } else if json {
-        match serde_json::to_string_pretty(&records) {
-            Ok(text) => println!("{text}"),
+        match print_json_pretty(&records) {
+            Ok(()) => {}
             Err(err) => {
                 eprintln!("torcular text: JSON: {err}");
                 return ExitCode::from(1);
             }
         }
+    } else if plain_output {
+        let _ = plain_out.flush();
     } else {
         // Drop the trailing blank separator so the last page ends cleanly.
         while plain.last().is_some_and(String::is_empty) {
