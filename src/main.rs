@@ -504,6 +504,7 @@ fn render_page_document(
         page.page_box.clone(),
         &search,
     );
+    interpreter.set_paint_glyphs(false);
     if let Err(err) = interpreter.run_page(document, page.object_id) {
         eprintln!("torcular render: {path}: {err}");
         return ExitCode::from(1);
@@ -668,6 +669,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         );
         interpreter.set_duplicate_flags(false);
         interpreter.set_line_text(false);
+        interpreter.set_paint_glyphs(false);
         if interpreter.run_page(&document, page.object_id).is_err() {
             continue;
         }
@@ -1438,6 +1440,7 @@ fn emit_text_pages(
             );
         interpreter.set_duplicate_flags(false);
         interpreter.set_line_text(false);
+        interpreter.set_paint_glyphs(false);
         if let Err(err) = interpreter.run_page(document, page.object_id) {
             eprintln!("warning: page {}: {err}", page.index);
             continue;
@@ -1588,6 +1591,7 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
             );
         interpreter.set_duplicate_flags(false);
         interpreter.set_line_text(false);
+        interpreter.set_paint_glyphs(false);
         if let Err(err) = interpreter.run_page(&document, page.object_id) {
             eprintln!("warning: page {}: {err}", page.index);
             continue;
@@ -1654,6 +1658,7 @@ fn verify_output(path: &str, placements: &[serde_json::Value]) -> Result<(), Str
         );
         interpreter.set_duplicate_flags(false);
         interpreter.set_line_text(false);
+        interpreter.set_paint_glyphs(false);
         if interpreter.run_page(&document, page.object_id).is_err() {
             continue;
         }
