@@ -988,7 +988,7 @@ fn line_text(layout: &torcular_layout::LayoutPage, line: &torcular_layout::Line)
         .iter()
         .map(|run| {
             if run.compact {
-                run.glyphs.len()
+                run.glyph_count()
             } else {
                 run.text.len()
             }
