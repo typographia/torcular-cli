@@ -700,7 +700,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                     continue;
                 };
                 let first = &block.lines[0];
-                let Some(first_run) = first.runs.first() else {
+                let Some(first_run) = layout.line_runs(first).first() else {
                     continue;
                 };
                 let base_size = first_run.font_size as f32 / 1_000_000.0;
@@ -754,8 +754,8 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         } else {
             for block in &layout.blocks {
                 for line in &block.lines {
-                    let source: String = line
-                        .runs
+                    let line_runs = layout.line_runs(line);
+                    let source: String = line_runs
                         .iter()
                         .map(|run| run.text.as_str())
                         .collect::<String>()
@@ -764,7 +764,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                     let Some(target) = translated(&map, &source) else {
                         continue;
                     };
-                    let Some(first) = line.runs.first() else {
+                    let Some(first) = line_runs.first() else {
                         continue;
                     };
                     let mut size = first.font_size as f32 / 1_000_000.0;
@@ -983,8 +983,8 @@ fn line_text(layout: &torcular_layout::LayoutPage, line: &torcular_layout::Line)
     // Equivalent to concatenating run texts, splitting on Unicode
     // whitespace and joining with single spaces, but in one pass and one
     // allocation.  Compact runs resolve their glyph range lazily.
-    let capacity: usize = line
-        .runs
+    let runs = layout.line_runs(line);
+    let capacity: usize = runs
         .iter()
         .map(|run| {
             if run.compact {
@@ -996,7 +996,7 @@ fn line_text(layout: &torcular_layout::LayoutPage, line: &torcular_layout::Line)
         .sum();
     let mut text = String::with_capacity(capacity.min(line.text.len().max(capacity)));
     let mut pending_space = false;
-    for run in &line.runs {
+    for run in runs {
         layout.for_each_run_text(run, |piece| {
             for ch in piece.chars() {
                 if ch.is_whitespace() {
