@@ -12,9 +12,10 @@ Usage:
                      [--font-dir DIR] [--eager]
   torcular text <file> [page]           extract line text (M1)
                      [--json | --map [--blocks]] [--font-dir DIR] [--pages N[-M],...]
-                     [--eager]
+                     [--order pdfium|structure] [--eager]
   torcular search <file> <query>        find text lines (M1)
                      [--json] [--font-dir DIR] [--pages N[-M],...]
+                     [--order pdfium|structure]
   torcular outline <file>               list bookmarks/outlines
                      [--json]
   torcular links <file>                 list link annotations
@@ -547,6 +548,29 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         .position(|arg| arg == flag)
         .and_then(|index| args.get(index + 1))
         .map(String::as_str)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextOrder {
+    Pdfium,
+    Structure,
+}
+
+fn parse_text_order(args: &[String]) -> Result<TextOrder, String> {
+    if args.iter().any(|arg| arg == "--reading-order" || arg == "--structure") {
+        return Ok(TextOrder::Structure);
+    }
+    let value = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--order="))
+        .or_else(|| flag_value(args, "--order"));
+    match value {
+        None | Some("pdfium") | Some("visual") => Ok(TextOrder::Pdfium),
+        Some("structure") | Some("reading") | Some("reading-order") => Ok(TextOrder::Structure),
+        Some(other) => Err(format!(
+            "unknown --order {other:?} (expected pdfium or structure)"
+        )),
+    }
 }
 
 fn flag_values<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
@@ -1312,6 +1336,13 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
             return ExitCode::from(2);
         }
     };
+    let order = match parse_text_order(args) {
+        Ok(order) => order,
+        Err(message) => {
+            eprintln!("torcular text: --order: {message}");
+            return ExitCode::from(2);
+        }
+    };
     let selected = |page: &torcular_content::PageInfo| {
         page_number.is_none_or(|number| page.index == number)
             && page_filter
@@ -1321,8 +1352,10 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
 
     // One selected page is the common `torcular text file.pdf N` case and
     // the case where an on-demand closure cannot re-fetch shared resources
-    // repeatedly; multi-page scans keep the eager loader.
-    if !force_eager(args) {
+    // repeatedly; multi-page scans keep the eager loader.  Structure order
+    // needs the catalog's /StructTreeRoot closure, which the page-only lazy
+    // document omits, so it takes the eager path.
+    if !force_eager(args) && order == TextOrder::Pdfium {
         if let Ok(mut lazy) =
             torcular_syntax::LazyDocument::open_file_with_password(path, password(args))
         {
@@ -1405,6 +1438,13 @@ fn emit_text_pages(
     blocks: bool,
     args: &[String],
 ) -> ExitCode {
+    let order = match parse_text_order(args) {
+        Ok(order) => order,
+        Err(message) => {
+            eprintln!("torcular text: --order: {message}");
+            return ExitCode::from(2);
+        }
+    };
     let search = font_search(args);
     let mut font_cache = torcular_content::FontCache::new();
     // Plain text is written as pages finish instead of retaining every line
@@ -1445,7 +1485,11 @@ fn emit_text_pages(
             eprintln!("warning: page {}: {err}", page.index);
             continue;
         }
-        let layout = interpreter.finish();
+        let mut layout = if blocks {
+            interpreter.finish()
+        } else {
+            interpreter.finish_ungrouped()
+        };
         if blocks {
             for block in &layout.blocks {
                 let sources = block
@@ -1461,14 +1505,30 @@ fn emit_text_pages(
             recycled_page = Some(layout);
             continue;
         }
-        for block in &layout.blocks {
-            for line in &block.lines {
-                let text = line_text(&layout, line);
-                if text.is_empty() {
+        let text_page = match order {
+            TextOrder::Pdfium => layout.build_pdfium_text_page(),
+            TextOrder::Structure => {
+                match torcular_content::textpage::structure_text_page(
+                    document,
+                    page.object_id,
+                    &layout,
+                ) {
+                    Ok(page) => page,
+                    Err(message) => {
+                        eprintln!("torcular text: page {}: {message}", page.index);
+                        recycled_page = Some(layout);
+                        continue;
+                    }
+                }
+            }
+        };
+        for line in &text_page.lines {
+                let text = line.text.as_str();
+                if text.trim().is_empty() {
                     continue;
                 }
                 if map {
-                    map_out.entry(text).or_insert_with(String::new);
+                    map_out.entry(text.to_string()).or_insert_with(String::new);
                 } else if json {
                     records.push(serde_json::json!({
                         "page": page.index,
@@ -1488,9 +1548,8 @@ fn emit_text_pages(
                     pending_blank_lines = 0;
                     let _ = writeln!(plain_out, "{text}");
                 } else {
-                    plain.push(text);
+                    plain.push(text.to_string());
                 }
-            }
         }
         if plain_output {
             pending_blank_lines += 1;
@@ -1533,6 +1592,13 @@ fn emit_text_pages(
 
 fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
     let json = args.iter().any(|arg| arg == "--json");
+    let order = match parse_text_order(args) {
+        Ok(order) => order,
+        Err(message) => {
+            eprintln!("torcular search: --order: {message}");
+            return ExitCode::from(2);
+        }
+    };
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -1596,29 +1662,44 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
             eprintln!("warning: page {}: {err}", page.index);
             continue;
         }
-        let layout = interpreter.finish();
-        for block in &layout.blocks {
-            for line in &block.lines {
-                let text = line_text(&layout, line);
-                if text.is_empty() || !contains_case_insensitive(&text, &needle) {
-                    continue;
+        let layout = interpreter.finish_ungrouped();
+        let text_page = match order {
+            TextOrder::Pdfium => layout.build_pdfium_text_page(),
+            TextOrder::Structure => {
+                match torcular_content::textpage::structure_text_page(
+                    &document,
+                    page.object_id,
+                    &layout,
+                ) {
+                    Ok(page) => page,
+                    Err(message) => {
+                        eprintln!("torcular search: page {}: {message}", page.index);
+                        recycled_page = Some(layout);
+                        continue;
+                    }
                 }
-                found = true;
-                if json {
-                    records.push(serde_json::json!({
-                        "page": page.index,
-                        "text": text,
-                        "baseline": points(line.baseline),
-                        "bbox": [
-                            points(line.bbox.left),
-                            points(line.bbox.bottom),
-                            points(line.bbox.right),
-                            points(line.bbox.top),
-                        ],
-                    }));
-                } else {
-                    println!("{}: {text}", page.index);
-                }
+            }
+        };
+        for line in &text_page.lines {
+            let text = line.text.as_str();
+            if text.trim().is_empty() || !contains_case_insensitive(text, &needle) {
+                continue;
+            }
+            found = true;
+            if json {
+                records.push(serde_json::json!({
+                    "page": page.index,
+                    "text": text,
+                    "baseline": points(line.baseline),
+                    "bbox": [
+                        points(line.bbox.left),
+                        points(line.bbox.bottom),
+                        points(line.bbox.right),
+                        points(line.bbox.top),
+                    ],
+                }));
+            } else {
+                println!("{}: {text}", page.index);
             }
         }
         recycled_page = Some(layout);
