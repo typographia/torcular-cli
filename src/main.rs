@@ -667,6 +667,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
             &mut font_cache,
         );
         interpreter.set_duplicate_flags(false);
+        interpreter.set_line_text(false);
         if interpreter.run_page(&document, page.object_id).is_err() {
             continue;
         }
@@ -1386,21 +1387,30 @@ fn emit_text_pages(
     let mut plain = Vec::new();
     let mut records = Vec::new();
     let mut map_out = std::collections::BTreeMap::new();
+    let mut recycled_page: Option<torcular_layout::LayoutPage> = None;
     for page in info.pages.iter().filter(|page| {
         page_number.is_none_or(|number| page.index == number)
             && page_filter
                 .as_ref()
                 .is_none_or(|filter| filter.contains(&page.index))
     }) {
-        let mut interpreter = torcular_content::Interpreter::for_text_with_search_and_fonts(
-            document,
-            page.object_id,
-            page.index,
-            page.page_box.clone(),
-            &search,
-            &mut font_cache,
+        let page_layout = recycled_page.take().map_or_else(
+            || torcular_layout::LayoutPage::new(page.index, page.page_box.clone()),
+            |mut layout| {
+                layout.reset(page.index, page.page_box.clone());
+                layout
+            },
         );
+        let mut interpreter =
+            torcular_content::Interpreter::for_text_with_search_and_fonts_on_page(
+                document,
+                page.object_id,
+                page_layout,
+                &search,
+                &mut font_cache,
+            );
         interpreter.set_duplicate_flags(false);
+        interpreter.set_line_text(false);
         if let Err(err) = interpreter.run_page(document, page.object_id) {
             eprintln!("warning: page {}: {err}", page.index);
             continue;
@@ -1418,6 +1428,7 @@ fn emit_text_pages(
                     map_out.entry(sources.join(" ")).or_insert_with(String::new);
                 }
             }
+            recycled_page = Some(layout);
             continue;
         }
         for block in &layout.blocks {
@@ -1456,6 +1467,7 @@ fn emit_text_pages(
         } else if !json && !map {
             plain.push(String::new());
         }
+        recycled_page = Some(layout);
     }
 
     if map {
@@ -1540,6 +1552,7 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
             &mut font_cache,
         );
         interpreter.set_duplicate_flags(false);
+        interpreter.set_line_text(false);
         if let Err(err) = interpreter.run_page(&document, page.object_id) {
             eprintln!("warning: page {}: {err}", page.index);
             continue;
@@ -1604,6 +1617,7 @@ fn verify_output(path: &str, placements: &[serde_json::Value]) -> Result<(), Str
             &mut font_cache,
         );
         interpreter.set_duplicate_flags(false);
+        interpreter.set_line_text(false);
         if interpreter.run_page(&document, page.object_id).is_err() {
             continue;
         }
