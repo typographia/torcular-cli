@@ -677,7 +677,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 let sources: Vec<String> = block
                     .lines
                     .iter()
-                    .map(line_text)
+                    .map(|line| line_text(&layout, line))
                     .filter(|text| !text.is_empty())
                     .collect();
                 if sources.is_empty() {
@@ -977,24 +977,37 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn line_text(line: &torcular_layout::Line) -> String {
+fn line_text(layout: &torcular_layout::LayoutPage, line: &torcular_layout::Line) -> String {
     // Equivalent to concatenating run texts, splitting on Unicode
     // whitespace and joining with single spaces, but in one pass and one
-    // allocation.
-    let mut text = String::with_capacity(line.text.len());
+    // allocation.  Compact runs resolve their glyph range lazily.
+    let capacity: usize = line
+        .runs
+        .iter()
+        .map(|run| {
+            if run.compact {
+                run.glyphs.len()
+            } else {
+                run.text.len()
+            }
+        })
+        .sum();
+    let mut text = String::with_capacity(capacity.min(line.text.len().max(capacity)));
     let mut pending_space = false;
     for run in &line.runs {
-        for ch in run.text.chars() {
-            if ch.is_whitespace() {
-                pending_space = !text.is_empty();
-            } else {
-                if pending_space {
-                    text.push(' ');
-                    pending_space = false;
+        layout.for_each_run_text(run, |piece| {
+            for ch in piece.chars() {
+                if ch.is_whitespace() {
+                    pending_space = !text.is_empty();
+                } else {
+                    if pending_space {
+                        text.push(' ');
+                        pending_space = false;
+                    }
+                    text.push(ch);
                 }
-                text.push(ch);
             }
-        }
+        });
     }
     text
 }
@@ -1421,7 +1434,7 @@ fn emit_text_pages(
                 let sources = block
                     .lines
                     .iter()
-                    .map(line_text)
+                    .map(|line| line_text(&layout, line))
                     .filter(|text| !text.is_empty())
                     .collect::<Vec<_>>();
                 if !sources.is_empty() {
@@ -1433,7 +1446,7 @@ fn emit_text_pages(
         }
         for block in &layout.blocks {
             for line in &block.lines {
-                let text = line_text(line);
+                let text = line_text(&layout, line);
                 if text.is_empty() {
                     continue;
                 }
@@ -1560,7 +1573,7 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
         let layout = interpreter.finish();
         for block in &layout.blocks {
             for line in &block.lines {
-                let text = line_text(line);
+                let text = line_text(&layout, line);
                 if text.is_empty() || !text.to_lowercase().contains(&needle) {
                     continue;
                 }
@@ -1626,7 +1639,7 @@ fn verify_output(path: &str, placements: &[serde_json::Value]) -> Result<(), Str
             .blocks
             .iter()
             .flat_map(|block| block.lines.iter())
-            .map(line_text)
+            .map(|line| line_text(&layout, line))
             .collect::<Vec<_>>()
             .join(" ");
         page_text.insert(page.index, text.split_whitespace().collect::<String>());
