@@ -175,7 +175,7 @@ fn main() -> ExitCode {
             (Some(input), Some(output)) => translate_dual_cli(input, output, &args),
             _ => {
                 eprintln!(
-                    "usage: torcular translate-dual <in> <out> --font FONT.ttf [--seed N] [--report FILE]"
+                    "usage: torcular translate-dual <in> <out> --font FONT.ttf [--seed N] [--mock zh|perturb] [--report FILE]"
                 );
                 ExitCode::from(2)
             }
@@ -636,6 +636,10 @@ fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
         .unwrap_or(1.5)
         .clamp(1.0, 3.0);
     let options = torcular_write::translate::TypesetOptions { line_skip, scale_floor, usable_height: 0.92 };
+    let mock = match flag_value(args, "--mock") {
+        Some("perturb") => torcular_write::translate::TranslateMock::Perturb,
+        _ => torcular_write::translate::TranslateMock::Zh,
+    };
 
     let bytes = match std::fs::read(input) {
         Ok(bytes) => bytes,
@@ -647,7 +651,7 @@ fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
     let input_file = torcular_syntax::PdfFile::from_bytes(bytes);
     let started = std::time::Instant::now();
     let (out_bytes, report) =
-        match torcular_write::translate::translate_dual(&input_file, &font_data, &options, seed) {
+        match torcular_write::translate::translate_dual(&input_file, &font_data, &options, seed, mock) {
             Ok(result) => result,
             Err(err) => {
                 eprintln!("torcular translate-dual: {input}: {err}");
