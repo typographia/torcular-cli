@@ -24,6 +24,7 @@ serde_json.workspace = true
 [features]
 default = []
 js-qjs = ["torcular-js/qjs"]
+freetype-text = ["torcular-render/freetype-text"]
 
 [lints]
 workspace = true
