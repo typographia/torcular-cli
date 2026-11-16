@@ -22,9 +22,9 @@ serde.workspace = true
 serde_json.workspace = true
 
 [features]
-default = []
+default = ["freetype-text"]
 js-qjs = ["torcular-js/qjs"]
-freetype-text = ["torcular-render/freetype-text"]
+freetype-text = ["torcular-render/freetype-text", "torcular-content/freetype-text"]
 
 [lints]
 workspace = true
