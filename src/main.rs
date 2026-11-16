@@ -12,10 +12,10 @@ Usage:
                      [--font-dir DIR] [--eager]
   torcular text <file> [page]           extract line text (M1)
                      [--json | --map [--blocks]] [--font-dir DIR] [--pages N[-M],...]
-                     [--order pdfium|structure] [--eager]
+                     [--order pdfium|structure|pdfcraft] [--eager]
   torcular search <file> <query>        find text lines (M1)
                      [--json] [--font-dir DIR] [--pages N[-M],...]
-                     [--order pdfium|structure]
+                     [--order pdfium|structure|pdfcraft]
   torcular outline <file>               list bookmarks/outlines
                      [--json]
   torcular links <file>                 list link annotations
@@ -554,6 +554,7 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 enum TextOrder {
     Pdfium,
     Structure,
+    Pdfcraft,
 }
 
 fn parse_text_order(args: &[String]) -> Result<TextOrder, String> {
@@ -567,8 +568,9 @@ fn parse_text_order(args: &[String]) -> Result<TextOrder, String> {
     match value {
         None | Some("pdfium") | Some("visual") => Ok(TextOrder::Pdfium),
         Some("structure") | Some("reading") | Some("reading-order") => Ok(TextOrder::Structure),
+        Some("pdfcraft") | Some("flow") => Ok(TextOrder::Pdfcraft),
         Some(other) => Err(format!(
-            "unknown --order {other:?} (expected pdfium or structure)"
+            "unknown --order {other:?} (expected pdfium, structure or pdfcraft)"
         )),
     }
 }
@@ -1510,6 +1512,7 @@ fn emit_text_pages(
         }
         let text_page = match order {
             TextOrder::Pdfium => layout.build_pdfium_text_page(),
+            TextOrder::Pdfcraft => layout.build_pdfcraft_text_page(),
             TextOrder::Structure => {
                 match torcular_content::textpage::structure_text_page(
                     document,
@@ -1668,6 +1671,7 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
         let layout = interpreter.finish_ungrouped();
         let text_page = match order {
             TextOrder::Pdfium => layout.build_pdfium_text_page(),
+            TextOrder::Pdfcraft => layout.build_pdfcraft_text_page(),
             TextOrder::Structure => {
                 match torcular_content::textpage::structure_text_page(
                     &document,
