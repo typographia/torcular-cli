@@ -54,6 +54,9 @@ matters more than peak memory.
 `render`, `write`, `overlay`, `translate` and `translate-dual` are wired.
 ";
 
+#[cfg(feature = "layout-head")]
+mod layout_head;
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -166,6 +169,8 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        #[cfg(feature = "layout-head")]
+        Some("layout-head") => std::process::ExitCode::from(layout_head::run(&args[1..])),
         Some("translate-dual") => match (args.get(1), args.get(2)) {
             (Some(input), Some(output)) => translate_dual_cli(input, output, &args),
             _ => {

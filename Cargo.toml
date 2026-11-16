@@ -24,6 +24,20 @@ serde_json.workspace = true
 [features]
 default = []
 js-qjs = ["torcular-js/qjs"]
+# S2b layout head: PP-DocLayoutV3 ONNX inference through a dynamically
+# loaded onnxruntime (ort load-dynamic — no static link, ~0 binding
+# delta; the libonnxruntime.so ships as a sidecar, not a dependency).
+layout-head = ["dep:ort", "dep:ndarray"]
 
 [lints]
 workspace = true
+
+[dependencies.ort]
+version = "2.0.0-rc.15"
+default-features = false
+features = ["load-dynamic", "ndarray"]
+optional = true
+
+[dependencies.ndarray]
+version = "0.17"
+optional = true
