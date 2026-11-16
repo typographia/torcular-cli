@@ -677,6 +677,12 @@ fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
                     if verification.passed { "PASS" } else { "FAIL" }
                 );
                 if !verification.passed {
+                    for (page, sample) in verification.missing.iter().take(8) {
+                        eprintln!("verify: missing sample on out page {page}: {sample:?}");
+                    }
+                    for (page, prefix) in verification.leaked.iter().take(8) {
+                        eprintln!("verify: leaked source on out page {page}: {prefix:?}");
+                    }
                     return ExitCode::from(1);
                 }
             }
