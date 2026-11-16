@@ -1352,10 +1352,8 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
 
     // One selected page is the common `torcular text file.pdf N` case and
     // the case where an on-demand closure cannot re-fetch shared resources
-    // repeatedly; multi-page scans keep the eager loader.  Structure order
-    // needs the catalog's /StructTreeRoot closure, which the page-only lazy
-    // document omits, so it takes the eager path.
-    if !force_eager(args) && order == TextOrder::Pdfium {
+    // repeatedly; multi-page scans keep the eager loader.
+    if !force_eager(args) {
         if let Ok(mut lazy) =
             torcular_syntax::LazyDocument::open_file_with_password(path, password(args))
         {
@@ -1363,7 +1361,12 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
                 let pages: Vec<torcular_content::PageInfo> =
                     info.pages.iter().filter(|page| selected(page)).cloned().collect();
                 if pages.len() == 1 {
-                    if let Ok(document) = lazy.page_document(pages[0].object_id) {
+                    let document = if order == TextOrder::Structure {
+                        lazy.page_document_with_structure(pages[0].object_id)
+                    } else {
+                        lazy.page_document(pages[0].object_id)
+                    };
+                    if let Ok(document) = document {
                         return emit_text_pages(
                             path,
                             &document,
