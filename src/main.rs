@@ -624,6 +624,11 @@ fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // Bold companion output font: a sibling of the requested regular face
+    // with `Regular` replaced by `Bold` (NotoSerifCJKsc-Regular.otf ->
+    // NotoSerifCJKsc-Bold.otf).  Optional — bold paragraphs fall back to
+    // the regular face when absent.
+    let bold_font_data = std::fs::read(font_path.replace("Regular", "Bold")).ok();
     let seed = flag_value(args, "--seed")
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0x5EED);
@@ -651,8 +656,14 @@ fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
     };
     let input_file = torcular_syntax::PdfFile::from_bytes(bytes);
     let started = std::time::Instant::now();
-    let (out_bytes, report) =
-        match torcular_write::translate::translate_dual(&input_file, &font_data, &options, seed, mock) {
+    let (out_bytes, report) = match torcular_write::translate::translate_dual_with_bold(
+        &input_file,
+        &font_data,
+        bold_font_data.as_deref(),
+        &options,
+        seed,
+        mock,
+    ) {
             Ok(result) => result,
             Err(err) => {
                 eprintln!("torcular translate-dual: {input}: {err}");
