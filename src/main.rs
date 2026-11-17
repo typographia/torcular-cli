@@ -175,8 +175,15 @@ fn main() -> ExitCode {
             (Some(input), Some(output)) => translate_dual_cli(input, output, &args),
             _ => {
                 eprintln!(
-                    "usage: torcular translate-dual <in> <out> --font FONT.ttf [--seed N] [--mock shift|zh|perturb] [--report FILE]"
+                    "usage: torcular translate-dual <in> <out> --font FONT.ttf [--seed N] [--mock shift|zh|perturb] [--cell-grid grid.json] [--report FILE]"
                 );
+                ExitCode::from(2)
+            }
+        },
+        Some("tables") => match args.get(1) {
+            Some(input) => tables_cli(input, &args),
+            _ => {
+                eprintln!("usage: torcular tables <file> [--pages N[-M],...] [--json]");
                 ExitCode::from(2)
             }
         },
@@ -609,6 +616,180 @@ fn font_search(args: &[String]) -> torcular_content::FontSearch {
 
 /// The whole-page dual translation entry: original pages untouched, a
 /// text-stripped clone right after each carrying the simulated translation.
+/// Table-candidate paragraphs for `tools/slanet-cells.py`: the row-like
+/// line-anchored paragraphs (the engine's own table signal) with their
+/// regions in PDF points.  The SLANet-plus tool turns each box into cells;
+/// `translate-dual --cell-grid` then applies the grid.
+fn tables_cli(path: &str, args: &[String]) -> ExitCode {
+    let json = args.iter().any(|arg| arg == "--json");
+    let page_filter = match parse_page_range(flag_value(args, "--pages")) {
+        Ok(filter) => filter,
+        Err(message) => {
+            eprintln!("torcular tables: --pages: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("torcular tables: {path}: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let document = match file.document_with_password(password(args)) {
+        Ok(document) => document,
+        Err(error) => {
+            eprintln!("torcular tables: {path}: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let info = match torcular_content::document_info(&document) {
+        Ok(info) => info,
+        Err(error) => {
+            eprintln!("torcular tables: {path}: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    const PT: f64 = 1_000_000.0;
+    let mut pages_json: Vec<serde_json::Value> = Vec::new();
+    for page in &info.pages {
+        if page_filter
+            .as_ref()
+            .is_some_and(|filter| !filter.contains(&page.index))
+        {
+            continue;
+        }
+        let mut interpreter = torcular_content::Interpreter::for_page(
+            &document,
+            page.object_id,
+            page.index,
+            page.page_box.clone(),
+        );
+        if interpreter.run_page(&document, page.object_id).is_err() {
+            continue;
+        }
+        let layout = interpreter.finish();
+        let height_pt = (page.page_box.crop.top - page.page_box.crop.bottom) as f64 / PT;
+        let (paragraphs, _, source_lines) =
+            torcular_layout::build_paragraphs_full(&layout, height_pt);
+        let mut tables: Vec<serde_json::Value> = Vec::new();
+        for (paragraph, lines) in paragraphs.iter().zip(&source_lines) {
+            if !paragraph.line_anchored || lines.len() < 2 {
+                continue;
+            }
+            let round = |value: i64| ((value as f64 / PT) * 100.0).round() / 100.0;
+            tables.push(serde_json::json!({
+                "box": [
+                    round(paragraph.region.left),
+                    round(paragraph.region.bottom),
+                    round(paragraph.region.right),
+                    round(paragraph.region.top),
+                ],
+                "lines": lines.len(),
+                "rows": lines.iter().filter(|line| line.segments.len() >= 2).count(),
+                "sample": paragraph
+                    .text
+                    .translatable_text()
+                    .chars()
+                    .take(48)
+                    .collect::<String>(),
+            }));
+        }
+        if !tables.is_empty() {
+            pages_json.push(serde_json::json!({ "page": page.index, "tables": tables }));
+        }
+    }
+    if json {
+        let payload = serde_json::json!({
+            "format": "torcular-tables-v1",
+            "pages": pages_json,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        for page in &pages_json {
+            let number = page.get("page").and_then(|page| page.as_u64()).unwrap_or(0);
+            if let Some(tables) = page.get("tables").and_then(|tables| tables.as_array()) {
+                for table in tables {
+                    println!(
+                        "page {number}: box {} lines {} rows {} sample {:?}",
+                        table.get("box").map(|box_| box_.to_string()).unwrap_or_default(),
+                        table.get("lines").and_then(|v| v.as_u64()).unwrap_or(0),
+                        table.get("rows").and_then(|v| v.as_u64()).unwrap_or(0),
+                        table.get("sample").and_then(|v| v.as_str()).unwrap_or(""),
+                    );
+                }
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// Loads a `torcular-cell-grid-v1` JSON (written by `tools/slanet-cells.py`):
+/// per page (1-based `page`), the detected tables and their cells.  All
+/// coordinates are PDF points (y-up); the engine works in micro-points.
+fn load_cell_grid(path: &str) -> Result<Vec<Vec<torcular_layout::TableGrid>>, String> {
+    const PT: f64 = 1_000_000.0;
+    let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| format!("{path}: {error}"))?;
+    let rect = |value: &serde_json::Value| -> Option<torcular_layout::Rect> {
+        let array = value.as_array()?;
+        if array.len() < 4 {
+            return None;
+        }
+        let get = |index: usize| array[index].as_f64().map(|v| (v * PT).round() as i64);
+        Some(torcular_layout::Rect {
+            left: get(0)?,
+            bottom: get(1)?,
+            right: get(2)?,
+            top: get(3)?,
+        })
+    };
+    let mut pages: Vec<Vec<torcular_layout::TableGrid>> = Vec::new();
+    let Some(entries) = value.get("pages").and_then(|pages| pages.as_array()) else {
+        return Ok(pages);
+    };
+    for entry in entries {
+        let page = entry.get("page").and_then(|page| page.as_u64()).unwrap_or(0) as usize;
+        if page == 0 {
+            continue;
+        }
+        let mut grids = Vec::new();
+        if let Some(tables) = entry.get("tables").and_then(|tables| tables.as_array()) {
+            for table in tables {
+                let Some(region) = table.get("box").and_then(rect) else {
+                    continue;
+                };
+                let mut cells = Vec::new();
+                if let Some(list) = table.get("cells").and_then(|cells| cells.as_array()) {
+                    for cell in list {
+                        if let Some(rect) = rect(cell) {
+                            cells.push(torcular_layout::CellBox {
+                                left: rect.left,
+                                bottom: rect.bottom,
+                                right: rect.right,
+                                top: rect.top,
+                            });
+                        }
+                    }
+                }
+                if !cells.is_empty() {
+                    grids.push(torcular_layout::TableGrid { region, cells });
+                }
+            }
+        }
+        if pages.len() < page {
+            pages.resize(page, Vec::new());
+        }
+        pages[page - 1] = grids;
+    }
+    Ok(pages)
+}
+
 fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
     let font_path = match flag_value(args, "--font") {
         Some(path) => path,
@@ -654,16 +835,41 @@ fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // Optional table cell grid (SLANet-plus output): table paragraphs on a
+    // covered page are split into one paragraph per cell and re-flowed
+    // inside their cell box.
+    let cell_grids = match flag_value(args, "--cell-grid") {
+        Some(path) => match load_cell_grid(&path) {
+            Ok(grids) => Some(grids),
+            Err(err) => {
+                eprintln!("torcular translate-dual: {err}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
     let input_file = torcular_syntax::PdfFile::from_bytes(bytes);
     let started = std::time::Instant::now();
-    let (out_bytes, report) = match torcular_write::translate::translate_dual_with_bold(
-        &input_file,
-        &font_data,
-        bold_font_data.as_deref(),
-        &options,
-        seed,
-        mock,
-    ) {
+    let result = match &cell_grids {
+        Some(grids) => torcular_write::translate::translate_dual_with_grid(
+            &input_file,
+            &font_data,
+            bold_font_data.as_deref(),
+            grids,
+            &options,
+            seed,
+            mock,
+        ),
+        None => torcular_write::translate::translate_dual_with_bold(
+            &input_file,
+            &font_data,
+            bold_font_data.as_deref(),
+            &options,
+            seed,
+            mock,
+        ),
+    };
+    let (out_bytes, report) = match result {
             Ok(result) => result,
             Err(err) => {
                 eprintln!("torcular translate-dual: {input}: {err}");
