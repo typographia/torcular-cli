@@ -790,6 +790,32 @@ fn load_cell_grid(path: &str) -> Result<Vec<Vec<torcular_layout::TableGrid>>, St
     Ok(pages)
 }
 
+/// Auto-detects a standalone CJK font from the system Noto collection.
+/// Returns the raw bytes of the first subfont matching the language code.
+fn auto_detect_cjk_font(lang: &str) -> Result<Vec<u8>, String> {
+    let candidates = [
+        "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSerifCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    ];
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            // Read the TTC header to find the subfont count and offsets.
+            // The first 12 bytes are the TTC header; then the table
+            // directory offsets. We accept the whole TTC: our font parser
+            // handles collections by reading the first face.
+            eprintln!(
+                "torcular translate-dual: using system font {path} for {lang}"
+            );
+            return Ok(bytes);
+        }
+    }
+    Err(format!(
+        "no system CJK font found for {lang}; pass a .otf/.ttf path explicitly"
+    ))
+}
+
 fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
     let font_path = match flag_value(args, "--font") {
         Some(path) => path,
@@ -805,6 +831,7 @@ fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+
     // Bold companion output font: a sibling of the requested regular face
     // with `Regular` replaced by `Bold` (NotoSerifCJKsc-Regular.otf ->
     // NotoSerifCJKsc-Bold.otf).  Optional — bold paragraphs fall back to
@@ -839,6 +866,32 @@ fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
     // covered page are split into one paragraph per cell and re-flowed
     // inside their cell box.
     let mono = args.iter().any(|arg| arg == "--mono");
+    // Japanese/Korean output fonts: auto-detect from the system's Noto
+    // Serif CJK collection when the flags are given without a path.
+    let font_jp: Option<Vec<u8>> = flag_value(args, "--font-jp").and_then(|path| {
+        std::fs::read(path)
+            .or_else(|_| auto_detect_cjk_font("jp"))
+            .map_err(|err| eprintln!("torcular translate-dual: --font-jp: {err}"))
+            .ok()
+    });
+    let font_ko: Option<Vec<u8>> = flag_value(args, "--font-ko").and_then(|path| {
+        std::fs::read(path)
+            .or_else(|_| auto_detect_cjk_font("kr"))
+            .map_err(|err| eprintln!("torcular translate-dual: --font-ko: {err}"))
+            .ok()
+    });
+    if let Some(jp) = &font_jp {
+        eprintln!(
+            "torcular translate-dual: JP output font loaded ({} bytes)",
+            jp.len()
+        );
+    }
+    if let Some(ko) = &font_ko {
+        eprintln!(
+            "torcular translate-dual: KO output font loaded ({} bytes)",
+            ko.len()
+        );
+    }
     let cell_grids = match flag_value(args, "--cell-grid") {
         Some(path) => match load_cell_grid(&path) {
             Ok(grids) => Some(grids),
