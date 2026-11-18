@@ -175,7 +175,7 @@ fn main() -> ExitCode {
             (Some(input), Some(output)) => translate_dual_cli(input, output, &args),
             _ => {
                 eprintln!(
-                    "usage: torcular translate-dual <in> <out> --font FONT.ttf [--seed N] [--mock shift|zh|perturb] [--cell-grid grid.json] [--report FILE] [--mono] [--font-map MAP.json]"
+                    "usage: torcular translate-dual <in> <out> --font FONT.ttf [--seed N] [--mock shift|zh|perturb] [--cell-grid grid.json] [--report FILE] [--mono] [--layout exact|native]"
                 );
                 ExitCode::from(2)
             }
@@ -848,7 +848,16 @@ fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
         .and_then(|value| value.parse::<f64>().ok())
         .unwrap_or(1.5)
         .clamp(1.0, 3.0);
-    let options = torcular_write::translate::TypesetOptions { line_skip, scale_floor, usable_height: 0.92 };
+    let layout = match flag_value(args, "--layout").unwrap_or("exact") {
+        "native" => torcular_write::translate::LayoutStrategy::Native,
+        _ => torcular_write::translate::LayoutStrategy::Exact,
+    };
+    let options = torcular_write::translate::TypesetOptions {
+        line_skip,
+        scale_floor,
+        usable_height: 0.92,
+        layout,
+    };
     let mock = match flag_value(args, "--mock").unwrap_or("shift") {
         "perturb" => torcular_write::translate::TranslateMock::Perturb,
         "zh" => torcular_write::translate::TranslateMock::Zh,
