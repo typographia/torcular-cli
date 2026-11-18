@@ -175,7 +175,7 @@ fn main() -> ExitCode {
             (Some(input), Some(output)) => translate_dual_cli(input, output, &args),
             _ => {
                 eprintln!(
-                    "usage: torcular translate-dual <in> <out> --font FONT.ttf [--seed N] [--mock shift|zh|perturb] [--cell-grid grid.json] [--report FILE]"
+                    "usage: torcular translate-dual <in> <out> --font FONT.ttf [--seed N] [--mock shift|zh|perturb] [--cell-grid grid.json] [--report FILE] [--mono] [--font-map MAP.json]"
                 );
                 ExitCode::from(2)
             }
@@ -838,6 +838,7 @@ fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
     // Optional table cell grid (SLANet-plus output): table paragraphs on a
     // covered page are split into one paragraph per cell and re-flowed
     // inside their cell box.
+    let mono = args.iter().any(|arg| arg == "--mono");
     let cell_grids = match flag_value(args, "--cell-grid") {
         Some(path) => match load_cell_grid(&path) {
             Ok(grids) => Some(grids),
@@ -876,6 +877,17 @@ fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
+    let out_bytes = if mono {
+        match torcular_write::translate::strip_source_pages(&out_bytes) {
+            Ok(mono) => mono,
+            Err(err) => {
+                eprintln!("torcular translate-dual: mono strip failed: {err}");
+                out_bytes
+            }
+        }
+    } else {
+        out_bytes
+    };
     if let Err(err) = std::fs::write(output, &out_bytes) {
         eprintln!("torcular translate-dual: {output}: {err}");
         return ExitCode::from(1);
