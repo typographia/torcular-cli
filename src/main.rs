@@ -40,6 +40,10 @@ Usage:
                      [--font-dir DIR] [--reflow] [--bilingual] [--in-place]
                      [--incremental] [--pages N[-M],...] [--report FILE] [--dry-run] [--verify]
                                         translation (M4)
+  torcular translate-dual <in> <out> --font FONT.ttf [--seed N]
+                     [--scale-floor F] [--line-skip F] [--report FILE]
+                     [--verify]
+                                        whole-page dual translation (M4)
   torcular --help
 
 Reading commands accept `--password PASSWORD` for encrypted PDFs.
@@ -47,8 +51,11 @@ Reading commands accept `--password PASSWORD` for encrypted PDFs.
 `--eager` (or `TORCULAR_EAGER=1`) loads the whole file instead when CPU time
 matters more than peak memory.
 `info`, `layout dump`, `text`, `search`, `forms`, `js`, `xfa`, `structure`,
-`render`, `write`, `overlay` and `translate` are wired.
+`render`, `write`, `overlay`, `translate` and `translate-dual` are wired.
 ";
+
+#[cfg(feature = "layout-head")]
+mod layout_head;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -159,6 +166,24 @@ fn main() -> ExitCode {
             (Some(input), Some(output)) => translate_pdf(input, output, &args),
             _ => {
                 eprintln!("usage: torcular translate <in> <out> --map MAP.json [--font FONT.ttf]");
+                ExitCode::from(2)
+            }
+        },
+        #[cfg(feature = "layout-head")]
+        Some("layout-head") => std::process::ExitCode::from(layout_head::run(&args[1..])),
+        Some("translate-dual") => match (args.get(1), args.get(2)) {
+            (Some(input), Some(output)) => translate_dual_cli(input, output, &args),
+            _ => {
+                eprintln!(
+                    "usage: torcular translate-dual <in> <out> --font FONT.ttf [--seed N] [--mock shift|zh|perturb] [--cell-grid grid.json] [--report FILE] [--mono] [--layout exact|native] [--mock shift|zh|perturb|llm] [--lang LANG]"
+                );
+                ExitCode::from(2)
+            }
+        },
+        Some("tables") => match args.get(1) {
+            Some(input) => tables_cli(input, &args),
+            _ => {
+                eprintln!("usage: torcular tables <file> [--pages N[-M],...] [--json]");
                 ExitCode::from(2)
             }
         },
@@ -589,6 +614,401 @@ fn font_search(args: &[String]) -> torcular_content::FontSearch {
         .map(std::path::PathBuf::from)
         .collect();
     torcular_content::FontSearch::from_environment_with(directories)
+}
+
+/// The whole-page dual translation entry: original pages untouched, a
+/// text-stripped clone right after each carrying the simulated translation.
+/// Table-candidate paragraphs for `tools/slanet-cells.py`: the row-like
+/// line-anchored paragraphs (the engine's own table signal) with their
+/// regions in PDF points.  The SLANet-plus tool turns each box into cells;
+/// `translate-dual --cell-grid` then applies the grid.
+fn tables_cli(path: &str, args: &[String]) -> ExitCode {
+    let json = args.iter().any(|arg| arg == "--json");
+    let page_filter = match parse_page_range(flag_value(args, "--pages")) {
+        Ok(filter) => filter,
+        Err(message) => {
+            eprintln!("torcular tables: --pages: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("torcular tables: {path}: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let document = match file.document_with_password(password(args)) {
+        Ok(document) => document,
+        Err(error) => {
+            eprintln!("torcular tables: {path}: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let info = match torcular_content::document_info(&document) {
+        Ok(info) => info,
+        Err(error) => {
+            eprintln!("torcular tables: {path}: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    const PT: f64 = 1_000_000.0;
+    let mut pages_json: Vec<serde_json::Value> = Vec::new();
+    for page in &info.pages {
+        if page_filter
+            .as_ref()
+            .is_some_and(|filter| !filter.contains(&page.index))
+        {
+            continue;
+        }
+        let mut interpreter = torcular_content::Interpreter::for_page(
+            &document,
+            page.object_id,
+            page.index,
+            page.page_box.clone(),
+        );
+        if interpreter.run_page(&document, page.object_id).is_err() {
+            continue;
+        }
+        let layout = interpreter.finish();
+        let height_pt = (page.page_box.crop.top - page.page_box.crop.bottom) as f64 / PT;
+        let (paragraphs, _, source_lines) =
+            torcular_layout::build_paragraphs_full(&layout, height_pt);
+        let mut tables: Vec<serde_json::Value> = Vec::new();
+        for (paragraph, lines) in paragraphs.iter().zip(&source_lines) {
+            if !paragraph.line_anchored || lines.len() < 2 {
+                continue;
+            }
+            let round = |value: i64| ((value as f64 / PT) * 100.0).round() / 100.0;
+            tables.push(serde_json::json!({
+                "box": [
+                    round(paragraph.region.left),
+                    round(paragraph.region.bottom),
+                    round(paragraph.region.right),
+                    round(paragraph.region.top),
+                ],
+                "lines": lines.len(),
+                "rows": lines.iter().filter(|line| line.segments.len() >= 2).count(),
+                "sample": paragraph
+                    .text
+                    .translatable_text()
+                    .chars()
+                    .take(48)
+                    .collect::<String>(),
+            }));
+        }
+        if !tables.is_empty() {
+            pages_json.push(serde_json::json!({ "page": page.index, "tables": tables }));
+        }
+    }
+    if json {
+        let payload = serde_json::json!({
+            "format": "torcular-tables-v1",
+            "pages": pages_json,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        for page in &pages_json {
+            let number = page.get("page").and_then(|page| page.as_u64()).unwrap_or(0);
+            if let Some(tables) = page.get("tables").and_then(|tables| tables.as_array()) {
+                for table in tables {
+                    println!(
+                        "page {number}: box {} lines {} rows {} sample {:?}",
+                        table.get("box").map(|box_| box_.to_string()).unwrap_or_default(),
+                        table.get("lines").and_then(|v| v.as_u64()).unwrap_or(0),
+                        table.get("rows").and_then(|v| v.as_u64()).unwrap_or(0),
+                        table.get("sample").and_then(|v| v.as_str()).unwrap_or(""),
+                    );
+                }
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// Loads a `torcular-cell-grid-v1` JSON (written by `tools/slanet-cells.py`):
+/// per page (1-based `page`), the detected tables and their cells.  All
+/// coordinates are PDF points (y-up); the engine works in micro-points.
+fn load_cell_grid(path: &str) -> Result<Vec<Vec<torcular_layout::TableGrid>>, String> {
+    const PT: f64 = 1_000_000.0;
+    let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| format!("{path}: {error}"))?;
+    let rect = |value: &serde_json::Value| -> Option<torcular_layout::Rect> {
+        let array = value.as_array()?;
+        if array.len() < 4 {
+            return None;
+        }
+        let get = |index: usize| array[index].as_f64().map(|v| (v * PT).round() as i64);
+        Some(torcular_layout::Rect {
+            left: get(0)?,
+            bottom: get(1)?,
+            right: get(2)?,
+            top: get(3)?,
+        })
+    };
+    let mut pages: Vec<Vec<torcular_layout::TableGrid>> = Vec::new();
+    let Some(entries) = value.get("pages").and_then(|pages| pages.as_array()) else {
+        return Ok(pages);
+    };
+    for entry in entries {
+        let page = entry.get("page").and_then(|page| page.as_u64()).unwrap_or(0) as usize;
+        if page == 0 {
+            continue;
+        }
+        let mut grids = Vec::new();
+        if let Some(tables) = entry.get("tables").and_then(|tables| tables.as_array()) {
+            for table in tables {
+                let Some(region) = table.get("box").and_then(rect) else {
+                    continue;
+                };
+                let mut cells = Vec::new();
+                if let Some(list) = table.get("cells").and_then(|cells| cells.as_array()) {
+                    for cell in list {
+                        if let Some(rect) = rect(cell) {
+                            cells.push(torcular_layout::CellBox {
+                                left: rect.left,
+                                bottom: rect.bottom,
+                                right: rect.right,
+                                top: rect.top,
+                            });
+                        }
+                    }
+                }
+                if !cells.is_empty() {
+                    grids.push(torcular_layout::TableGrid { region, cells });
+                }
+            }
+        }
+        if pages.len() < page {
+            pages.resize(page, Vec::new());
+        }
+        pages[page - 1] = grids;
+    }
+    Ok(pages)
+}
+
+/// Auto-detects a standalone CJK font from the system Noto collection.
+/// Returns the raw bytes of the first subfont matching the language code.
+fn auto_detect_cjk_font(lang: &str) -> Result<Vec<u8>, String> {
+    let candidates = [
+        "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSerifCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    ];
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            // Read the TTC header to find the subfont count and offsets.
+            // The first 12 bytes are the TTC header; then the table
+            // directory offsets. We accept the whole TTC: our font parser
+            // handles collections by reading the first face.
+            eprintln!(
+                "torcular translate-dual: using system font {path} for {lang}"
+            );
+            return Ok(bytes);
+        }
+    }
+    Err(format!(
+        "no system CJK font found for {lang}; pass a .otf/.ttf path explicitly"
+    ))
+}
+
+fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
+    let font_path = match flag_value(args, "--font") {
+        Some(path) => path,
+        None => {
+            eprintln!("torcular translate-dual: --font FONT.ttf is required (output face)");
+            return ExitCode::from(2);
+        }
+    };
+    let font_data = match std::fs::read(&font_path) {
+        Ok(data) => data,
+        Err(err) => {
+            eprintln!("torcular translate-dual: {font_path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    // Bold companion output font: a sibling of the requested regular face
+    // with `Regular` replaced by `Bold` (NotoSerifCJKsc-Regular.otf ->
+    // NotoSerifCJKsc-Bold.otf).  Optional — bold paragraphs fall back to
+    // the regular face when absent.
+    let bold_font_data = std::fs::read(font_path.replace("Regular", "Bold")).ok();
+    let seed = flag_value(args, "--seed")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0x5EED);
+    let scale_floor = flag_value(args, "--scale-floor")
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(0.3)
+        .clamp(0.1, 1.0);
+    let line_skip = flag_value(args, "--line-skip")
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(1.5)
+        .clamp(1.0, 3.0);
+    let layout = match flag_value(args, "--layout").unwrap_or("exact") {
+        "native" => torcular_write::translate::LayoutStrategy::Native,
+        _ => torcular_write::translate::LayoutStrategy::Exact,
+    };
+    let options = torcular_write::translate::TypesetOptions {
+        line_skip,
+        scale_floor,
+        usable_height: 0.92,
+        layout,
+    };
+    let mock = match flag_value(args, "--mock").unwrap_or("shift") {
+        "perturb" => torcular_write::translate::TranslateMock::Perturb,
+        "zh" => torcular_write::translate::TranslateMock::Zh,
+        "llm" => torcular_write::translate::TranslateMock::Llm,
+        _ => torcular_write::translate::TranslateMock::Shift,
+    };
+    // Target language for LLM mode (defaults to Chinese).
+    if let Some(lang) = flag_value(args, "--lang") {
+        std::env::set_var("TARGET_LANG", &lang);
+    }
+
+    let bytes = match std::fs::read(input) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("torcular translate-dual: {input}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    // Optional table cell grid (SLANet-plus output): table paragraphs on a
+    // covered page are split into one paragraph per cell and re-flowed
+    // inside their cell box.
+    let mono = args.iter().any(|arg| arg == "--mono");
+    // Japanese/Korean output fonts: auto-detect from the system's Noto
+    // Serif CJK collection when the flags are given without a path.
+    let font_jp: Option<Vec<u8>> = flag_value(args, "--font-jp").and_then(|path| {
+        std::fs::read(path)
+            .or_else(|_| auto_detect_cjk_font("jp"))
+            .map_err(|err| eprintln!("torcular translate-dual: --font-jp: {err}"))
+            .ok()
+    });
+    let font_ko: Option<Vec<u8>> = flag_value(args, "--font-ko").and_then(|path| {
+        std::fs::read(path)
+            .or_else(|_| auto_detect_cjk_font("kr"))
+            .map_err(|err| eprintln!("torcular translate-dual: --font-ko: {err}"))
+            .ok()
+    });
+    if let Some(jp) = &font_jp {
+        eprintln!(
+            "torcular translate-dual: JP output font loaded ({} bytes)",
+            jp.len()
+        );
+    }
+    if let Some(ko) = &font_ko {
+        eprintln!(
+            "torcular translate-dual: KO output font loaded ({} bytes)",
+            ko.len()
+        );
+    }
+    let cell_grids = match flag_value(args, "--cell-grid") {
+        Some(path) => match load_cell_grid(&path) {
+            Ok(grids) => Some(grids),
+            Err(err) => {
+                eprintln!("torcular translate-dual: {err}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+    let input_file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let started = std::time::Instant::now();
+    let result = match &cell_grids {
+        Some(grids) => torcular_write::translate::translate_dual_with_grid(
+            &input_file,
+            &font_data,
+            bold_font_data.as_deref(),
+            grids,
+            &options,
+            seed,
+            mock,
+        ),
+        None => torcular_write::translate::translate_dual_with_bold(
+            &input_file,
+            &font_data,
+            bold_font_data.as_deref(),
+            &options,
+            seed,
+            mock,
+        ),
+    };
+    let (out_bytes, report) = match result {
+            Ok(result) => result,
+            Err(err) => {
+                eprintln!("torcular translate-dual: {input}: {err}");
+                return ExitCode::from(1);
+            }
+        };
+    let out_bytes = if mono {
+        match torcular_write::translate::strip_source_pages(&out_bytes) {
+            Ok(mono) => mono,
+            Err(err) => {
+                eprintln!("torcular translate-dual: mono strip failed: {err}");
+                out_bytes
+            }
+        }
+    } else {
+        out_bytes
+    };
+    if let Err(err) = std::fs::write(output, &out_bytes) {
+        eprintln!("torcular translate-dual: {output}: {err}");
+        return ExitCode::from(1);
+    }
+
+    if args.iter().any(|arg| arg == "--verify") {
+        match torcular_write::translate::verify_dual(&out_bytes, &report) {
+            Ok(verification) => {
+                println!(
+                    "verify: {} pages (expected {}), {} checks, {} missing, {} leaked -> {}",
+                    verification.pages_found,
+                    verification.pages_expected,
+                    verification.checked,
+                    verification.missing.len(),
+                    verification.leaked.len(),
+                    if verification.passed { "PASS" } else { "FAIL" }
+                );
+                if !verification.passed {
+                    for (page, sample) in verification.missing.iter().take(8) {
+                        eprintln!("verify: missing sample on out page {page}: {sample:?}");
+                    }
+                    for (page, prefix) in verification.leaked.iter().take(8) {
+                        eprintln!("verify: leaked source on out page {page}: {prefix:?}");
+                    }
+                    return ExitCode::from(1);
+                }
+            }
+            Err(err) => {
+                eprintln!("torcular translate-dual: verify: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    let report_json = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into());
+    if let Some(report_path) = flag_value(args, "--report") {
+        if let Err(err) = std::fs::write(report_path, &report_json) {
+            eprintln!("torcular translate-dual: report: {err}");
+            return ExitCode::from(1);
+        }
+    }
+    println!(
+        "torcular translate-dual: {} pages, {} paragraphs translated ({} overflowed) in {:.1}s -> {output}",
+        report.pages.len(),
+        report.translated,
+        report.overflowed,
+        started.elapsed().as_secs_f64()
+    );
+    if flag_value(args, "--report").is_none() {
+        println!("{report_json}");
+    }
+    ExitCode::SUCCESS
 }
 
 fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
