@@ -175,7 +175,7 @@ fn main() -> ExitCode {
             (Some(input), Some(output)) => translate_dual_cli(input, output, &args),
             _ => {
                 eprintln!(
-                    "usage: torcular translate-dual <in> <out> --font FONT.ttf [--seed N] [--mock shift|zh|perturb] [--cell-grid grid.json] [--report FILE] [--mono] [--layout exact|native]"
+                    "usage: torcular translate-dual <in> <out> --font FONT.ttf [--seed N] [--mock shift|zh|perturb] [--cell-grid grid.json] [--report FILE] [--mono] [--layout exact|native] [--mock shift|zh|perturb|llm] [--lang LANG]"
                 );
                 ExitCode::from(2)
             }
@@ -861,8 +861,13 @@ fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
     let mock = match flag_value(args, "--mock").unwrap_or("shift") {
         "perturb" => torcular_write::translate::TranslateMock::Perturb,
         "zh" => torcular_write::translate::TranslateMock::Zh,
+        "llm" => torcular_write::translate::TranslateMock::Llm,
         _ => torcular_write::translate::TranslateMock::Shift,
     };
+    // Target language for LLM mode (defaults to Chinese).
+    if let Some(lang) = flag_value(args, "--lang") {
+        std::env::set_var("TARGET_LANG", &lang);
+    }
 
     let bytes = match std::fs::read(input) {
         Ok(bytes) => bytes,
