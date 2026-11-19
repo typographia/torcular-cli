@@ -11,11 +11,11 @@ Usage:
   torcular layout dump <file> [page]    dump the layout IR as JSON (M1)
                      [--font-dir DIR] [--eager]
   torcular text <file> [page]           extract line text (M1)
-                     [--json | --map [--blocks]] [--font-dir DIR] [--pages N[-M],...]
-                     [--order pdfium|structure] [--eager]
+                     [--json | --map [--blocks] | --chunks] [--font-dir DIR] [--pages N[-M],...]
+                     [--order pdfium|structure|pdfcraft] [--eager]
   torcular search <file> <query>        find text lines (M1)
                      [--json] [--font-dir DIR] [--pages N[-M],...]
-                     [--order pdfium|structure]
+                     [--order pdfium|structure|pdfcraft]
   torcular outline <file>               list bookmarks/outlines
                      [--json]
   torcular links <file>                 list link annotations
@@ -579,6 +579,7 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 enum TextOrder {
     Pdfium,
     Structure,
+    Pdfcraft,
 }
 
 fn parse_text_order(args: &[String]) -> Result<TextOrder, String> {
@@ -592,8 +593,9 @@ fn parse_text_order(args: &[String]) -> Result<TextOrder, String> {
     match value {
         None | Some("pdfium") | Some("visual") => Ok(TextOrder::Pdfium),
         Some("structure") | Some("reading") | Some("reading-order") => Ok(TextOrder::Structure),
+        Some("pdfcraft") | Some("flow") => Ok(TextOrder::Pdfcraft),
         Some(other) => Err(format!(
-            "unknown --order {other:?} (expected pdfium or structure)"
+            "unknown --order {other:?} (expected pdfium, structure or pdfcraft)"
         )),
     }
 }
@@ -1741,8 +1743,9 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
     let json = args.iter().any(|arg| arg == "--json");
     let map = args.iter().any(|arg| arg == "--map");
     let blocks = args.iter().any(|arg| arg == "--blocks");
-    if json && map {
-        eprintln!("torcular text: --json and --map cannot be combined");
+    let chunks = args.iter().any(|arg| arg == "--chunks");
+    if json && map || chunks && (json || map || blocks) {
+        eprintln!("torcular text: --json, --map and --chunks cannot be combined");
         return ExitCode::from(2);
     }
     if blocks && !map {
@@ -1872,12 +1875,14 @@ fn emit_text_pages(
     let mut font_cache = torcular_content::FontCache::new();
     // Plain text is written as pages finish instead of retaining every line
     // until the end; trailing page separators are discarded at EOF.
-    let plain_output = !json && !map && !blocks;
+    let chunks = args.iter().any(|arg| arg == "--chunks");
+    let plain_output = !json && !map && !blocks && !chunks;
     let stdout = std::io::stdout();
     let mut plain_out = std::io::BufWriter::new(stdout.lock());
     let mut pending_blank_lines = 0usize;
     let mut plain = Vec::new();
     let mut records = Vec::new();
+    let mut chunk_pages = Vec::new();
     let mut map_out = std::collections::BTreeMap::new();
     let mut recycled_page: Option<torcular_layout::LayoutPage> = None;
     for page in info.pages.iter().filter(|page| {
@@ -1930,6 +1935,7 @@ fn emit_text_pages(
         }
         let text_page = match order {
             TextOrder::Pdfium => layout.build_pdfium_text_page(),
+            TextOrder::Pdfcraft => layout.build_pdfcraft_text_page(),
             TextOrder::Structure => {
                 match torcular_content::textpage::structure_text_page(
                     document,
@@ -1945,6 +1951,39 @@ fn emit_text_pages(
                 }
             }
         };
+        if chunks {
+            let page_chunks = layout
+                .build_pdfjs_chunks()
+                .into_iter()
+                .map(|chunk| {
+                    serde_json::json!({
+                        "str": chunk.text,
+                        "dir": match chunk.dir {
+                            torcular_layout::TextDirection::Ltr => "ltr",
+                            torcular_layout::TextDirection::Rtl => "rtl",
+                        },
+                        "width": points(chunk.width),
+                        "height": points(chunk.height),
+                        "transform": chunk.transform.iter().map(|value| points(*value)).collect::<Vec<_>>(),
+                        "fontName": chunk.font.as_ref(),
+                        "fontSize": points(chunk.font_size),
+                        "hasEOL": chunk.has_eol,
+                        "bbox": [
+                            points(chunk.bbox.left),
+                            points(chunk.bbox.bottom),
+                            points(chunk.bbox.right),
+                            points(chunk.bbox.top),
+                        ],
+                    })
+                })
+                .collect::<Vec<_>>();
+            chunk_pages.push(serde_json::json!({
+                "page": page.index,
+                "chunks": page_chunks,
+            }));
+            recycled_page = Some(layout);
+            continue;
+        }
         for line in &text_page.lines {
                 let text = line.text.as_str();
                 if text.trim().is_empty() {
@@ -1982,7 +2021,15 @@ fn emit_text_pages(
         recycled_page = Some(layout);
     }
 
-    if map {
+    if chunks {
+        match print_json_pretty(&chunk_pages) {
+            Ok(()) => {}
+            Err(err) => {
+                eprintln!("torcular text: JSON: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else if map {
         match print_json_pretty(&map_out) {
             Ok(()) => {}
             Err(err) => {
@@ -2088,6 +2135,7 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
         let layout = interpreter.finish_ungrouped();
         let text_page = match order {
             TextOrder::Pdfium => layout.build_pdfium_text_page(),
+            TextOrder::Pdfcraft => layout.build_pdfcraft_text_page(),
             TextOrder::Structure => {
                 match torcular_content::textpage::structure_text_page(
                     &document,
