@@ -23,6 +23,8 @@ serde_json.workspace = true
 
 [features]
 default = ["freetype-text"]
+# Optional HarfBuzz glyph-id path for FreeText /RC runs.
+harfbuzz = ["torcular-content/harfbuzz"]
 js-qjs = ["torcular-js/qjs"]
 freetype-text = ["torcular-render/freetype-text", "torcular-content/freetype-text"]
 # S2b layout head: PP-DocLayoutV3 ONNX inference through a dynamically
