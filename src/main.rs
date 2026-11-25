@@ -580,6 +580,7 @@ enum TextOrder {
     Pdfium,
     Structure,
     Pdfcraft,
+    Item,
 }
 
 fn parse_text_order(args: &[String]) -> Result<TextOrder, String> {
@@ -594,8 +595,9 @@ fn parse_text_order(args: &[String]) -> Result<TextOrder, String> {
         None | Some("pdfium") | Some("visual") => Ok(TextOrder::Pdfium),
         Some("structure") | Some("reading") | Some("reading-order") => Ok(TextOrder::Structure),
         Some("pdfcraft") | Some("flow") => Ok(TextOrder::Pdfcraft),
+        Some("item") | Some("items") => Ok(TextOrder::Item),
         Some(other) => Err(format!(
-            "unknown --order {other:?} (expected pdfium, structure or pdfcraft)"
+            "unknown --order {other:?} (expected pdfium, structure, pdfcraft or item)"
         )),
     }
 }
@@ -1941,6 +1943,7 @@ fn emit_text_pages(
         let text_page = match order {
             TextOrder::Pdfium => layout.build_pdfium_text_page(),
             TextOrder::Pdfcraft => layout.build_pdfcraft_text_page(),
+            TextOrder::Item => layout.build_item_text_page(),
             TextOrder::Structure => {
                 match torcular_content::textpage::structure_text_page(
                     document,
@@ -2141,6 +2144,7 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
         let text_page = match order {
             TextOrder::Pdfium => layout.build_pdfium_text_page(),
             TextOrder::Pdfcraft => layout.build_pdfcraft_text_page(),
+            TextOrder::Item => layout.build_item_text_page(),
             TextOrder::Structure => {
                 match torcular_content::textpage::structure_text_page(
                     &document,
