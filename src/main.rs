@@ -10,6 +10,8 @@ Usage:
   torcular info <file>                 show the header, size and page count (M0)
   torcular layout dump <file> [page]    dump the layout IR as JSON (M1)
                      [--font-dir DIR] [--eager] [--items]
+  torcular layout items <file> [page]   item-level layout for translation/OCR fusion
+                     (schema torcular.layout-items.v1)
   torcular text <file> [page]           extract line text (M1)
                      [--json | --map [--blocks] | --chunks] [--font-dir DIR] [--pages N[-M],...]
                      [--order pdfium|structure|pdfcraft] [--eager]
@@ -78,15 +80,28 @@ fn main() -> ExitCode {
                         .get(3)
                         .and_then(|value| value.parse().ok())
                         .unwrap_or(1);
-                    layout_dump(path, page, &args)
+                    layout_dump(path, page, &args, LayoutMode::Dump)
                 }
                 None => {
                     eprintln!("torcular layout dump: missing file");
                     ExitCode::from(2)
                 }
             },
+            Some("items") => match args.get(2) {
+                Some(path) => {
+                    let page = args
+                        .get(3)
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(1);
+                    layout_dump(path, page, &args, LayoutMode::Items)
+                }
+                None => {
+                    eprintln!("torcular layout items: missing file");
+                    ExitCode::from(2)
+                }
+            },
             _ => {
-                eprintln!("usage: torcular layout dump <file> [page]");
+                eprintln!("usage: torcular layout dump|items <file> [page]");
                 ExitCode::from(2)
             }
         },
@@ -576,6 +591,12 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LayoutMode {
+    Dump,
+    Items,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum TextOrder {
     Pdfium,
     Structure,
@@ -1664,10 +1685,15 @@ fn write_pdf(input: &str, output: &str, full: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn layout_dump(path: &str, page_number: u32, args: &[String]) -> ExitCode {
+fn layout_dump(
+    path: &str,
+    page_number: u32,
+    args: &[String],
+    mode: LayoutMode,
+) -> ExitCode {
     if !force_eager(args) {
         if let Some((document, page, _pages)) = lazy_page(path, page_number, password(args)) {
-            return layout_dump_page(path, &page, &document, args);
+            return layout_dump_page(path, &page, &document, args, mode);
         }
     }
 
@@ -1708,7 +1734,7 @@ fn layout_dump(path: &str, page_number: u32, args: &[String]) -> ExitCode {
         );
         return ExitCode::from(1);
     };
-    layout_dump_page(path, page, &document, args)
+    layout_dump_page(path, page, &document, args, mode)
 }
 
 fn layout_dump_page(
@@ -1716,6 +1742,7 @@ fn layout_dump_page(
     page: &torcular_content::PageInfo,
     document: &torcular_syntax::Document,
     args: &[String],
+    mode: LayoutMode,
 ) -> ExitCode {
     let mut interpreter = torcular_content::Interpreter::for_text_with_search(
         document,
@@ -1732,10 +1759,33 @@ fn layout_dump_page(
         eprintln!("warning: {diagnostic}");
     }
     let layout = interpreter.finish();
-    let result = if args.iter().any(|arg| arg == "--items") {
-        print_json_pretty(&layout.text_item_lines())
-    } else {
-        print_json_pretty(&layout)
+    let result = match mode {
+        LayoutMode::Items => {
+            let media = &page.page_box.media;
+            let crop = &page.page_box.crop;
+            let report = serde_json::json!({
+                "schema": "torcular.layout-items.v1",
+                "page": page.index,
+                "units": "pt",
+                "origin": "bottom-left",
+                "page_box": {
+                    "media": [points(media.left), points(media.bottom), points(media.right), points(media.top)],
+                    "crop": [points(crop.left), points(crop.bottom), points(crop.right), points(crop.top)],
+                    "rotate": page.page_box.rotate,
+                    "user_unit": page.page_box.user_unit_micro as f64 / 1_000_000.0,
+                },
+                "items": layout.text_items(),
+                "lines": layout.text_item_lines(),
+            });
+            print_json_pretty(&report)
+        }
+        LayoutMode::Dump => {
+            if args.iter().any(|arg| arg == "--items") {
+                print_json_pretty(&layout.text_item_lines())
+            } else {
+                print_json_pretty(&layout)
+            }
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
