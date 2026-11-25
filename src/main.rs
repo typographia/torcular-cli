@@ -9,7 +9,7 @@ torcular — a pure-Rust PDF engine
 Usage:
   torcular info <file>                 show the header, size and page count (M0)
   torcular layout dump <file> [page]    dump the layout IR as JSON (M1)
-                     [--font-dir DIR] [--eager]
+                     [--font-dir DIR] [--eager] [--items]
   torcular text <file> [page]           extract line text (M1)
                      [--json | --map [--blocks] | --chunks] [--font-dir DIR] [--pages N[-M],...]
                      [--order pdfium|structure|pdfcraft] [--eager]
@@ -1730,7 +1730,12 @@ fn layout_dump_page(
         eprintln!("warning: {diagnostic}");
     }
     let layout = interpreter.finish();
-    match print_json_pretty(&layout) {
+    let result = if args.iter().any(|arg| arg == "--items") {
+        print_json_pretty(&layout.text_item_lines())
+    } else {
+        print_json_pretty(&layout)
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("torcular layout dump: JSON: {err}");
