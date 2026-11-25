@@ -2010,6 +2010,19 @@ fn emit_text_pages(
                             points(line.bbox.right),
                             points(line.bbox.top),
                         ],
+                        "transform": line.transform.map(|matrix| {
+                            matrix
+                                .iter()
+                                .map(|value| points(*value))
+                                .collect::<Vec<_>>()
+                        }),
+                        "fontName": line.font.as_deref(),
+                        "dir": line.dir.map(|dir| match dir {
+                            torcular_layout::TextDirection::Ltr => "ltr",
+                            torcular_layout::TextDirection::Rtl => "rtl",
+                        }),
+                        "fontSize": points(line.font_size),
+                        "hasEOL": line.has_eol,
                     }));
                 } else if plain_output {
                     for _ in 0..pending_blank_lines {
