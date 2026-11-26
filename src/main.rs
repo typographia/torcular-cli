@@ -23,6 +23,7 @@ Usage:
   torcular links <file>                 list link annotations
                      [--json]
   torcular forms <file>                 list AcroForm fields and their /AA scripts
+                     [--json] [--xfdf-out FILE | --xfdf-in FILE --out PDF]
                      [--json]
   torcular attachments <file>           list embedded files
                      [--json] [--save DIR]
@@ -142,7 +143,7 @@ fn main() -> ExitCode {
         Some("forms") => match args.get(1) {
             Some(path) => show_forms(path, &args),
             None => {
-                eprintln!("usage: torcular forms <file> [--json]");
+                eprintln!("usage: torcular forms <file> [--json] [--xfdf-out FILE | --xfdf-in FILE --out PDF]");
                 ExitCode::from(2)
             }
         },
@@ -2588,8 +2589,78 @@ fn show_forms(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    drop(file);
     let fields = torcular_content::document_form_fields(&document);
+
+    if let Some(output) = flag_value(args, "--xfdf-out") {
+        let xml = torcular_write::xfdf::export(&fields);
+        if output == "-" {
+            print!("{xml}");
+        } else if let Err(error) = std::fs::write(output, xml) {
+            eprintln!("torcular forms: {output}: {error}");
+            return ExitCode::from(1);
+        }
+        return ExitCode::from(0);
+    }
+
+    if let Some(input) = flag_value(args, "--xfdf-in") {
+        let Some(output) = flag_value(args, "--out") else {
+            eprintln!("torcular forms: --xfdf-in requires --out <pdf>");
+            return ExitCode::from(2);
+        };
+        let xml = match std::fs::read_to_string(input) {
+            Ok(xml) => xml,
+            Err(error) => {
+                eprintln!("torcular forms: {input}: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        let values = match torcular_write::xfdf::parse(&xml) {
+            Ok(values) => values,
+            Err(error) => {
+                eprintln!("torcular forms: {input}: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        if values.is_empty() {
+            eprintln!("torcular forms: {input}: no field values");
+            return ExitCode::from(1);
+        }
+        let flatten = args.iter().any(|arg| arg == "--flatten");
+        let incremental = args.iter().any(|arg| arg == "--incremental");
+        let filled = match torcular_write::formfill::write_with_filled_form(
+            &file,
+            &values,
+            flatten,
+            incremental,
+        ) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("torcular forms: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        match std::fs::write(output, filled) {
+            Ok(()) => {
+                println!("wrote {output} ({} field(s))", values.len());
+                ExitCode::from(0)
+            }
+            Err(error) => {
+                eprintln!("torcular forms: {output}: {error}");
+                ExitCode::from(1)
+            }
+        }
+    } else {
+        drop(file);
+        forms_listing(&document, &fields, args)
+    }
+}
+
+fn forms_listing(
+    document: &torcular_syntax::Document,
+    fields: &[torcular_content::forms::FormField],
+    args: &[String],
+) -> ExitCode {
+    let _ = document;
     if args.iter().any(|arg| arg == "--json") {
         let records = fields
             .iter()
@@ -2618,7 +2689,7 @@ fn show_forms(path: &str, args: &[String]) -> ExitCode {
             }
         }
     } else {
-        for field in &fields {
+        for field in fields {
             let mut notes = Vec::new();
             if field.read_only {
                 notes.push("read-only");
