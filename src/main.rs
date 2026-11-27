@@ -12,6 +12,8 @@ Usage:
                      [--font-dir DIR] [--eager] [--items]
   torcular layout items <file> [page]   item-level layout for translation/OCR fusion
                      (schema torcular.layout-items.v1)
+  torcular layout regions <file> [page] text lines plus preserved graphic regions
+                     (schema torcular.layout-regions.v1)
   torcular text <file> [page]           extract line text (M1)
                      [--json | --map [--blocks] | --chunks] [--font-dir DIR] [--pages N[-M],...]
                      [--order pdfium|structure|pdfcraft] [--eager]
@@ -102,8 +104,21 @@ fn main() -> ExitCode {
                     ExitCode::from(2)
                 }
             },
+            Some("regions") => match args.get(2) {
+                Some(path) => {
+                    let page = args
+                        .get(3)
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(1);
+                    layout_dump(path, page, &args, LayoutMode::Regions)
+                }
+                None => {
+                    eprintln!("torcular layout regions: missing file");
+                    ExitCode::from(2)
+                }
+            },
             _ => {
-                eprintln!("usage: torcular layout dump|items <file> [page]");
+                eprintln!("usage: torcular layout dump|items|regions <file> [page]");
                 ExitCode::from(2)
             }
         },
@@ -611,6 +626,7 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 enum LayoutMode {
     Dump,
     Items,
+    Regions,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1702,6 +1718,274 @@ fn write_pdf(input: &str, output: &str, full: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum RegionKind {
+    Image,
+    Tiling,
+    Shading,
+    Vector,
+}
+
+impl RegionKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Tiling => "tiling",
+            Self::Shading => "shading",
+            Self::Vector => "vector",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RegionBox {
+    kind: RegionKind,
+    left: f64,
+    bottom: f64,
+    right: f64,
+    top: f64,
+    ops: u32,
+}
+
+impl RegionBox {
+    fn new(kind: RegionKind, rect: torcular_layout::Rect) -> Self {
+        Self {
+            kind,
+            left: points(rect.left),
+            bottom: points(rect.bottom),
+            right: points(rect.right),
+            top: points(rect.top),
+            ops: 1,
+        }
+    }
+
+    fn area(&self) -> f64 {
+        ((self.right - self.left) * (self.top - self.bottom)).max(0.0)
+    }
+}
+
+fn collect_region_boxes(
+    ops: &[torcular_render::DrawOp],
+    page_area: f64,
+    out: &mut Vec<RegionBox>,
+) {
+    use torcular_render::DrawOp;
+    for op in ops {
+        match op {
+            DrawOp::Group { ops, .. } | DrawOp::SoftMask { ops, .. } | DrawOp::Clip { ops, .. } => {
+                collect_region_boxes(ops, page_area, out);
+            }
+            DrawOp::CmykGroup { cmy, k, .. } => {
+                collect_region_boxes(cmy, page_area, out);
+                collect_region_boxes(k, page_area, out);
+            }
+            DrawOp::Image { bbox, .. } => out.push(RegionBox::new(RegionKind::Image, *bbox)),
+            DrawOp::TilingPattern { bbox, .. } | DrawOp::StencilMask { bbox, .. } => {
+                out.push(RegionBox::new(RegionKind::Tiling, *bbox));
+            }
+            DrawOp::Shading { bbox, .. } => out.push(RegionBox::new(RegionKind::Shading, *bbox)),
+            DrawOp::Path {
+                bbox,
+                stroke,
+                glyph,
+                ..
+            } => {
+                // Text is emitted from the item layer; a full-page fill is
+                // the paper, not a preserved graphic.
+                if glyph.is_some() {
+                    continue;
+                }
+                let region = RegionBox::new(RegionKind::Vector, *bbox);
+                if stroke.is_none() && region.area() >= page_area * 0.9 {
+                    continue;
+                }
+                out.push(region);
+            }
+            DrawOp::Glyph { .. } | DrawOp::GlyphRun { .. } => {}
+        }
+    }
+}
+
+fn regions_overlap(a: &RegionBox, b: &RegionBox, gap: f64) -> bool {
+    a.left <= b.right + gap
+        && b.left <= a.right + gap
+        && a.bottom <= b.top + gap
+        && b.bottom <= a.top + gap
+}
+
+/// Unions same-kind boxes that touch or overlap; a table's rules collapse
+/// into one region while separate logos stay apart.
+fn merge_regions(mut boxes: Vec<RegionBox>) -> Vec<RegionBox> {
+    boxes.sort_by(|a, b| {
+        a.kind
+            .cmp(&b.kind)
+            .then_with(|| a.left.total_cmp(&b.left))
+            .then_with(|| a.bottom.total_cmp(&b.bottom))
+    });
+    let mut out: Vec<RegionBox> = Vec::new();
+    for region in boxes {
+        let mut merged = region;
+        let gap = if merged.kind == RegionKind::Vector { 1.0 } else { 0.0 };
+        let mut index = 0;
+        while index < out.len() {
+            if out[index].kind == merged.kind && regions_overlap(&out[index], &merged, gap) {
+                let mut grown = out.remove(index);
+                grown.left = grown.left.min(merged.left);
+                grown.bottom = grown.bottom.min(merged.bottom);
+                grown.right = grown.right.max(merged.right);
+                grown.top = grown.top.max(merged.top);
+                grown.ops += merged.ops;
+                merged = grown;
+                index = 0;
+            } else {
+                index += 1;
+            }
+        }
+        out.push(merged);
+    }
+    out.sort_by(|a, b| {
+        a.kind
+            .cmp(&b.kind)
+            .then_with(|| b.area().total_cmp(&a.area()))
+    });
+    out
+}
+
+fn layout_regions_page(
+    path: &str,
+    page: &torcular_content::PageInfo,
+    document: &torcular_syntax::Document,
+    args: &[String],
+) -> ExitCode {
+    let search = font_search(args);
+    let mut interpreter = torcular_content::Interpreter::for_page_with_search(
+        document,
+        page.object_id,
+        page.index,
+        page.page_box.clone(),
+        &search,
+    );
+    interpreter.set_paint_glyphs(false);
+    if let Err(err) = interpreter.run_page(document, page.object_id) {
+        eprintln!("torcular layout regions: {path}: {err}");
+        return ExitCode::from(1);
+    }
+    if let Err(err) = interpreter.run_annotations(document, page.object_id, &search) {
+        eprintln!("warning: annotation appearances: {err}");
+    }
+    for diagnostic in interpreter.diagnostics() {
+        eprintln!("warning: {diagnostic}");
+    }
+    let (layout, display_list) = interpreter.finish_page();
+
+    let items = layout.text_items();
+    let mut text_lines = Vec::new();
+    for line in layout.text_item_lines() {
+        let mut bbox: Option<(f64, f64, f64, f64)> = None;
+        for index in &line.items {
+            let Some(item) = items.get(*index as usize) else {
+                continue;
+            };
+            let start = item.glyph_start as usize;
+            let end = start.saturating_add(item.glyph_len as usize);
+            for rect in layout.bboxes.iter().skip(start).take(end.saturating_sub(start)) {
+                let (left, bottom, right, top) =
+                    (points(rect.left), points(rect.bottom), points(rect.right), points(rect.top));
+                bbox = Some(match bbox {
+                    Some((l, b, r, t)) => (l.min(left), b.min(bottom), r.max(right), t.max(top)),
+                    None => (left, bottom, right, top),
+                });
+            }
+        }
+        let Some((left, bottom, right, top)) = bbox else {
+            continue;
+        };
+        text_lines.push((line, (left, bottom, right, top)));
+    }
+
+    let crop = &page.page_box.crop;
+    let page_area = points(crop.right - crop.left) * points(crop.top - crop.bottom);
+    let mut boxes = Vec::new();
+    collect_region_boxes(&display_list.ops, page_area, &mut boxes);
+    let regions = merge_regions(boxes);
+
+    let text_json: Vec<_> = text_lines
+        .iter()
+        .filter(|(line, _)| !line.text.trim().is_empty())
+        .map(|(line, (left, bottom, right, top))| {
+            let line_area = ((right - left) * (top - bottom)).max(1e-9);
+            let mut overlaps: Vec<(f64, &'static str, f64)> = regions
+                .iter()
+                .filter_map(|region| {
+                    let width = right.min(region.right) - left.max(region.left);
+                    let height = top.min(region.top) - bottom.max(region.bottom);
+                    if width <= 0.0 || height <= 0.0 {
+                        return None;
+                    }
+                    let ratio = (width * height) / line_area;
+                    let page_ratio = region.area() / page_area.max(1e-9);
+                    (ratio >= 0.1).then_some((ratio, region.kind.as_str(), page_ratio))
+                })
+                .collect();
+            overlaps.sort_by(|a, b| b.0.total_cmp(&a.0));
+            overlaps.truncate(4);
+            serde_json::json!({
+                "text": line.text,
+                "bbox": [left, bottom, right, top],
+                "angle_deg": line.angle_deg,
+                "vertical": line.vertical,
+                "rtl": line.rtl,
+                "overlaps": overlaps
+                    .iter()
+                    .map(|(ratio, kind, page_ratio)| serde_json::json!({
+                        "kind": kind,
+                        "ratio": (ratio * 1000.0).round() / 1000.0,
+                        "page_ratio": (page_ratio * 1000.0).round() / 1000.0,
+                        "background": *page_ratio >= 0.5,
+                    }))
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+
+    let regions_json: Vec<_> = regions
+        .iter()
+        .map(|region| {
+            serde_json::json!({
+                "kind": region.kind.as_str(),
+                "bbox": [region.left, region.bottom, region.right, region.top],
+                "ops": region.ops,
+                "page_ratio": ((region.area() / page_area.max(1e-9)) * 1000.0).round() / 1000.0,
+            })
+        })
+        .collect();
+
+    let media = &page.page_box.media;
+    let crop_box = &page.page_box.crop;
+    let report = serde_json::json!({
+        "schema": "torcular.layout-regions.v1",
+        "page": page.index,
+        "units": "pt",
+        "origin": "bottom-left",
+        "page_box": {
+            "media": [points(media.left), points(media.bottom), points(media.right), points(media.top)],
+            "crop": [points(crop_box.left), points(crop_box.bottom), points(crop_box.right), points(crop_box.top)],
+            "rotate": page.page_box.rotate,
+            "user_unit": page.page_box.user_unit_micro as f64 / 1_000_000.0,
+        },
+        "text_lines": text_json,
+        "regions": regions_json,
+    });
+    match print_json_pretty(&report) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("torcular layout regions: JSON: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn layout_dump(
     path: &str,
     page_number: u32,
@@ -1761,6 +2045,9 @@ fn layout_dump_page(
     args: &[String],
     mode: LayoutMode,
 ) -> ExitCode {
+    if mode == LayoutMode::Regions {
+        return layout_regions_page(path, page, document, args);
+    }
     let mut interpreter = torcular_content::Interpreter::for_text_with_search(
         document,
         page.object_id,
@@ -1796,6 +2083,7 @@ fn layout_dump_page(
             });
             print_json_pretty(&report)
         }
+        LayoutMode::Regions => unreachable!("regions are handled before the text interpreter"),
         LayoutMode::Dump => {
             if args.iter().any(|arg| arg == "--items") {
                 print_json_pretty(&layout.text_item_lines())
@@ -3250,4 +3538,59 @@ fn show_js(path: &str, args: &[String]) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod region_tests {
+    use super::*;
+
+    fn region(kind: RegionKind, left: f64, bottom: f64, right: f64, top: f64) -> RegionBox {
+        RegionBox {
+            kind,
+            left,
+            bottom,
+            right,
+            top,
+            ops: 1,
+        }
+    }
+
+    #[test]
+    fn merge_regions_unions_touching_vector_boxes_and_keeps_kinds_apart() {
+        let boxes = vec![
+            region(RegionKind::Vector, 0.0, 0.0, 10.0, 10.0),
+            // Within the 1 pt vector gap: merges with the first box.
+            region(RegionKind::Vector, 10.5, 0.0, 20.0, 10.0),
+            // Far away: stays a second vector region.
+            region(RegionKind::Vector, 40.0, 0.0, 50.0, 10.0),
+            // Overlaps the merged vector box but has another kind.
+            region(RegionKind::Image, 5.0, 5.0, 15.0, 15.0),
+        ];
+        let merged = merge_regions(boxes);
+        assert_eq!(merged.len(), 3, "{merged:?}");
+        let vector: Vec<_> = merged
+            .iter()
+            .filter(|region| region.kind == RegionKind::Vector)
+            .collect();
+        assert_eq!(vector.len(), 2);
+        assert_eq!(vector[0].left, 0.0);
+        assert_eq!(vector[0].right, 20.0);
+        assert_eq!(vector[0].ops, 2);
+        let image: Vec<_> = merged
+            .iter()
+            .filter(|region| region.kind == RegionKind::Image)
+            .collect();
+        assert_eq!(image.len(), 1);
+        assert_eq!(image[0].left, 5.0);
+        assert_eq!(image[0].right, 15.0);
+    }
+
+    #[test]
+    fn merge_regions_does_not_bridge_a_large_gap() {
+        let merged = merge_regions(vec![
+            region(RegionKind::Vector, 0.0, 0.0, 10.0, 10.0),
+            region(RegionKind::Vector, 30.0, 0.0, 40.0, 10.0),
+        ]);
+        assert_eq!(merged.len(), 2);
+    }
 }
