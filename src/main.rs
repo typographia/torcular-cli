@@ -39,6 +39,7 @@ Usage:
   torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
                      [--font-dir DIR] [--eager] [--fast-png]
                      [--type-map FILE]   write a content-kind map (text/image/vector/tiling/shading)
+                     [--annotations screen|print|all]  annotation /F visibility mode
   torcular write <in> <out>             write a PDF (M3)
   torcular overlay <in> <out> --text T [--page N --x X --y Y --size S --font FONT.ttf]
                                         append a text overlay (M3/M4)
@@ -563,6 +564,14 @@ fn render_page_document(
         &search,
     );
     interpreter.set_paint_glyphs(false);
+    let visibility = match annotation_visibility(args) {
+        Ok(visibility) => visibility,
+        Err(err) => {
+            eprintln!("torcular render: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    interpreter.set_annotation_visibility(visibility);
     if let Err(err) = interpreter.run_page(document, page.object_id) {
         eprintln!("torcular render: {path}: {err}");
         return ExitCode::from(1);
@@ -620,6 +629,22 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         .position(|arg| arg == flag)
         .and_then(|index| args.get(index + 1))
         .map(String::as_str)
+}
+
+/// /F bit policy for annotation painting.  The default follows ISO 32000-1
+/// 12.5.3; `all` reproduces pdfium's and pdf.js's bitmap output, `print`
+/// paints NoView annotations but still hides Invisible/Hidden ones.
+fn annotation_visibility(
+    args: &[String],
+) -> Result<torcular_content::AnnotationVisibility, String> {
+    match flag_value(args, "--annotations").unwrap_or("screen") {
+        "screen" => Ok(torcular_content::AnnotationVisibility::Screen),
+        "print" => Ok(torcular_content::AnnotationVisibility::Print),
+        "all" => Ok(torcular_content::AnnotationVisibility::All),
+        other => Err(format!(
+            "unknown --annotations mode `{other}` (expected screen, print or all)"
+        )),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1867,6 +1892,14 @@ fn layout_regions_page(
         &search,
     );
     interpreter.set_paint_glyphs(false);
+    let visibility = match annotation_visibility(args) {
+        Ok(visibility) => visibility,
+        Err(err) => {
+            eprintln!("torcular layout regions: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    interpreter.set_annotation_visibility(visibility);
     if let Err(err) = interpreter.run_page(document, page.object_id) {
         eprintln!("torcular layout regions: {path}: {err}");
         return ExitCode::from(1);
