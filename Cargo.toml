@@ -22,11 +22,12 @@ serde.workspace = true
 serde_json.workspace = true
 
 [features]
-default = ["freetype-text"]
+default = ["freetype-text", "freetype-hinting"]
 # Optional HarfBuzz glyph-id path for FreeText /RC runs.
 harfbuzz = ["torcular-content/harfbuzz"]
 js-qjs = ["torcular-js/qjs"]
 freetype-text = ["torcular-render/freetype-text", "torcular-content/freetype-text"]
+freetype-hinting = ["torcular-content/freetype-hinting"]
 # S2b layout head: PP-DocLayoutV3 ONNX inference through a dynamically
 # loaded onnxruntime (ort load-dynamic — no static link, ~0 binding
 # delta; the libonnxruntime.so ships as a sidecar, not a dependency).
