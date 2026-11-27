@@ -563,7 +563,7 @@ fn render_page_document(
         &search,
     );
     interpreter.set_paint_glyphs(false);
-    if let Err(err) = interpreter.run_page(document, page.object_id) {
+    if let Err(err) = run_page_or_xfa(&mut interpreter, document, page, &search, path) {
         eprintln!("torcular render: {path}: {err}");
         return ExitCode::from(1);
     }
@@ -613,6 +613,37 @@ fn render_page_document(
         display_list.ops.len()
     );
     ExitCode::SUCCESS
+}
+
+/// Paints the page: the XFA template when the page is a dynamic-XFA fallback
+/// page, otherwise the page content stream.  A template that fails to lay out
+/// falls back to the stream, so an unsupported document behaves as before.
+fn run_page_or_xfa(
+    interpreter: &mut torcular_content::Interpreter,
+    document: &torcular_syntax::Document,
+    page: &torcular_content::PageInfo,
+    search: &torcular_content::FontSearch,
+    label: &str,
+) -> Result<(), torcular_content::InterpretError> {
+    match torcular_content::paint_xfa_page(
+        interpreter,
+        document,
+        page.object_id,
+        page.index,
+        search,
+    ) {
+        torcular_content::XfaPaintOutcome::Painted { warnings } => {
+            for warning in warnings {
+                eprintln!("warning: {label}: XFA: {warning}");
+            }
+            Ok(())
+        }
+        torcular_content::XfaPaintOutcome::Failed(message) => {
+            eprintln!("warning: {label}: XFA layout failed: {message}; using the page content stream");
+            interpreter.run_page(document, page.object_id)
+        }
+        torcular_content::XfaPaintOutcome::NotXfa => interpreter.run_page(document, page.object_id),
+    }
 }
 
 fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -1172,7 +1203,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         interpreter.set_duplicate_flags(false);
         interpreter.set_line_text(false);
         interpreter.set_paint_glyphs(false);
-        if interpreter.run_page(&document, page.object_id).is_err() {
+        if run_page_or_xfa(&mut interpreter, &document, page, &search, "translate").is_err() {
             continue;
         }
         let layout = interpreter.finish();
@@ -1867,7 +1898,7 @@ fn layout_regions_page(
         &search,
     );
     interpreter.set_paint_glyphs(false);
-    if let Err(err) = interpreter.run_page(document, page.object_id) {
+    if let Err(err) = run_page_or_xfa(&mut interpreter, document, page, &search, path) {
         eprintln!("torcular layout regions: {path}: {err}");
         return ExitCode::from(1);
     }
@@ -2048,14 +2079,15 @@ fn layout_dump_page(
     if mode == LayoutMode::Regions {
         return layout_regions_page(path, page, document, args);
     }
+    let search = font_search(args);
     let mut interpreter = torcular_content::Interpreter::for_text_with_search(
         document,
         page.object_id,
         page.index,
         page.page_box.clone(),
-        &font_search(args),
+        &search,
     );
-    if let Err(err) = interpreter.run_page(document, page.object_id) {
+    if let Err(err) = run_page_or_xfa(&mut interpreter, document, page, &search, path) {
         eprintln!("torcular layout dump: {path}: {err}");
         return ExitCode::from(1);
     }
@@ -2271,7 +2303,7 @@ fn emit_text_pages(
         interpreter.set_duplicate_flags(false);
         interpreter.set_line_text(false);
         interpreter.set_paint_glyphs(false);
-        if let Err(err) = interpreter.run_page(document, page.object_id) {
+        if let Err(err) = run_page_or_xfa(&mut interpreter, document, page, &search, "text") {
             eprintln!("warning: page {}: {err}", page.index);
             continue;
         }
@@ -2504,7 +2536,7 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
         interpreter.set_duplicate_flags(false);
         interpreter.set_line_text(false);
         interpreter.set_paint_glyphs(false);
-        if let Err(err) = interpreter.run_page(&document, page.object_id) {
+        if let Err(err) = run_page_or_xfa(&mut interpreter, &document, page, &search, "search") {
             eprintln!("warning: page {}: {err}", page.index);
             continue;
         }
