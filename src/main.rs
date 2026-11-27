@@ -36,6 +36,7 @@ Usage:
                      [--json] [--packet NAME]
   torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
                      [--font-dir DIR] [--eager] [--fast-png]
+                     [--type-map FILE]   write a content-kind map (text/image/vector/tiling/shading)
   torcular write <in> <out>             write a PDF (M3)
   torcular overlay <in> <out> --text T [--page N --x X --y Y --size S --font FONT.ttf]
                                         append a text overlay (M3/M4)
@@ -573,6 +574,21 @@ fn render_page_document(
     {
         eprintln!("torcular render: {err}");
         return ExitCode::from(1);
+    }
+    if let Some(path) = flag_value(args, "--type-map") {
+        let map = match torcular_render::type_map(&display_list, &viewport) {
+            Ok(map) => map,
+            Err(err) => {
+                eprintln!("torcular render: {err}");
+                return ExitCode::from(1);
+            }
+        };
+        if let Err(err) =
+            torcular_render::write_png_with_speed(&map, std::path::Path::new(path), fast_png)
+        {
+            eprintln!("torcular render: {err}");
+            return ExitCode::from(1);
+        }
     }
     eprintln!("note: embedded TrueType/CFF/Type1/Type3 outlines are drawn where available; unsupported glyphs fall back to layout boxes");
     println!(
