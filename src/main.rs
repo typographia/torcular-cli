@@ -47,7 +47,10 @@ Usage:
                      [--font-dir DIR] [--reflow] [--bilingual] [--in-place]
                      [--surgical]
                      [--incremental] [--pages N[-M],...] [--report FILE] [--dry-run] [--verify]
+                     [--qa] [--qa-strict] [--qa-tolerance F] [--qa-dpi D]
                                         translation (M4)
+                     --qa renders source and output at one dpi and reports the
+                     pixel diff outside the translated boxes plus per-placement IoU
   torcular translate-dual <in> <out> --font FONT.ttf [--seed N]
                      [--scale-floor F] [--line-skip F] [--report FILE]
                      [--verify]
@@ -64,6 +67,8 @@ matters more than peak memory.
 
 #[cfg(feature = "layout-head")]
 mod layout_head;
+
+mod qa;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -623,6 +628,140 @@ fn render_page_document(
         display_list.ops.len()
     );
     ExitCode::SUCCESS
+}
+
+/// Renders one page exactly like `torcular render` (same interpreter setup,
+/// annotation pass and XFA fallback) but keeps the pixels in memory so QA can
+/// compare the source with the written output.
+fn render_page_image(
+    document: &torcular_syntax::Document,
+    page: &torcular_content::PageInfo,
+    dpi: f32,
+    search: &torcular_content::FontSearch,
+) -> Result<qa::Image, String> {
+    let mut interpreter = torcular_content::Interpreter::for_page_with_search(
+        document,
+        page.object_id,
+        page.index,
+        page.page_box.clone(),
+        search,
+    );
+    interpreter.set_paint_glyphs(false);
+    interpreter.set_annotation_visibility(torcular_content::AnnotationVisibility::Screen);
+    run_page_or_xfa(&mut interpreter, document, page, search, "translate qa")
+        .map_err(|err| err.to_string())?;
+    if let Err(err) = interpreter.run_annotations(document, page.object_id, search) {
+        eprintln!("warning: annotation appearances: {err}");
+    }
+    let (_layout, display_list) = interpreter.finish_page();
+    let viewport = torcular_render::Viewport::from_page_box(&page.page_box, dpi);
+    let pixmap =
+        torcular_render::render(&display_list, &viewport).map_err(|err| err.to_string())?;
+    Ok(qa::Image::from_rgba(
+        pixmap.width(),
+        pixmap.height(),
+        pixmap.data().to_vec(),
+    ))
+}
+
+struct QaOutcome {
+    report: serde_json::Value,
+    verdict: qa::Verdict,
+    pages: Vec<qa::PageResult>,
+}
+
+/// Renders every page that has translations in both documents and applies the
+/// mask-aware diff.  Pages that cannot be measured are listed under
+/// `qa.skipped` instead of failing silently.
+fn run_qa(
+    source_document: &torcular_syntax::Document,
+    source_info: &torcular_content::DocumentInfo,
+    output_bytes: &[u8],
+    placements: &[qa::PlacementInput],
+    selection: &std::collections::BTreeMap<u32, Vec<torcular_layout::Rect>>,
+    config: &qa::QaConfig,
+    search: &torcular_content::FontSearch,
+) -> Result<QaOutcome, String> {
+    let file = torcular_syntax::PdfFile::from_bytes(output_bytes.to_vec());
+    let output_document = file.document().map_err(|err| err.to_string())?;
+    drop(file);
+    let output_info =
+        torcular_content::document_info(&output_document).map_err(|err| err.to_string())?;
+    let mut by_page: std::collections::BTreeMap<u32, Vec<qa::PlacementInput>> =
+        std::collections::BTreeMap::new();
+    for placement in placements {
+        by_page
+            .entry(placement.page)
+            .or_default()
+            .push(placement.clone());
+    }
+    let mut pages = Vec::new();
+    let mut skipped = Vec::new();
+    for (page_number, page_placements) in &by_page {
+        let Some(source_page) = source_info
+            .pages
+            .iter()
+            .find(|page| page.index == *page_number)
+        else {
+            skipped.push(qa::SkippedPage {
+                page: *page_number,
+                reason: "page missing from the source document".to_string(),
+            });
+            continue;
+        };
+        let Some(output_page) = output_info
+            .pages
+            .iter()
+            .find(|page| page.index == *page_number)
+        else {
+            skipped.push(qa::SkippedPage {
+                page: *page_number,
+                reason: "page missing from the written output".to_string(),
+            });
+            continue;
+        };
+        let source = match render_page_image(source_document, source_page, config.dpi, search) {
+            Ok(image) => image,
+            Err(reason) => {
+                skipped.push(qa::SkippedPage {
+                    page: *page_number,
+                    reason: format!("source render failed: {reason}"),
+                });
+                continue;
+            }
+        };
+        let output = match render_page_image(&output_document, output_page, config.dpi, search) {
+            Ok(image) => image,
+            Err(reason) => {
+                skipped.push(qa::SkippedPage {
+                    page: *page_number,
+                    reason: format!("output render failed: {reason}"),
+                });
+                continue;
+            }
+        };
+        let input = qa::PageInput {
+            page: *page_number,
+            viewport: torcular_render::Viewport::from_page_box(&source_page.page_box, config.dpi),
+            mask_rects: selection.get(page_number).cloned().unwrap_or_default(),
+            placements: page_placements,
+            mask_pad_pt: config.mask_pad_pt,
+        };
+        match qa::analyze_page(&input, &source, &output) {
+            Ok(page) => pages.push(page),
+            Err(reason) => skipped.push(qa::SkippedPage {
+                page: *page_number,
+                reason,
+            }),
+        }
+    }
+    let verdict = qa::verdict(&pages, &skipped, config);
+    let report = qa::report_json(config, &pages, &skipped, &verdict);
+    Ok(QaOutcome {
+        report,
+        verdict,
+        pages,
+    })
 }
 
 /// Paints the page: the XFA template when the page is a dynamic-XFA fallback
@@ -1186,6 +1325,38 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     let in_place = args.iter().any(|arg| arg == "--in-place");
     let incremental = args.iter().any(|arg| arg == "--incremental");
     let surgical = args.iter().any(|arg| arg == "--surgical");
+    let qa_strict = args.iter().any(|arg| arg == "--qa-strict");
+    let qa_tolerance = match flag_value(args, "--qa-tolerance") {
+        Some(value) => match value.parse::<f64>() {
+            Ok(tolerance) if tolerance.is_finite() && tolerance >= 0.0 => Some(tolerance),
+            _ => {
+                eprintln!("torcular translate: --qa-tolerance: expected a non-negative number");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+    let qa_dpi = match flag_value(args, "--qa-dpi") {
+        Some(value) => match value.parse::<f32>() {
+            Ok(dpi) if dpi.is_finite() && dpi > 0.0 => Some(dpi),
+            _ => {
+                eprintln!("torcular translate: --qa-dpi: expected a positive number");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+    let qa_config = (args.iter().any(|arg| arg == "--qa")
+        || qa_strict
+        || qa_tolerance.is_some()
+        || qa_dpi.is_some())
+    .then(|| qa::QaConfig {
+        dpi: qa_dpi.unwrap_or(72.0),
+        tolerance: qa_tolerance.unwrap_or(qa::DEFAULT_TOLERANCE),
+        iou_threshold: qa::DEFAULT_IOU,
+        mask_pad_pt: qa::DEFAULT_MASK_PAD_PT,
+        strict: qa_strict,
+    });
     if in_place && reflow {
         eprintln!("torcular translate: --in-place cannot be combined with --reflow");
         return ExitCode::from(2);
@@ -1218,6 +1389,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     let mut overlay = Vec::new();
     let mut replacements = Vec::new();
     let mut placements: Vec<serde_json::Value> = Vec::new();
+    let mut qa_placements: Vec<qa::PlacementInput> = Vec::new();
     let mut region_pages: Vec<serde_json::Value> = Vec::new();
     let mut selection: std::collections::BTreeMap<u32, Vec<torcular_layout::Rect>> =
         std::collections::BTreeMap::new();
@@ -1305,6 +1477,14 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                     ])
                 };
                 let start_y = first.baseline as f64 / 1_000_000.0;
+                let draw_box = reflow_draw_box(
+                    font_data.as_deref(),
+                    &lines,
+                    size,
+                    line_height,
+                    first_run.origin.x as f64 / 1_000_000.0,
+                    start_y,
+                );
                 for (index, line) in lines.iter().enumerate() {
                     if line.is_empty() {
                         continue;
@@ -1325,6 +1505,15 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 for line in &block.lines {
                     boxes.push(line_selection_box(&layout, line));
                 }
+                let region = qa::region_union(&page_regions, block.bbox);
+                qa_placements.push(qa::PlacementInput {
+                    page: page.index,
+                    source: block_source.clone(),
+                    bbox: block.bbox,
+                    draw: draw_box,
+                    region,
+                    line_level: false,
+                });
                 placements.push(serde_json::json!({
                     "page": page.index,
                     "source": block_source,
@@ -1417,6 +1606,22 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                         .entry(page.index)
                         .or_default()
                         .push(line_selection_box(&layout, line));
+                    let draw_box = target_box;
+                    let draw_rect = torcular_layout::Rect::new(
+                        (f64::from(draw_box[0]) * 1_000_000.0).round() as i64,
+                        (f64::from(draw_box[1]) * 1_000_000.0).round() as i64,
+                        (f64::from(draw_box[2]) * 1_000_000.0).round() as i64,
+                        (f64::from(draw_box[3]) * 1_000_000.0).round() as i64,
+                    );
+                    let region = qa::region_union(&page_regions, line.bbox);
+                    qa_placements.push(qa::PlacementInput {
+                        page: page.index,
+                        source: source.clone(),
+                        bbox: line.bbox,
+                        draw: Some(draw_rect),
+                        region,
+                        line_level: true,
+                    });
                     placements.push(serde_json::json!({
                         "page": page.index,
                         "mode": if in_place { "in-place" } else { "overlay" },
@@ -1483,7 +1688,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     };
 
     if args.iter().any(|arg| arg == "--dry-run") {
-        let value = if surgical {
+        let mut value = if surgical {
             serde_json::json!({
                 "file": input,
                 "placed": placements,
@@ -1497,6 +1702,18 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 "regions": { "pages": region_pages },
             })
         };
+        if let Some(config) = &qa_config {
+            value["qa"] = serde_json::json!({
+                "dpi": config.dpi,
+                "tolerance": config.tolerance,
+                "iou_threshold": config.iou_threshold,
+                "mask_pad_pt": config.mask_pad_pt,
+                "strict": config.strict,
+                "passed": false,
+                "skipped": [],
+                "reason": "dry-run: no output file to render",
+            });
+        }
         let report = match serde_json::to_string_pretty(&value) {
             Ok(report) => report,
             Err(err) => {
@@ -1511,6 +1728,10 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
             }
         }
         println!("{report}");
+        if qa_config.as_ref().is_some_and(|config| config.strict) {
+            eprintln!("torcular translate: --qa-strict cannot verify --dry-run (no output file)");
+            return ExitCode::from(2);
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -1564,6 +1785,24 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         eprintln!("torcular translate: {output}: {err}");
         return ExitCode::from(1);
     }
+    let qa_outcome = match &qa_config {
+        Some(config) => match run_qa(
+            &document,
+            &info,
+            &written,
+            &qa_placements,
+            &selection,
+            config,
+            &search,
+        ) {
+            Ok(outcome) => Some(outcome),
+            Err(err) => {
+                eprintln!("torcular translate: qa: {err}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
     if surgical {
         let sum = |field: &str| -> u64 {
             strip_report
@@ -1617,7 +1856,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         );
     }
     if let Some(path) = flag_value(args, "--report") {
-        let value = if surgical {
+        let mut value = if surgical {
             serde_json::json!({
                 "file": input,
                 "placed": placements,
@@ -1631,6 +1870,9 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 "regions": { "pages": region_pages },
             })
         };
+        if let Some(outcome) = &qa_outcome {
+            value["qa"] = outcome.report.clone();
+        }
         let report = match serde_json::to_string_pretty(&value) {
             Ok(report) => report,
             Err(err) => {
@@ -1641,6 +1883,15 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         if let Err(err) = std::fs::write(path, report) {
             eprintln!("torcular translate: {path}: {err}");
             return ExitCode::from(1);
+        }
+    }
+    if let Some(outcome) = &qa_outcome {
+        eprintln!("{}", qa::summary_line(&outcome.pages, &outcome.verdict));
+        if qa_config.as_ref().is_some_and(|config| config.strict) && !outcome.verdict.passed {
+            for failure in &outcome.verdict.failures {
+                eprintln!("torcular translate: qa: {failure}");
+            }
+            return ExitCode::from(qa::exit_code(outcome.verdict.passed, true));
         }
     }
     ExitCode::SUCCESS
@@ -1813,6 +2064,42 @@ fn wrap_text(font_data: Option<&[u8]>, text: &str, size: f32, max_width: f64) ->
         lines.push(current);
     }
     lines
+}
+
+/// The box the reflow overlay actually paints: the union of the wrapped
+/// lines (max width, first baseline + ascent down to the last baseline -
+/// descent).  QA compares this with the source block box.
+fn reflow_draw_box(
+    font_data: Option<&[u8]>,
+    lines: &[String],
+    size: f32,
+    line_height: f64,
+    origin_x: f64,
+    start_y: f64,
+) -> Option<torcular_layout::Rect> {
+    let width_of = |value: &str| {
+        font_data
+            .and_then(|data| torcular_write::measure_text_width(data, value, f64::from(size)))
+            .unwrap_or_else(|| torcular_write::measure_standard_text_width(value, f64::from(size)))
+    };
+    let mut width: f64 = 0.0;
+    let mut last_index = None;
+    for (index, line) in lines.iter().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        last_index = Some(index);
+        width = width.max(width_of(line));
+    }
+    let last_index = last_index?;
+    let top = start_y + f64::from(size) * 0.95;
+    let bottom = start_y - last_index as f64 * line_height - f64::from(size) * 0.25;
+    Some(torcular_layout::Rect::new(
+        (origin_x * 1_000_000.0).round() as i64,
+        (bottom * 1_000_000.0).round() as i64,
+        ((origin_x + width) * 1_000_000.0).round() as i64,
+        (top * 1_000_000.0).round() as i64,
+    ))
 }
 
 fn overlap_area(a: [f32; 4], b: [f32; 4]) -> f32 {
