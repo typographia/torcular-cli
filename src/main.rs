@@ -1323,12 +1323,10 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
             for block in &layout.blocks {
                 for line in &block.lines {
                     let line_runs = layout.line_runs(line);
-                    let source: String = line_runs
-                        .iter()
-                        .map(|run| run.text.as_str())
-                        .collect::<String>()
-                        .trim()
-                        .to_string();
+                    // Compact runs carry a glyph range instead of a String;
+                    // reading run.text here returned empty and made the
+                    // default (non-reflow) path find no translations.
+                    let source = line_text(&layout, line);
                     let Some(target) = translated(&map, &source) else {
                         continue;
                     };
