@@ -1218,6 +1218,9 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     let mut overlay = Vec::new();
     let mut replacements = Vec::new();
     let mut placements: Vec<serde_json::Value> = Vec::new();
+    let mut region_pages: Vec<serde_json::Value> = Vec::new();
+    let mut selection: std::collections::BTreeMap<u32, Vec<torcular_layout::Rect>> =
+        std::collections::BTreeMap::new();
     let search = font_search(args);
     let mut font_cache = torcular_content::FontCache::new();
     for page in &info.pages {
@@ -1227,21 +1230,27 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         {
             continue;
         }
-        let mut interpreter = torcular_content::Interpreter::for_text_with_search_and_fonts(
-            &document,
-            page.object_id,
-            page.index,
-            page.page_box.clone(),
-            &search,
-            &mut font_cache,
-        );
+        let mut interpreter =
+            torcular_content::Interpreter::for_page_with_search_and_fonts(
+                &document,
+                page.object_id,
+                page.index,
+                page.page_box.clone(),
+                &search,
+                &mut font_cache,
+            );
         interpreter.set_duplicate_flags(false);
         interpreter.set_line_text(false);
         interpreter.set_paint_glyphs(false);
         if run_page_or_xfa(&mut interpreter, &document, page, &search, "translate").is_err() {
             continue;
         }
-        let layout = interpreter.finish();
+        let (layout, display_list) = interpreter.finish_page();
+        // The translation-facing view of the page: text lines are the unit,
+        // graphic regions are the keep-out.  Reported per placement and used
+        // as the surgical strip selection below.
+        let page_regions = torcular_content::page_regions(&layout, &display_list, page);
+        region_pages.push(region_page_json(&page_regions));
         if reflow {
             for block in &layout.blocks {
                 let sources: Vec<String> = block
@@ -1309,6 +1318,13 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                         cover: if index == 0 { cover } else { None },
                     });
                 }
+                // The translated unit is the block, but the strip unit is the
+                // line: a block box may enclose lines of a neighbouring block
+                // on a dense sheet, and those must not lose their text.
+                let boxes = selection.entry(page.index).or_default();
+                for line in &block.lines {
+                    boxes.push(line_selection_box(&layout, line));
+                }
                 placements.push(serde_json::json!({
                     "page": page.index,
                     "source": block_source,
@@ -1317,6 +1333,13 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                     "lines": lines.len(),
                     "font_size": size,
                     "scale": size / base_size,
+                    "bbox": [
+                        points(block.bbox.left),
+                        points(block.bbox.bottom),
+                        points(block.bbox.right),
+                        points(block.bbox.top),
+                    ],
+                    "region": region_summary(&page_regions, &block.bbox),
                 }));
             }
         } else {
@@ -1390,6 +1413,10 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                     } else {
                         0.0
                     };
+                    selection
+                        .entry(page.index)
+                        .or_default()
+                        .push(line_selection_box(&layout, line));
                     placements.push(serde_json::json!({
                         "page": page.index,
                         "mode": if in_place { "in-place" } else { "overlay" },
@@ -1401,6 +1428,13 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                         "scale": if original_size > 0.0 { size / original_size } else { 1.0 },
                         "overflow": overflow,
                         "collisions": collisions,
+                        "bbox": [
+                            points(line.bbox.left),
+                            points(line.bbox.bottom),
+                            points(line.bbox.right),
+                            points(line.bbox.top),
+                        ],
+                        "region": region_summary(&page_regions, &line.bbox),
                     }));
                     if in_place {
                         replacements.push(torcular_write::TextReplacement {
@@ -1443,7 +1477,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     // in-memory preview on --dry-run, so the report is identical either way.
     let dry_strip = if surgical && args.iter().any(|arg| arg == "--dry-run") {
         let mut preview = document.clone();
-        strip_stats_json(&mut preview, &overlay)
+        strip_stats_json(&mut preview, &overlay, &selection, &search)
     } else {
         Vec::new()
     };
@@ -1453,12 +1487,14 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
             serde_json::json!({
                 "file": input,
                 "placed": placements,
-                "surgical": { "pages": dry_strip },
+                "surgical": { "pages": dry_strip, "selection": selection_json(&selection) },
+                "regions": { "pages": region_pages },
             })
         } else {
             serde_json::json!({
                 "file": input,
                 "placed": placements,
+                "regions": { "pages": region_pages },
             })
         };
         let report = match serde_json::to_string_pretty(&value) {
@@ -1493,9 +1529,11 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
             mode,
         )
     } else if surgical {
-        torcular_write::PdfWriter::append_text_overlay_surgical(
+        torcular_write::PdfWriter::append_text_overlay_surgical_selected(
             &file,
             &overlay,
+            Some(&selection),
+            &search,
             font_data.as_deref(),
             mode,
         )
@@ -1583,12 +1621,14 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
             serde_json::json!({
                 "file": input,
                 "placed": placements,
-                "surgical": { "pages": strip_report },
+                "surgical": { "pages": strip_report, "selection": selection_json(&selection) },
+                "regions": { "pages": region_pages },
             })
         } else {
             serde_json::json!({
                 "file": input,
                 "placed": placements,
+                "regions": { "pages": region_pages },
             })
         };
         let report = match serde_json::to_string_pretty(&value) {
@@ -1619,6 +1659,11 @@ fn strip_stats_value(
         "kept_clip_text_objects": stats.kept_clip_text_objects,
         "shared_streams": stats.shared_streams,
         "unscanned_streams": stats.unscanned_streams,
+        "selected_show_ops": stats.selected_show_ops,
+        "kept_show_ops": stats.kept_show_ops,
+        "unresolved_show_ops": stats.unresolved_show_ops,
+        "kept_forms": stats.kept_forms,
+        "shared_forms": stats.shared_forms,
     })
 }
 
@@ -1627,6 +1672,8 @@ fn strip_stats_value(
 fn strip_stats_json(
     document: &mut torcular_syntax::Document,
     overlay: &[torcular_write::OverlayText],
+    selection: &std::collections::BTreeMap<u32, Vec<torcular_layout::Rect>>,
+    search: &torcular_content::substitute::FontSearch,
 ) -> Vec<serde_json::Value> {
     let pages = document.get_pages();
     let numbers: std::collections::BTreeSet<u32> =
@@ -1636,7 +1683,13 @@ fn strip_stats_json(
         let Some(page_id) = pages.get(&page).copied() else {
             continue;
         };
-        if let Ok(stats) = torcular_write::translate::strip_text_in_place(document, page_id) {
+        let stripped = match selection.get(&page) {
+            Some(boxes) => torcular_write::translate::strip_text_spans_in_place(
+                document, page_id, boxes, search,
+            ),
+            None => torcular_write::translate::strip_text_in_place(document, page_id),
+        };
+        if let Ok(stats) = stripped {
             out.push(strip_stats_value(page, &stats));
         }
     }
@@ -1881,139 +1934,6 @@ fn write_pdf(input: &str, output: &str, full: bool) -> ExitCode {
 }
 
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum RegionKind {
-    Image,
-    Tiling,
-    Shading,
-    Vector,
-}
-
-impl RegionKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Image => "image",
-            Self::Tiling => "tiling",
-            Self::Shading => "shading",
-            Self::Vector => "vector",
-        }
-    }
-}
-
-#[derive(Debug)]
-struct RegionBox {
-    kind: RegionKind,
-    left: f64,
-    bottom: f64,
-    right: f64,
-    top: f64,
-    ops: u32,
-}
-
-impl RegionBox {
-    fn new(kind: RegionKind, rect: torcular_layout::Rect) -> Self {
-        Self {
-            kind,
-            left: points(rect.left),
-            bottom: points(rect.bottom),
-            right: points(rect.right),
-            top: points(rect.top),
-            ops: 1,
-        }
-    }
-
-    fn area(&self) -> f64 {
-        ((self.right - self.left) * (self.top - self.bottom)).max(0.0)
-    }
-}
-
-fn collect_region_boxes(
-    ops: &[torcular_render::DrawOp],
-    page_area: f64,
-    out: &mut Vec<RegionBox>,
-) {
-    use torcular_render::DrawOp;
-    for op in ops {
-        match op {
-            DrawOp::Group { ops, .. } | DrawOp::SoftMask { ops, .. } | DrawOp::Clip { ops, .. } => {
-                collect_region_boxes(ops, page_area, out);
-            }
-            DrawOp::CmykGroup { cmy, k, .. } => {
-                collect_region_boxes(cmy, page_area, out);
-                collect_region_boxes(k, page_area, out);
-            }
-            DrawOp::Image { bbox, .. } => out.push(RegionBox::new(RegionKind::Image, *bbox)),
-            DrawOp::TilingPattern { bbox, .. } | DrawOp::StencilMask { bbox, .. } => {
-                out.push(RegionBox::new(RegionKind::Tiling, *bbox));
-            }
-            DrawOp::Shading { bbox, .. } => out.push(RegionBox::new(RegionKind::Shading, *bbox)),
-            DrawOp::Path {
-                bbox,
-                stroke,
-                glyph,
-                ..
-            } => {
-                // Text is emitted from the item layer; a full-page fill is
-                // the paper, not a preserved graphic.
-                if glyph.is_some() {
-                    continue;
-                }
-                let region = RegionBox::new(RegionKind::Vector, *bbox);
-                if stroke.is_none() && region.area() >= page_area * 0.9 {
-                    continue;
-                }
-                out.push(region);
-            }
-            DrawOp::Glyph { .. } | DrawOp::GlyphRun { .. } => {}
-        }
-    }
-}
-
-fn regions_overlap(a: &RegionBox, b: &RegionBox, gap: f64) -> bool {
-    a.left <= b.right + gap
-        && b.left <= a.right + gap
-        && a.bottom <= b.top + gap
-        && b.bottom <= a.top + gap
-}
-
-/// Unions same-kind boxes that touch or overlap; a table's rules collapse
-/// into one region while separate logos stay apart.
-fn merge_regions(mut boxes: Vec<RegionBox>) -> Vec<RegionBox> {
-    boxes.sort_by(|a, b| {
-        a.kind
-            .cmp(&b.kind)
-            .then_with(|| a.left.total_cmp(&b.left))
-            .then_with(|| a.bottom.total_cmp(&b.bottom))
-    });
-    let mut out: Vec<RegionBox> = Vec::new();
-    for region in boxes {
-        let mut merged = region;
-        let gap = if merged.kind == RegionKind::Vector { 1.0 } else { 0.0 };
-        let mut index = 0;
-        while index < out.len() {
-            if out[index].kind == merged.kind && regions_overlap(&out[index], &merged, gap) {
-                let mut grown = out.remove(index);
-                grown.left = grown.left.min(merged.left);
-                grown.bottom = grown.bottom.min(merged.bottom);
-                grown.right = grown.right.max(merged.right);
-                grown.top = grown.top.max(merged.top);
-                grown.ops += merged.ops;
-                merged = grown;
-                index = 0;
-            } else {
-                index += 1;
-            }
-        }
-        out.push(merged);
-    }
-    out.sort_by(|a, b| {
-        a.kind
-            .cmp(&b.kind)
-            .then_with(|| b.area().total_cmp(&a.area()))
-    });
-    out
-}
-
 fn layout_regions_page(
     path: &str,
     page: &torcular_content::PageInfo,
@@ -2048,71 +1968,31 @@ fn layout_regions_page(
         eprintln!("warning: {diagnostic}");
     }
     let (layout, display_list) = interpreter.finish_page();
+    let regions = torcular_content::page_regions(&layout, &display_list, page);
 
-    let items = layout.text_items();
-    let mut text_lines = Vec::new();
-    for line in layout.text_item_lines() {
-        let mut bbox: Option<(f64, f64, f64, f64)> = None;
-        for index in &line.items {
-            let Some(item) = items.get(*index as usize) else {
-                continue;
-            };
-            let start = item.glyph_start as usize;
-            let end = start.saturating_add(item.glyph_len as usize);
-            for rect in layout.bboxes.iter().skip(start).take(end.saturating_sub(start)) {
-                let (left, bottom, right, top) =
-                    (points(rect.left), points(rect.bottom), points(rect.right), points(rect.top));
-                bbox = Some(match bbox {
-                    Some((l, b, r, t)) => (l.min(left), b.min(bottom), r.max(right), t.max(top)),
-                    None => (left, bottom, right, top),
-                });
-            }
-        }
-        let Some((left, bottom, right, top)) = bbox else {
-            continue;
-        };
-        text_lines.push((line, (left, bottom, right, top)));
-    }
-
-    let crop = &page.page_box.crop;
-    let page_area = points(crop.right - crop.left) * points(crop.top - crop.bottom);
-    let mut boxes = Vec::new();
-    collect_region_boxes(&display_list.ops, page_area, &mut boxes);
-    let regions = merge_regions(boxes);
-
-    let text_json: Vec<_> = text_lines
+    let text_json: Vec<_> = regions
+        .text_lines
         .iter()
-        .filter(|(line, _)| !line.text.trim().is_empty())
-        .map(|(line, (left, bottom, right, top))| {
-            let line_area = ((right - left) * (top - bottom)).max(1e-9);
-            let mut overlaps: Vec<(f64, &'static str, f64)> = regions
-                .iter()
-                .filter_map(|region| {
-                    let width = right.min(region.right) - left.max(region.left);
-                    let height = top.min(region.top) - bottom.max(region.bottom);
-                    if width <= 0.0 || height <= 0.0 {
-                        return None;
-                    }
-                    let ratio = (width * height) / line_area;
-                    let page_ratio = region.area() / page_area.max(1e-9);
-                    (ratio >= 0.1).then_some((ratio, region.kind.as_str(), page_ratio))
-                })
-                .collect();
-            overlaps.sort_by(|a, b| b.0.total_cmp(&a.0));
-            overlaps.truncate(4);
+        .map(|line| {
             serde_json::json!({
                 "text": line.text,
-                "bbox": [left, bottom, right, top],
+                "bbox": [
+                    points(line.bbox.left),
+                    points(line.bbox.bottom),
+                    points(line.bbox.right),
+                    points(line.bbox.top),
+                ],
                 "angle_deg": line.angle_deg,
                 "vertical": line.vertical,
                 "rtl": line.rtl,
-                "overlaps": overlaps
+                "overlaps": line
+                    .overlaps
                     .iter()
-                    .map(|(ratio, kind, page_ratio)| serde_json::json!({
-                        "kind": kind,
-                        "ratio": (ratio * 1000.0).round() / 1000.0,
-                        "page_ratio": (page_ratio * 1000.0).round() / 1000.0,
-                        "background": *page_ratio >= 0.5,
+                    .map(|overlap| serde_json::json!({
+                        "kind": overlap.kind.as_str(),
+                        "ratio": round3(overlap.ratio),
+                        "page_ratio": round3(overlap.page_ratio),
+                        "background": overlap.background,
                     }))
                     .collect::<Vec<_>>(),
             })
@@ -2120,13 +2000,19 @@ fn layout_regions_page(
         .collect();
 
     let regions_json: Vec<_> = regions
+        .regions
         .iter()
         .map(|region| {
             serde_json::json!({
                 "kind": region.kind.as_str(),
-                "bbox": [region.left, region.bottom, region.right, region.top],
+                "bbox": [
+                    points(region.bbox.left),
+                    points(region.bbox.bottom),
+                    points(region.bbox.right),
+                    points(region.bbox.top),
+                ],
                 "ops": region.ops,
-                "page_ratio": ((region.area() / page_area.max(1e-9)) * 1000.0).round() / 1000.0,
+                "page_ratio": round3(region.page_ratio),
             })
         })
         .collect();
@@ -3436,6 +3322,174 @@ fn points(micro: i64) -> f64 {
     micro as f64 / 1_000_000.0
 }
 
+/// Three-decimal rounding for the region ratios in JSON output.
+
+/// Region information for one translation unit: the dominant class, whether
+/// the text sits on a non-background graphic, and the per-kind overlaps.
+fn region_summary(
+    regions: &torcular_content::PageRegions,
+    bbox: &torcular_layout::Rect,
+) -> serde_json::Value {
+    let (left, bottom, right, top) = (
+        points(bbox.left),
+        points(bbox.bottom),
+        points(bbox.right),
+        points(bbox.top),
+    );
+    let mut by_kind: std::collections::BTreeMap<&'static str, (f64, f64, bool)> =
+        std::collections::BTreeMap::new();
+    for line in &regions.text_lines {
+        let (line_left, line_bottom, line_right, line_top) = (
+            points(line.bbox.left),
+            points(line.bbox.bottom),
+            points(line.bbox.right),
+            points(line.bbox.top),
+        );
+        if right.min(line_right) - left.max(line_left) <= 0.0
+            || top.min(line_top) - bottom.max(line_bottom) <= 0.0
+        {
+            continue;
+        }
+        for overlap in &line.overlaps {
+            let entry = by_kind
+                .entry(overlap.kind.as_str())
+                .or_insert((0.0, 0.0, overlap.background));
+            entry.0 = entry.0.max(overlap.ratio);
+            entry.1 = entry.1.max(overlap.page_ratio);
+            entry.2 = overlap.background;
+        }
+    }
+    let mut overlaps: Vec<(&'static str, f64, f64, bool)> = by_kind
+        .into_iter()
+        .map(|(kind, (ratio, page_ratio, background))| (kind, ratio, page_ratio, background))
+        .collect();
+    overlaps.sort_by(|a, b| b.1.total_cmp(&a.1));
+    overlaps.truncate(4);
+    let dominant = overlaps
+        .iter()
+        .find(|(_, ratio, _, background)| !background && *ratio >= 0.5);
+    let over_graphic = dominant.is_some();
+    let kind = dominant.map(|(kind, _, _, _)| *kind).unwrap_or("text");
+    serde_json::json!({
+        "kind": kind,
+        "over_graphic": over_graphic,
+        "overlaps": overlaps
+            .iter()
+            .map(|(kind, ratio, page_ratio, background)| serde_json::json!({
+                "kind": kind,
+                "ratio": round3(*ratio),
+                "page_ratio": round3(*page_ratio),
+                "background": background,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// One page's regions in the report: the same boxes `torcular layout regions`
+/// prints, plus the line/over-graphic counts.
+fn region_page_json(regions: &torcular_content::PageRegions) -> serde_json::Value {
+    serde_json::json!({
+        "page": regions.page,
+        "text_lines": regions.text_lines.len(),
+        "over_graphic_lines": regions
+            .text_lines
+            .iter()
+            .filter(|line| line.over_graphic().is_some())
+            .count(),
+        "regions": regions
+            .regions
+            .iter()
+            .map(|region| serde_json::json!({
+                "kind": region.kind.as_str(),
+                "bbox": [
+                    points(region.bbox.left),
+                    points(region.bbox.bottom),
+                    points(region.bbox.right),
+                    points(region.bbox.top),
+                ],
+                "ops": region.ops,
+                "page_ratio": round3(region.page_ratio),
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+
+/// The rectangles the surgical strip actually used, per page: the source line
+/// boxes of the translated units.  QA masks these out when diffing pixels.
+fn selection_json(
+    selection: &std::collections::BTreeMap<u32, Vec<torcular_layout::Rect>>,
+) -> serde_json::Value {
+    let pages: Vec<_> = selection
+        .iter()
+        .map(|(page, boxes)| {
+            serde_json::json!({
+                "page": page,
+                "boxes": boxes
+                    .iter()
+                    .map(|rect| [
+                        points(rect.left),
+                        points(rect.bottom),
+                        points(rect.right),
+                        points(rect.top),
+                    ])
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    serde_json::json!({ "pages": pages })
+}
+
+
+/// The strip rectangle for one source line.  A line box can be degenerate
+/// (a single glyph with no ink box, or a Type 3 run): the baseline and font
+/// size still say where the line is, so the box is grown to at least the em
+/// box a translation would occupy.
+fn line_selection_box(
+    layout: &torcular_layout::LayoutPage,
+    line: &torcular_layout::Line,
+) -> torcular_layout::Rect {
+    let run = layout.line_runs(line).first();
+    let size = run.map_or(0.0, |run| run.font_size as f64 / 1_000_000.0);
+    selection_box(
+        line.bbox,
+        line.baseline as f64 / 1_000_000.0,
+        size,
+    )
+}
+
+/// Only a degenerate box needs help: an exact line box is already the tight
+/// glyph union, and inflating it would claim neighbouring lines on a dense
+/// page.
+fn selection_box(
+    bbox: torcular_layout::Rect,
+    baseline_pt: f64,
+    size_pt: f64,
+) -> torcular_layout::Rect {
+    let mut left = bbox.left;
+    let mut bottom = bbox.bottom;
+    let mut right = bbox.right;
+    let mut top = bbox.top;
+    let height = (top - bottom) as f64 / 1_000_000.0;
+    if height < 1.0 && size_pt > 0.0 {
+        let em_bottom = ((baseline_pt - size_pt * 0.25) * 1_000_000.0) as i64;
+        let em_top = ((baseline_pt + size_pt * 0.95) * 1_000_000.0) as i64;
+        bottom = bottom.min(em_bottom);
+        top = top.max(em_top);
+    }
+    if right <= left {
+        right = left + 1;
+    }
+    if top <= bottom {
+        top = bottom + 1;
+    }
+    torcular_layout::Rect::new(left, bottom, right, top)
+}
+
+fn round3(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
+}
+
 /// Reads static XFA packets and dataset values (R7 read-only slice).
 fn show_xfa(path: &str, args: &[String]) -> ExitCode {
     let bytes = match std::fs::read(path) {
@@ -3712,56 +3766,31 @@ fn show_js(path: &str, args: &[String]) -> ExitCode {
 }
 
 #[cfg(test)]
-mod region_tests {
+mod selection_tests {
     use super::*;
 
-    fn region(kind: RegionKind, left: f64, bottom: f64, right: f64, top: f64) -> RegionBox {
-        RegionBox {
-            kind,
-            left,
-            bottom,
-            right,
-            top,
-            ops: 1,
-        }
+    #[test]
+    fn a_degenerate_line_box_grows_to_the_em_box() {
+        // A single glyph with no ink box: top == bottom at the baseline.
+        let line = torcular_layout::Rect::new(40_000_000, 700_000_000, 60_000_000, 700_000_000);
+        let grown = selection_box(line, 700.0, 12.0);
+        assert!(grown.top > grown.bottom, "{grown:?}");
+        assert_eq!(grown.bottom, 697_000_000);
+        assert_eq!(grown.top, 711_400_000);
+        assert_eq!(grown.left, 40_000_000);
+        assert_eq!(grown.right, 60_000_000);
     }
 
     #[test]
-    fn merge_regions_unions_touching_vector_boxes_and_keeps_kinds_apart() {
-        let boxes = vec![
-            region(RegionKind::Vector, 0.0, 0.0, 10.0, 10.0),
-            // Within the 1 pt vector gap: merges with the first box.
-            region(RegionKind::Vector, 10.5, 0.0, 20.0, 10.0),
-            // Far away: stays a second vector region.
-            region(RegionKind::Vector, 40.0, 0.0, 50.0, 10.0),
-            // Overlaps the merged vector box but has another kind.
-            region(RegionKind::Image, 5.0, 5.0, 15.0, 15.0),
-        ];
-        let merged = merge_regions(boxes);
-        assert_eq!(merged.len(), 3, "{merged:?}");
-        let vector: Vec<_> = merged
-            .iter()
-            .filter(|region| region.kind == RegionKind::Vector)
-            .collect();
-        assert_eq!(vector.len(), 2);
-        assert_eq!(vector[0].left, 0.0);
-        assert_eq!(vector[0].right, 20.0);
-        assert_eq!(vector[0].ops, 2);
-        let image: Vec<_> = merged
-            .iter()
-            .filter(|region| region.kind == RegionKind::Image)
-            .collect();
-        assert_eq!(image.len(), 1);
-        assert_eq!(image[0].left, 5.0);
-        assert_eq!(image[0].right, 15.0);
+    fn an_exact_line_box_is_left_alone() {
+        let line = torcular_layout::Rect::new(40_000_000, 694_000_000, 60_000_000, 706_000_000);
+        assert_eq!(selection_box(line, 700.0, 12.0), line);
     }
 
     #[test]
-    fn merge_regions_does_not_bridge_a_large_gap() {
-        let merged = merge_regions(vec![
-            region(RegionKind::Vector, 0.0, 0.0, 10.0, 10.0),
-            region(RegionKind::Vector, 30.0, 0.0, 40.0, 10.0),
-        ]);
-        assert_eq!(merged.len(), 2);
+    fn a_zero_width_box_still_has_area() {
+        let line = torcular_layout::Rect::new(5_000_000, 100_000_000, 5_000_000, 101_000_000);
+        let grown = selection_box(line, 100.0, 0.0);
+        assert!(grown.right > grown.left);
     }
 }
