@@ -176,19 +176,36 @@ pub fn region_union(regions: &torcular_content::PageRegions, bbox: Rect) -> Opti
 
 /// A page-space rectangle to the half-open device pixel rectangle it covers.
 ///
-/// The mapping is the renderer's own page-to-device transform
+/// Rotated pages use the renderer's own page-to-device transform
 /// (`Viewport::transform`), so `/Rotate` 90/180/270 land on the pixels the
-/// renderer paints instead of a y-flip assumption.  In the unrotated branch
-/// the transform is the same `pixel_width / width`, `pixel_height / height`
-/// scale (and y flip) as before, so unrotated QA numbers do not move.
+/// renderer paints instead of a y-flip assumption.  Unrotated pages keep the
+/// former exact-f64 scale (see below) so their mask pixels and numbers stay
+/// identical to the pre-rotation QA.
 fn pixel_span(rect: Rect, viewport: &Viewport) -> Result<(i64, i64, i64, i64), String> {
     if viewport.width <= 0.0 || viewport.height <= 0.0 {
         return Err("empty page box".to_string());
     }
+    // The unrotated span keeps the historical exact-f64 formula rather than
+    // reading the transform's f32 matrix: the two differ only in the last
+    // bits, but box edges on whole points then land on opposite sides of a
+    // pixel boundary, which moves the mask by one pixel and exposes
+    // antialiased fringe outside it.  Unrotated QA numbers must not move.
+    if viewport.rotate == 0 {
+        let sx = viewport.pixel_width() as f64 / viewport.width as f64;
+        let sy = viewport.pixel_height() as f64 / viewport.height as f64;
+        let x_of = |x: i64| (x as f64 / 1_000_000.0 - viewport.x as f64) * sx;
+        let y_of =
+            |y: i64| (viewport.y as f64 + viewport.height as f64 - y as f64 / 1_000_000.0) * sy;
+        let x0 = x_of(rect.left).floor() as i64;
+        let x1 = x_of(rect.right).ceil() as i64;
+        // Page y grows up, pixel y grows down: top maps to the smaller row.
+        let y0 = y_of(rect.top).floor() as i64;
+        let y1 = y_of(rect.bottom).ceil() as i64;
+        return Ok((x0, y0, x1, y1));
+    }
     let transform = viewport.transform();
     // The transform is affine and axis-aligned per rotation, so two opposite
-    // corners bound the rectangle; the f32 matrix stays the renderer's exact
-    // source while the spans are computed in f64 to keep edge rounding steady.
+    // corners bound the rectangle.
     let map = |x: i64, y: i64| {
         let x = x as f64 / 1_000_000.0;
         let y = y as f64 / 1_000_000.0;
