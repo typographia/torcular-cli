@@ -1631,20 +1631,34 @@ fn match_annotation<'a>(
 }
 
 /// The report section for annotation edits; absent when the document has no
-/// annotation text to translate or skip.
+/// annotation text and no form widgets to translate, skip or leave unmatched.
+/// Widget outcomes live under "widgets" so documents without widgets keep
+/// the P3-ANN-1 report shape.
 fn annotations_report(
     translated: &[serde_json::Value],
-    skipped_widget: &[serde_json::Value],
     unmatched: &[serde_json::Value],
+    widgets_translated: &[serde_json::Value],
+    widgets_skipped: &[serde_json::Value],
+    widgets_unmatched: &[serde_json::Value],
 ) -> Option<serde_json::Value> {
-    if translated.is_empty() && skipped_widget.is_empty() && unmatched.is_empty() {
+    let has_widgets = !widgets_translated.is_empty()
+        || !widgets_skipped.is_empty()
+        || !widgets_unmatched.is_empty();
+    if translated.is_empty() && unmatched.is_empty() && !has_widgets {
         return None;
     }
-    Some(serde_json::json!({
+    let mut value = serde_json::json!({
         "translated": translated,
-        "skipped_widget": skipped_widget,
         "unmatched": unmatched,
-    }))
+    });
+    if has_widgets {
+        value["widgets"] = serde_json::json!({
+            "translated": widgets_translated,
+            "skipped": widgets_skipped,
+            "unmatched": widgets_unmatched,
+        });
+    }
+    Some(value)
 }
 
 /// Report fields a v2 segment contributes to a placement.  v1 placements get
@@ -1703,7 +1717,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     }
-    let document = match open_document(&file, args) {
+    let mut document = match open_document(&file, args) {
         Ok(document) => document,
         Err(err) => {
             eprintln!("torcular translate: {input}: {err}");
@@ -2390,11 +2404,14 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
 
     // Annotation text is not part of the page layout, so it is matched after
     // the page pass: v2 segments a translated line already consumed are not
-    // reused for an annotation with the same source.
+    // reused for an annotation with the same source.  Form widgets are
+    // matched through their inherited /V; the writer applies /V and /AP.
     let mut annotation_edits: Vec<torcular_write::annotation::AnnotationTextEdit> = Vec::new();
     let mut annotations_translated: Vec<serde_json::Value> = Vec::new();
-    let mut annotations_skipped_widget: Vec<serde_json::Value> = Vec::new();
     let mut annotations_unmatched: Vec<serde_json::Value> = Vec::new();
+    let mut widgets_translated: Vec<serde_json::Value> = Vec::new();
+    let mut widgets_skipped: Vec<serde_json::Value> = Vec::new();
+    let mut widgets_unmatched: Vec<serde_json::Value> = Vec::new();
     for page in &info.pages {
         if page_filter
             .as_ref()
@@ -2402,19 +2419,100 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         {
             continue;
         }
+        let widgets =
+            torcular_write::annotation::page_widgets(&document, page.index, page.object_id);
         for annotation in
             torcular_write::annotation::page_annotations(&document, page.index, page.object_id)
         {
-            let id = annotation
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("obj {} {} R", annotation.object.0, annotation.object.1));
+            let id = annotation.name.clone().unwrap_or_else(|| {
+                format!("obj {} {} R", annotation.object.0, annotation.object.1)
+            });
             if annotation.subtype == "Widget" {
-                annotations_skipped_widget.push(serde_json::json!({
+                let Some(widget) = widgets
+                    .iter()
+                    .find(|widget| widget.widget == annotation.object)
+                else {
+                    continue;
+                };
+                let widget_id = widget.name.clone().unwrap_or_else(|| id.clone());
+                let skip = |reason: &str, detail: Option<String>| {
+                    let mut value = serde_json::json!({
+                        "page": page.index,
+                        "subtype": "Widget",
+                        "id": widget_id,
+                        "reason": reason,
+                    });
+                    if let Some(detail) = detail {
+                        value["detail"] = serde_json::json!(detail);
+                    }
+                    value
+                };
+                if !matches!(widget.field_type.as_deref(), Some("Tx")) {
+                    widgets_skipped.push(skip("not_text_field", widget.field_type.clone()));
+                    continue;
+                }
+                if widget.read_only {
+                    widgets_skipped.push(skip("read_only", None));
+                    continue;
+                }
+                if widget.hidden {
+                    widgets_skipped.push(skip("hidden", None));
+                    continue;
+                }
+                let source = match &widget.value {
+                    torcular_write::annotation::FieldValueKind::Text(text) => text.clone(),
+                    torcular_write::annotation::FieldValueKind::Empty
+                    | torcular_write::annotation::FieldValueKind::Missing => {
+                        widgets_skipped.push(skip("empty_value", None));
+                        continue;
+                    }
+                    torcular_write::annotation::FieldValueKind::Other => {
+                        widgets_skipped.push(skip("value_not_string", None));
+                        continue;
+                    }
+                };
+                let Some(target) =
+                    match_annotation(&map, page.index, widget.rect, &source, &mut used_segments)
+                else {
+                    widgets_unmatched.push(serde_json::json!({
+                        "page": page.index,
+                        "subtype": "Widget",
+                        "id": widget_id,
+                        "source": source,
+                        "reason": if map.is_v2() {
+                            "no matching segment (page + /Rect bbox + source)"
+                        } else {
+                            "no map entry"
+                        },
+                    }));
+                    continue;
+                };
+                if let Err(problem) = torcular_write::annotation::preflight_text_widget(
+                    &mut document,
+                    widget.widget,
+                    target,
+                    &search,
+                ) {
+                    let mut value = skip(problem.reason, problem.detail.clone());
+                    if !problem.missing_glyphs.is_empty() {
+                        value["missing_glyphs"] =
+                            serde_json::json!(problem.missing_glyphs.iter().collect::<String>());
+                    }
+                    widgets_skipped.push(value);
+                    continue;
+                }
+                annotation_edits.push(torcular_write::annotation::AnnotationTextEdit {
+                    page: page.index,
+                    annotation: widget.widget,
+                    text: target.to_string(),
+                });
+                widgets_translated.push(serde_json::json!({
                     "page": page.index,
                     "subtype": "Widget",
-                    "id": id,
-                    "reason": "form widget value write-back is P3-ANN-2",
+                    "id": widget_id,
+                    "source": source,
+                    "target": target,
+                    "appearance": "regenerated",
                 }));
                 continue;
             }
@@ -2507,8 +2605,10 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         add_map_report(&mut value, &map, &used_segments);
         if let Some(report) = annotations_report(
             &annotations_translated,
-            &annotations_skipped_widget,
             &annotations_unmatched,
+            &widgets_translated,
+            &widgets_skipped,
+            &widgets_unmatched,
         ) {
             value["annotations"] = report;
         }
@@ -2692,8 +2792,10 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         add_map_report(&mut value, &map, &used_segments);
         if let Some(report) = annotations_report(
             &annotations_translated,
-            &annotations_skipped_widget,
             &annotations_unmatched,
+            &widgets_translated,
+            &widgets_skipped,
+            &widgets_unmatched,
         ) {
             value["annotations"] = report;
         }
@@ -5907,5 +6009,51 @@ mod map_tests {
         assert!(!used[0]);
     }
 
-}
+    #[test]
+    fn widget_v2_matching_uses_the_field_rect() {
+        let map = v2(r#"{"pages":[{"page":1,"segments":[
+                {"id":"top","bbox":[72,400,300,440],"source":"test","target":"essai"},
+                {"id":"bottom","bbox":[72,300,300,340],"source":"test","target":"salut"}]}]}"#);
+        let mut used = vec![false; map.segment_count()];
+        assert_eq!(
+            match_annotation(
+                &map,
+                1,
+                Some([72.0, 400.0, 300.0, 440.0]),
+                "test",
+                &mut used
+            ),
+            Some("essai")
+        );
+        assert!(used[0]);
+        assert!(!used[1]);
+        // A widget whose bbox hits nothing stays unmatched.
+        assert_eq!(
+            match_annotation(
+                &map,
+                1,
+                Some([400.0, 100.0, 500.0, 140.0]),
+                "test",
+                &mut used
+            ),
+            None
+        );
+    }
 
+    #[test]
+    fn widget_outcomes_are_reported_under_widgets() {
+        let translated = vec![serde_json::json!({"id": "w"})];
+        let report = annotations_report(&[], &[], &translated, &[], &[]).expect("report");
+        assert_eq!(report["widgets"]["translated"][0]["id"], "w");
+        assert!(report.get("skipped_widget").is_none());
+    }
+
+    #[test]
+    fn reports_without_widgets_keep_the_annotation_shape() {
+        assert!(annotations_report(&[], &[], &[], &[], &[]).is_none());
+        let report = annotations_report(&[serde_json::json!({"id": "a"})], &[], &[], &[], &[])
+            .expect("report");
+        assert!(report.get("widgets").is_none());
+        assert_eq!(report["translated"][0]["id"], "a");
+    }
+}
