@@ -2497,6 +2497,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                     widget.widget,
                     target,
                     &search,
+                    font_data.as_deref(),
                 ) {
                     let mut value = skip(problem.reason, problem.detail.clone());
                     if !problem.missing_glyphs.is_empty() {
