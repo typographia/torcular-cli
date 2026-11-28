@@ -1390,6 +1390,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     let mut replacements = Vec::new();
     let mut placements: Vec<serde_json::Value> = Vec::new();
     let mut qa_placements: Vec<qa::PlacementInput> = Vec::new();
+    let mut reflow_skipped: Vec<serde_json::Value> = Vec::new();
     let mut region_pages: Vec<serde_json::Value> = Vec::new();
     let mut selection: std::collections::BTreeMap<u32, Vec<torcular_layout::Rect>> =
         std::collections::BTreeMap::new();
@@ -1448,24 +1449,65 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 let Some(target) = target else {
                     continue;
                 };
-                let first = &block.lines[0];
-                let Some(first_run) = layout.line_runs(first).first() else {
+                // Place from the source line geometry instead of a single
+                // baseline ladder: a block's lines can be spread over the
+                // whole page (sparse swatch sheets) or set on a curve, so a
+                // ladder from the first baseline runs off the page.
+                let lines_in: Vec<ReflowLineInput> = block
+                    .lines
+                    .iter()
+                    .filter_map(|line| {
+                        let run = layout.line_runs(line).first()?;
+                        let size = run.font_size as f64 / 1_000_000.0;
+                        let bbox = [
+                            line.bbox.left as f64 / 1_000_000.0,
+                            line.bbox.bottom as f64 / 1_000_000.0,
+                            line.bbox.right as f64 / 1_000_000.0,
+                            line.bbox.top as f64 / 1_000_000.0,
+                        ];
+                        let (x, baseline) = reflow_anchor(
+                            line.orientation == 0,
+                            run.origin.x as f64 / 1_000_000.0,
+                            line.baseline as f64 / 1_000_000.0,
+                            bbox,
+                            size,
+                        );
+                        Some(ReflowLineInput {
+                            x,
+                            baseline,
+                            bbox,
+                            size,
+                        })
+                    })
+                    .collect();
+                if lines_in.is_empty() {
                     continue;
-                };
-                let base_size = first_run.font_size as f32 / 1_000_000.0;
+                }
+                let base_size = lines_in[0].size as f32;
                 if base_size <= 0.0 {
                     continue;
                 }
-                let width = block.bbox.width() as f64 / 1_000_000.0;
-                let height = block.bbox.height() as f64 / 1_000_000.0;
-                let mut size = base_size;
-                let mut lines = wrap_text(font_data.as_deref(), &target, size, width);
-                let mut line_height = f64::from(size) * 1.2;
-                while !lines.is_empty() && lines.len() as f64 * line_height > height && size > 5.0 {
-                    size *= 0.9;
-                    line_height = f64::from(size) * 1.2;
-                    lines = wrap_text(font_data.as_deref(), &target, size, width);
-                }
+                let block_box = [
+                    block.bbox.left as f64 / 1_000_000.0,
+                    block.bbox.bottom as f64 / 1_000_000.0,
+                    block.bbox.right as f64 / 1_000_000.0,
+                    block.bbox.top as f64 / 1_000_000.0,
+                ];
+                let crop = &page.page_box.crop;
+                let page_box = [
+                    crop.left as f64 / 1_000_000.0,
+                    crop.bottom as f64 / 1_000_000.0,
+                    crop.right as f64 / 1_000_000.0,
+                    crop.top as f64 / 1_000_000.0,
+                ];
+                let plan = plan_reflow(
+                    font_data.as_deref(),
+                    &target,
+                    base_size,
+                    block_box,
+                    page_box,
+                    &lines_in,
+                );
                 let cover = if bilingual || surgical {
                     None
                 } else {
@@ -1476,25 +1518,52 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                         block.bbox.height() as f32 / 1_000_000.0,
                     ])
                 };
-                let start_y = first.baseline as f64 / 1_000_000.0;
-                let draw_box = reflow_draw_box(
+                // The pre-fix ladder box, kept in the report so a reviewer
+                // can see what the placement used to be.
+                let legacy_draw = legacy_reflow_box(
                     font_data.as_deref(),
-                    &lines,
-                    size,
-                    line_height,
-                    first_run.origin.x as f64 / 1_000_000.0,
-                    start_y,
+                    &target,
+                    base_size,
+                    block_box,
+                    lines_in[0].x,
+                    lines_in[0].baseline,
                 );
-                for (index, line) in lines.iter().enumerate() {
-                    if line.is_empty() {
+                if let Some(reason) = plan.skipped.clone() {
+                    reflow_skipped.push(serde_json::json!({
+                        "page": page.index,
+                        "source": block_source,
+                        "reason": reason,
+                        "bbox": [
+                            points(block.bbox.left),
+                            points(block.bbox.bottom),
+                            points(block.bbox.right),
+                            points(block.bbox.top),
+                        ],
+                        "legacy_draw_bbox": legacy_draw.map(|b| b.map(round3)),
+                    }));
+                    // Leave the source text untouched: a skipped block keeps
+                    // its original lines instead of losing them to a strip
+                    // that has no replacement.
+                    continue;
+                }
+                let draw_box = plan.draw.map(|b| {
+                    torcular_layout::Rect::new(
+                        (b[0] * 1_000_000.0).round() as i64,
+                        (b[1] * 1_000_000.0).round() as i64,
+                        (b[2] * 1_000_000.0).round() as i64,
+                        (b[3] * 1_000_000.0).round() as i64,
+                    )
+                });
+                for (index, line) in plan.lines.iter().enumerate() {
+                    if line.text.is_empty() {
                         continue;
                     }
                     overlay.push(torcular_write::OverlayText {
                         page: page.index,
-                        x: first_run.origin.x as f32 / 1_000_000.0,
-                        y: (start_y - index as f64 * line_height) as f32,
-                        size,
-                        text: line.clone(),
+                        x: line.x as f32,
+                        y: line.baseline as f32,
+                        size: plan.size,
+                        text: line.text.clone(),
                         cover: if index == 0 { cover } else { None },
                     });
                 }
@@ -1519,15 +1588,19 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                     "source": block_source,
                     "target": target,
                     "mode": "reflow",
-                    "lines": lines.len(),
-                    "font_size": size,
-                    "scale": size / base_size,
+                    "lines": plan.lines.len(),
+                    "font_size": plan.size,
+                    "scale": plan.size / base_size,
                     "bbox": [
                         points(block.bbox.left),
                         points(block.bbox.bottom),
                         points(block.bbox.right),
                         points(block.bbox.top),
                     ],
+                    // What the old first-baseline ladder would have drawn and
+                    // what we draw now; equal means the fix left it alone.
+                    "legacy_draw_bbox": legacy_draw.map(|b| b.map(round3)),
+                    "draw_bbox": plan.draw.map(|b| b.map(round3)),
                     "region": region_summary(&page_regions, &block.bbox),
                 }));
             }
@@ -1702,6 +1775,9 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 "regions": { "pages": region_pages },
             })
         };
+        if reflow && !reflow_skipped.is_empty() {
+            value["reflow_skipped"] = serde_json::json!(reflow_skipped);
+        }
         if let Some(config) = &qa_config {
             value["qa"] = serde_json::json!({
                 "dpi": config.dpi,
@@ -1870,6 +1946,9 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 "regions": { "pages": region_pages },
             })
         };
+        if reflow && !reflow_skipped.is_empty() {
+            value["reflow_skipped"] = serde_json::json!(reflow_skipped);
+        }
         if let Some(outcome) = &qa_outcome {
             value["qa"] = outcome.report.clone();
         }
@@ -2044,20 +2123,32 @@ fn wrap_text(font_data: Option<&[u8]>, text: &str, size: f32, max_width: f64) ->
     let mut lines = Vec::new();
     let mut current = String::new();
     for token in tokens {
-        let separator = if current.is_empty()
-            || token.chars().next().is_some_and(is_cjk)
-            || current.chars().last().is_some_and(is_cjk)
-        {
-            ""
-        } else {
-            " "
-        };
-        let candidate = format!("{current}{separator}{token}");
-        if !current.is_empty() && width_of(&candidate) > max_width {
-            lines.push(current);
-            current = token;
-        } else {
-            current = candidate;
+        // A single word wider than the column (a long Latin run in a narrow
+        // box) is broken per character instead of overflowing the block.
+        let pieces: Vec<String> =
+            if max_width > 0.0 && token.chars().count() > 1 && width_of(&token) > max_width {
+                token.chars().map(|ch| ch.to_string()).collect()
+            } else {
+                vec![token]
+            };
+        let split = pieces.len() > 1;
+        for (index, piece) in pieces.into_iter().enumerate() {
+            let separator = if current.is_empty()
+                || piece.chars().next().is_some_and(is_cjk)
+                || current.chars().last().is_some_and(is_cjk)
+                || (split && index > 0)
+            {
+                ""
+            } else {
+                " "
+            };
+            let candidate = format!("{current}{separator}{piece}");
+            if !current.is_empty() && width_of(&candidate) > max_width {
+                lines.push(std::mem::take(&mut current));
+                current = piece;
+            } else {
+                current = candidate;
+            }
         }
     }
     if !current.is_empty() {
@@ -2100,6 +2191,227 @@ fn reflow_draw_box(
         ((origin_x + width) * 1_000_000.0).round() as i64,
         (top * 1_000_000.0).round() as i64,
     ))
+}
+
+/// The anchor a source line contributes to the reflow layout: its own
+/// origin and baseline when it is horizontal.  Rotated glyphs store the
+/// projection of the origin on the writing axis in `baseline`, which is an x
+/// for vertical text and meaningless as a y, so those anchor on the line box
+/// centre instead of producing a bogus baseline.
+fn reflow_anchor(
+    horizontal: bool,
+    origin_x: f64,
+    baseline: f64,
+    bbox: [f64; 4],
+    size: f64,
+) -> (f64, f64) {
+    if horizontal {
+        (origin_x, baseline)
+    } else {
+        (bbox[0], bbox[1] + (bbox[3] - bbox[1]) * 0.5 - size * 0.35)
+    }
+}
+
+/// The smallest size a reflow block is allowed to shrink to before it is
+/// reported as skipped.
+const REFLOW_MIN_SIZE: f32 = 5.0;
+
+/// One source line's reflow anchor.
+pub(crate) struct ReflowLineInput {
+    /// Left edge for horizontal text; the line box left otherwise.
+    x: f64,
+    /// The y baseline of a horizontal line, or the box centre for rotated
+    /// text (whose `baseline` field is an axis projection, not a y).
+    baseline: f64,
+    /// Tight source line box in points: left, bottom, right, top.
+    bbox: [f64; 4],
+    size: f64,
+}
+
+impl ReflowLineInput {
+    /// The area this line may occupy: its tight box, inflated to the em band
+    /// when the box is degenerate.  Mirrors `selection_box`, so the QA mask
+    /// and the placement agree on what is allowed.
+    fn allowed(&self) -> [f64; 4] {
+        let mut b = self.bbox;
+        if b[3] - b[1] < 1.0 && self.size > 0.0 {
+            b[1] = b[1].min(self.baseline - self.size * 0.25);
+            b[3] = b[3].max(self.baseline + self.size * 0.95);
+        }
+        b
+    }
+}
+
+/// One drawn line: the baseline it sits on and where it starts.
+pub(crate) struct ReflowLine {
+    x: f64,
+    baseline: f64,
+    text: String,
+}
+
+/// The complete placement for one reflow block.
+pub(crate) struct ReflowPlan {
+    size: f32,
+    lines: Vec<ReflowLine>,
+    /// Union of the drawn line em boxes: left, bottom, right, top.
+    draw: Option<[f64; 4]>,
+    /// Set when the block cannot be placed without leaving its box.
+    skipped: Option<String>,
+}
+
+/// Lays the translated text out on the source line geometry.
+///
+/// Every wrapped line is anchored on its own source line (origin and
+/// baseline) instead of stepping down from the first baseline; a block on a
+/// sparse sheet or a curve has lines all over the page and a single ladder
+/// runs off it.  Lines past the last source line continue at the same line
+/// pitch.  Each drawn em box is clamped into the block box (and the page), so
+/// a placement can never land at negative y or outside its selection.
+fn plan_reflow(
+    font_data: Option<&[u8]>,
+    target: &str,
+    size_hint: f32,
+    block: [f64; 4],
+    page: [f64; 4],
+    sources: &[ReflowLineInput],
+) -> ReflowPlan {
+    let width_of = |value: &str, size: f32| {
+        font_data
+            .and_then(|data| torcular_write::measure_text_width(data, value, f64::from(size)))
+            .unwrap_or_else(|| torcular_write::measure_standard_text_width(value, f64::from(size)))
+    };
+    // What a line may cover: the block box plus any degenerate source line
+    // box it does not already contain, clipped to the page.
+    let mut bounds = block;
+    for source in sources {
+        let allowed = source.allowed();
+        bounds[0] = bounds[0].min(allowed[0]);
+        bounds[1] = bounds[1].min(allowed[1]);
+        bounds[2] = bounds[2].max(allowed[2]);
+        bounds[3] = bounds[3].max(allowed[3]);
+    }
+    bounds[0] = bounds[0].max(page[0]);
+    bounds[1] = bounds[1].max(page[1]);
+    bounds[2] = bounds[2].min(page[2]);
+    bounds[3] = bounds[3].min(page[3]);
+    let available_width = (bounds[2] - bounds[0]).max(0.0);
+    let available_height = (bounds[3] - bounds[1]).max(0.0);
+
+    // Shrink until the widest line and the line stack both fit the box.
+    let mut size = size_hint.max(REFLOW_MIN_SIZE);
+    let lines;
+    loop {
+        let wrapped = wrap_text(font_data, target, size, available_width);
+        if wrapped.is_empty() {
+            return ReflowPlan {
+                size,
+                lines: Vec::new(),
+                draw: None,
+                skipped: Some("no text to place".to_string()),
+            };
+        }
+        let widest = wrapped
+            .iter()
+            .map(|line| width_of(line, size))
+            .fold(0.0_f64, f64::max);
+        let tall = wrapped.len() as f64 * f64::from(size) * 1.2;
+        if widest <= available_width + 1e-6 && tall <= available_height + 1e-6 {
+            lines = wrapped;
+            break;
+        }
+        if size <= REFLOW_MIN_SIZE {
+            return ReflowPlan {
+                size,
+                lines: Vec::new(),
+                draw: None,
+                skipped: Some(format!(
+                    "does not fit {:.1}x{:.1}pt at {:.1}pt",
+                    available_width, available_height, REFLOW_MIN_SIZE
+                )),
+            };
+        }
+        size = (size * 0.9).max(REFLOW_MIN_SIZE);
+    }
+
+    let em_up = f64::from(size) * 0.95;
+    let em_down = f64::from(size) * 0.25;
+    let line_height = f64::from(size) * 1.2;
+    // Lines past the last source line continue below it at the same pitch.
+    let last = sources.last();
+    let flow_x = last.map_or(bounds[0], |line| line.x);
+    let flow_y = last.map_or(bounds[3] - em_up, |line| line.baseline);
+    let min_y = bounds[1] + em_down;
+    let max_y = (bounds[3] - em_up).max(min_y);
+
+    let mut placed = Vec::with_capacity(lines.len());
+    let mut draw: Option<[f64; 4]> = None;
+    for (index, text) in lines.iter().enumerate() {
+        if text.is_empty() {
+            continue;
+        }
+        let (mut x, mut y) = match sources.get(index) {
+            Some(source) => (source.x, source.baseline),
+            None => {
+                let extra = index.saturating_sub(sources.len());
+                (flow_x, flow_y - (extra + 1) as f64 * line_height)
+            }
+        };
+        let width = width_of(text, size);
+        let max_x = (bounds[2] - width).max(bounds[0]);
+        x = x.clamp(bounds[0], max_x);
+        y = y.clamp(min_y, max_y);
+        let em = [x, y - em_down, x + width, y + em_up];
+        draw = Some(match draw {
+            Some(current) => [
+                current[0].min(em[0]),
+                current[1].min(em[1]),
+                current[2].max(em[2]),
+                current[3].max(em[3]),
+            ],
+            None => em,
+        });
+        placed.push(ReflowLine {
+            x,
+            baseline: y,
+            text: text.clone(),
+        });
+    }
+    ReflowPlan {
+        size,
+        lines: placed,
+        draw,
+        skipped: None,
+    }
+}
+
+/// The box the pre-fix first-baseline ladder would have painted, kept for the
+/// report so the old and new placement can be compared.
+fn legacy_reflow_box(
+    font_data: Option<&[u8]>,
+    target: &str,
+    size_hint: f32,
+    block: [f64; 4],
+    origin_x: f64,
+    start_y: f64,
+) -> Option<[f64; 4]> {
+    let width = (block[2] - block[0]).max(0.0);
+    let height = (block[3] - block[1]).max(0.0);
+    let mut size = size_hint;
+    let mut lines = wrap_text(font_data, target, size, width);
+    let mut line_height = f64::from(size) * 1.2;
+    while !lines.is_empty() && lines.len() as f64 * line_height > height && size > REFLOW_MIN_SIZE {
+        size *= 0.9;
+        line_height = f64::from(size) * 1.2;
+        lines = wrap_text(font_data, target, size, width);
+    }
+    reflow_draw_box(font_data, &lines, size, line_height, origin_x, start_y).map(|rect| {
+        [
+            rect.left as f64 / 1_000_000.0,
+            rect.bottom as f64 / 1_000_000.0,
+            rect.right as f64 / 1_000_000.0,
+            rect.top as f64 / 1_000_000.0,
+        ]
+    })
 }
 
 fn overlap_area(a: [f32; 4], b: [f32; 4]) -> f32 {
@@ -4079,5 +4391,130 @@ mod selection_tests {
         let line = torcular_layout::Rect::new(5_000_000, 100_000_000, 5_000_000, 101_000_000);
         let grown = selection_box(line, 100.0, 0.0);
         assert!(grown.right > grown.left);
+    }
+}
+#[cfg(test)]
+mod reflow_tests {
+    use super::*;
+
+    fn source(x: f64, baseline: f64, bbox: [f64; 4], size: f64) -> ReflowLineInput {
+        ReflowLineInput {
+            x,
+            baseline,
+            bbox,
+            size,
+        }
+    }
+
+    fn inside(plan: &ReflowPlan, block: [f64; 4]) {
+        let draw = plan.draw.expect("a plan that places text has a draw box");
+        assert!(plan.skipped.is_none(), "{:?}", plan.skipped);
+        assert!(draw[0] >= block[0] - 1e-6, "left {draw:?} vs {block:?}");
+        assert!(draw[1] >= block[1] - 1e-6, "bottom {draw:?} vs {block:?}");
+        assert!(draw[2] <= block[2] + 1e-6, "right {draw:?} vs {block:?}");
+        assert!(draw[3] <= block[3] + 1e-6, "top {draw:?} vs {block:?}");
+    }
+
+    #[test]
+    fn horizontal_lines_sit_on_their_own_baselines() {
+        // Two source lines far apart: a ladder from the first baseline would
+        // step off the bottom of the block.
+        let block = [100.0, 660.0, 150.0, 720.0];
+        let page = [0.0, 0.0, 612.0, 792.0];
+        let sources = vec![
+            source(100.0, 700.0, [100.0, 694.0, 145.0, 706.0], 12.0),
+            source(100.0, 680.0, [100.0, 674.0, 145.0, 686.0], 12.0),
+        ];
+        let plan = plan_reflow(None, "alpha beta", 12.0, block, page, &sources);
+        assert_eq!(plan.lines.len(), 2, "{}", plan.size);
+        assert!((plan.lines[0].baseline - 700.0).abs() < 1e-6);
+        assert!((plan.lines[1].baseline - 680.0).abs() < 1e-6);
+        inside(&plan, block);
+    }
+
+    #[test]
+    fn rotated_lines_do_not_use_the_axis_projection_as_y() {
+        // A 90-degree line stores the x projection in the baseline field.
+        let bbox = [574.9, 405.0, 584.6, 518.0];
+        let (_, baseline) = reflow_anchor(false, 0.0, -581.5, bbox, 10.0);
+        assert!(baseline > bbox[1] && baseline < bbox[3], "{baseline}");
+        assert!(baseline > 0.0, "no negative y: {baseline}");
+    }
+
+    #[test]
+    fn a_curved_block_stays_inside_its_box() {
+        // Line boxes walking around a curve; the baseline field is not a y.
+        let block = [29.6, 276.9, 136.3, 587.6];
+        let page = [0.0, 0.0, 612.0, 792.0];
+        let anchors = [
+            (82.5, 277.0, 90.6, 291.1, -277.9),
+            (44.6, 288.3, 59.1, 303.1, -254.1),
+            (29.9, 334.8, 44.2, 342.1, 19.8),
+            (67.6, 366.1, 75.8, 380.5, 347.8),
+        ];
+        let sources: Vec<ReflowLineInput> = anchors
+            .iter()
+            .map(|&(l, b, r, t, raw)| {
+                let (x, baseline) = reflow_anchor(false, 0.0, raw, [l, b, r, t], 12.0);
+                source(x, baseline, [l, b, r, t], 12.0)
+            })
+            .collect();
+        let plan = plan_reflow(None, "curve text here", 12.0, block, page, &sources);
+        for line in &plan.lines {
+            assert!(line.baseline > 0.0, "negative y: {}", line.baseline);
+        }
+        inside(&plan, block);
+    }
+
+    #[test]
+    fn a_source_line_at_the_page_bottom_is_clamped() {
+        let block = [100.0, 0.0, 300.0, 40.0];
+        let page = [0.0, 0.0, 612.0, 792.0];
+        let sources = vec![source(100.0, 2.0, [100.0, -4.0, 200.0, 8.0], 12.0)];
+        let plan = plan_reflow(None, "bottom", 12.0, block, page, &sources);
+        let draw = plan.draw.expect("draw box");
+        assert!(draw[1] >= 0.0, "draw box reaches the page bottom: {draw:?}");
+        assert!(plan.lines[0].baseline > 0.0);
+        inside(&plan, block);
+    }
+
+    #[test]
+    fn extra_lines_continue_below_the_last_source_line() {
+        let block = [100.0, 600.0, 200.0, 700.0];
+        let page = [0.0, 0.0, 612.0, 792.0];
+        let sources = vec![
+            source(100.0, 690.0, [100.0, 684.0, 190.0, 696.0], 12.0),
+            source(100.0, 675.0, [100.0, 669.0, 190.0, 681.0], 12.0),
+        ];
+        let plan = plan_reflow(
+            None,
+            "one two three four five six seven eight nine ten",
+            12.0,
+            block,
+            page,
+            &sources,
+        );
+        assert!(plan.lines.len() > sources.len(), "{}", plan.lines.len());
+        let pitch = f64::from(plan.size) * 1.2;
+        for (index, line) in plan.lines.iter().enumerate().skip(sources.len()) {
+            let expected = 675.0 - (index - sources.len() + 1) as f64 * pitch;
+            assert!(
+                (line.baseline - expected).abs() < 1e-6,
+                "line {index}: {} vs {expected}",
+                line.baseline
+            );
+        }
+        inside(&plan, block);
+    }
+
+    #[test]
+    fn a_block_too_narrow_to_fit_is_skipped_instead_of_overflowing() {
+        let block = [100.0, 100.0, 104.0, 110.0];
+        let page = [0.0, 0.0, 612.0, 792.0];
+        let sources = vec![source(100.0, 103.0, [100.0, 100.0, 104.0, 106.0], 20.0)];
+        let plan = plan_reflow(None, "a very long translation", 20.0, block, page, &sources);
+        assert!(plan.skipped.is_some(), "narrow block must not be drawn");
+        assert!(plan.draw.is_none());
+        assert!(plan.lines.is_empty());
     }
 }
