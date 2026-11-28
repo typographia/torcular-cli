@@ -45,6 +45,7 @@ Usage:
                                         append a text overlay (M3/M4)
   torcular translate <in> <out> --map MAP.json [--font FONT.ttf]
                      [--font-dir DIR] [--reflow] [--bilingual] [--in-place]
+                     [--surgical]
                      [--incremental] [--pages N[-M],...] [--report FILE] [--dry-run] [--verify]
                                         translation (M4)
   torcular translate-dual <in> <out> --font FONT.ttf [--seed N]
@@ -1184,12 +1185,21 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     let bilingual = args.iter().any(|arg| arg == "--bilingual");
     let in_place = args.iter().any(|arg| arg == "--in-place");
     let incremental = args.iter().any(|arg| arg == "--incremental");
+    let surgical = args.iter().any(|arg| arg == "--surgical");
     if in_place && reflow {
         eprintln!("torcular translate: --in-place cannot be combined with --reflow");
         return ExitCode::from(2);
     }
     if in_place && bilingual {
         eprintln!("torcular translate: --in-place cannot be combined with --bilingual");
+        return ExitCode::from(2);
+    }
+    if surgical && in_place {
+        eprintln!("torcular translate: --surgical cannot be combined with --in-place");
+        return ExitCode::from(2);
+    }
+    if surgical && bilingual {
+        eprintln!("torcular translate: --surgical cannot be combined with --bilingual");
         return ExitCode::from(2);
     }
     let page_filter = match parse_page_range(flag_value(args, "--pages")) {
@@ -1275,7 +1285,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                     line_height = f64::from(size) * 1.2;
                     lines = wrap_text(font_data.as_deref(), &target, size, width);
                 }
-                let cover = if bilingual {
+                let cover = if bilingual || surgical {
                     None
                 } else {
                     Some([
@@ -1407,7 +1417,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                             y: line.baseline as f32 / 1_000_000.0,
                             size: size.max(5.0),
                             text: target.to_string(),
-                            cover: if args.iter().any(|arg| arg == "--bilingual") {
+                            cover: if surgical || args.iter().any(|arg| arg == "--bilingual") {
                                 None
                             } else {
                                 Some([
@@ -1431,11 +1441,29 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
 
+    // The surgical stats come from the writer on a real run and from an
+    // in-memory preview on --dry-run, so the report is identical either way.
+    let dry_strip = if surgical && args.iter().any(|arg| arg == "--dry-run") {
+        let mut preview = document.clone();
+        strip_stats_json(&mut preview, &overlay)
+    } else {
+        Vec::new()
+    };
+
     if args.iter().any(|arg| arg == "--dry-run") {
-        let report = match serde_json::to_string_pretty(&serde_json::json!({
-            "file": input,
-            "placed": placements,
-        })) {
+        let value = if surgical {
+            serde_json::json!({
+                "file": input,
+                "placed": placements,
+                "surgical": { "pages": dry_strip },
+            })
+        } else {
+            serde_json::json!({
+                "file": input,
+                "placed": placements,
+            })
+        };
+        let report = match serde_json::to_string_pretty(&value) {
             Ok(report) => report,
             Err(err) => {
                 eprintln!("torcular translate: report: {err}");
@@ -1457,6 +1485,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     } else {
         torcular_write::WriteMode::Full
     };
+    let mut strip_report: Vec<serde_json::Value> = Vec::new();
     let result = if in_place {
         torcular_write::PdfWriter::replace_text_in_place_with_options(
             &file,
@@ -1465,6 +1494,21 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
             font_data.as_deref(),
             mode,
         )
+    } else if surgical {
+        torcular_write::PdfWriter::append_text_overlay_surgical(
+            &file,
+            &overlay,
+            font_data.as_deref(),
+            mode,
+        )
+        .map(|out| {
+            strip_report = out
+                .pages
+                .iter()
+                .map(|entry| strip_stats_value(entry.page, &entry.stats))
+                .collect();
+            out.bytes
+        })
     } else {
         torcular_write::PdfWriter::append_text_overlay_with_options(
             &file,
@@ -1483,6 +1527,24 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     if let Err(err) = std::fs::write(output, &written) {
         eprintln!("torcular translate: {output}: {err}");
         return ExitCode::from(1);
+    }
+    if surgical {
+        let sum = |field: &str| -> u64 {
+            strip_report
+                .iter()
+                .map(|entry| entry[field].as_u64().unwrap_or(0))
+                .sum()
+        };
+        eprintln!(
+            "torcular translate: surgical strip: {} page(s), {} text object(s) / {} byte(s) removed, {} inline object(s) kept, {} clip-text object(s) kept, {} form(s) rewritten, {} unscanned stream(s)",
+            strip_report.len(),
+            sum("removed_text_objects"),
+            sum("removed_bytes"),
+            sum("kept_inline_text_objects"),
+            sum("kept_clip_text_objects"),
+            sum("cloned_forms"),
+            sum("unscanned_streams"),
+        );
     }
     if args.iter().any(|arg| arg == "--verify") {
         match verify_output(output, &placements) {
@@ -1519,10 +1581,19 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         );
     }
     if let Some(path) = flag_value(args, "--report") {
-        let report = match serde_json::to_string_pretty(&serde_json::json!({
-            "file": input,
-            "placed": placements,
-        })) {
+        let value = if surgical {
+            serde_json::json!({
+                "file": input,
+                "placed": placements,
+                "surgical": { "pages": strip_report },
+            })
+        } else {
+            serde_json::json!({
+                "file": input,
+                "placed": placements,
+            })
+        };
+        let report = match serde_json::to_string_pretty(&value) {
             Ok(report) => report,
             Err(err) => {
                 eprintln!("torcular translate: report: {err}");
@@ -1535,6 +1606,43 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+fn strip_stats_value(
+    page: u32,
+    stats: &torcular_write::translate::ClonePageStats,
+) -> serde_json::Value {
+    serde_json::json!({
+        "page": page,
+        "removed_text_objects": stats.removed_text_objects,
+        "removed_bytes": stats.removed_bytes,
+        "kept_inline_text_objects": stats.kept_inline_text_objects,
+        "cloned_forms": stats.cloned_forms,
+        "kept_clip_text_objects": stats.kept_clip_text_objects,
+        "shared_streams": stats.shared_streams,
+        "unscanned_streams": stats.unscanned_streams,
+    })
+}
+
+/// Strip stats for --dry-run: strips a copy of the document in memory so the
+/// report matches what a real surgical run would do.
+fn strip_stats_json(
+    document: &mut torcular_syntax::Document,
+    overlay: &[torcular_write::OverlayText],
+) -> Vec<serde_json::Value> {
+    let pages = document.get_pages();
+    let numbers: std::collections::BTreeSet<u32> =
+        overlay.iter().map(|item| item.page).collect();
+    let mut out = Vec::new();
+    for page in numbers {
+        let Some(page_id) = pages.get(&page).copied() else {
+            continue;
+        };
+        if let Ok(stats) = torcular_write::translate::strip_text_in_place(document, page_id) {
+            out.push(strip_stats_value(page, &stats));
+        }
+    }
+    out
 }
 
 fn line_text(layout: &torcular_layout::LayoutPage, line: &torcular_layout::Line) -> String {
