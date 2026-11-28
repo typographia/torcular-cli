@@ -1636,6 +1636,7 @@ fn match_annotation<'a>(
 /// the P3-ANN-1 report shape.
 fn annotations_report(
     translated: &[serde_json::Value],
+    skipped: &[serde_json::Value],
     unmatched: &[serde_json::Value],
     widgets_translated: &[serde_json::Value],
     widgets_skipped: &[serde_json::Value],
@@ -1644,13 +1645,16 @@ fn annotations_report(
     let has_widgets = !widgets_translated.is_empty()
         || !widgets_skipped.is_empty()
         || !widgets_unmatched.is_empty();
-    if translated.is_empty() && unmatched.is_empty() && !has_widgets {
+    if translated.is_empty() && skipped.is_empty() && unmatched.is_empty() && !has_widgets {
         return None;
     }
     let mut value = serde_json::json!({
         "translated": translated,
         "unmatched": unmatched,
     });
+    if !skipped.is_empty() {
+        value["skipped"] = serde_json::json!(skipped);
+    }
     if has_widgets {
         value["widgets"] = serde_json::json!({
             "translated": widgets_translated,
@@ -2408,6 +2412,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     // matched through their inherited /V; the writer applies /V and /AP.
     let mut annotation_edits: Vec<torcular_write::annotation::AnnotationTextEdit> = Vec::new();
     let mut annotations_translated: Vec<serde_json::Value> = Vec::new();
+    let mut annotations_skipped: Vec<serde_json::Value> = Vec::new();
     let mut annotations_unmatched: Vec<serde_json::Value> = Vec::new();
     let mut widgets_translated: Vec<serde_json::Value> = Vec::new();
     let mut widgets_skipped: Vec<serde_json::Value> = Vec::new();
@@ -2542,6 +2547,30 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 }));
                 continue;
             };
+            // A FreeText target the standard Helvetica cannot paint needs the
+            // supplied face; without one the writer skips it, so report the
+            // skip here rather than claiming a translation that cannot render.
+            if annotation.subtype == "FreeText" {
+                if let Some(problem) = torcular_write::annotation::preflight_free_text(
+                    target,
+                    font_data.as_deref(),
+                ) {
+                    let mut value = serde_json::json!({
+                        "page": page.index,
+                        "subtype": annotation.subtype,
+                        "id": id,
+                        "source": contents,
+                        "target": target,
+                        "reason": problem.reason,
+                    });
+                    if !problem.missing_glyphs.is_empty() {
+                        value["missing_glyphs"] =
+                            serde_json::json!(problem.missing_glyphs.iter().collect::<String>());
+                    }
+                    annotations_skipped.push(value);
+                    continue;
+                }
+            }
             annotation_edits.push(torcular_write::annotation::AnnotationTextEdit {
                 page: page.index,
                 annotation: annotation.object,
@@ -2568,6 +2597,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     // also a successful run.
     if !args.iter().any(|arg| arg == "--dry-run")
         && annotation_edits.is_empty()
+        && annotations_skipped.is_empty()
         && ((in_place && replacements.is_empty()) || (!in_place && overlay.is_empty()))
         && unsupported_layout.is_empty()
     {
@@ -2605,6 +2635,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         add_map_report(&mut value, &map, &used_segments);
         if let Some(report) = annotations_report(
             &annotations_translated,
+            &annotations_skipped,
             &annotations_unmatched,
             &widgets_translated,
             &widgets_skipped,
@@ -2792,6 +2823,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         add_map_report(&mut value, &map, &used_segments);
         if let Some(report) = annotations_report(
             &annotations_translated,
+            &annotations_skipped,
             &annotations_unmatched,
             &widgets_translated,
             &widgets_skipped,
@@ -6043,15 +6075,15 @@ mod map_tests {
     #[test]
     fn widget_outcomes_are_reported_under_widgets() {
         let translated = vec![serde_json::json!({"id": "w"})];
-        let report = annotations_report(&[], &[], &translated, &[], &[]).expect("report");
+        let report = annotations_report(&[], &[], &[], &translated, &[], &[]).expect("report");
         assert_eq!(report["widgets"]["translated"][0]["id"], "w");
         assert!(report.get("skipped_widget").is_none());
     }
 
     #[test]
     fn reports_without_widgets_keep_the_annotation_shape() {
-        assert!(annotations_report(&[], &[], &[], &[], &[]).is_none());
-        let report = annotations_report(&[serde_json::json!({"id": "a"})], &[], &[], &[], &[])
+        assert!(annotations_report(&[], &[], &[], &[], &[], &[]).is_none());
+        let report = annotations_report(&[serde_json::json!({"id": "a"})], &[], &[], &[], &[], &[])
             .expect("report");
         assert!(report.get("widgets").is_none());
         assert_eq!(report["translated"][0]["id"], "a");
