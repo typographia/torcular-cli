@@ -174,31 +174,37 @@ pub fn region_union(regions: &torcular_content::PageRegions, bbox: Rect) -> Opti
     union
 }
 
-/// A page-space rectangle to the half-open pixel rectangle it covers.
+/// A page-space rectangle to the half-open device pixel rectangle it covers.
 ///
-/// Only unrotated pages are measured: with `/Rotate` the viewport mixes the
-/// axes and the mask would have to be rotated too.  Such pages are reported
-/// as skipped rather than silently compared in the wrong coordinates.
+/// The mapping is the renderer's own page-to-device transform
+/// (`Viewport::transform`), so `/Rotate` 90/180/270 land on the pixels the
+/// renderer paints instead of a y-flip assumption.  In the unrotated branch
+/// the transform is the same `pixel_width / width`, `pixel_height / height`
+/// scale (and y flip) as before, so unrotated QA numbers do not move.
 fn pixel_span(rect: Rect, viewport: &Viewport) -> Result<(i64, i64, i64, i64), String> {
-    if viewport.rotate != 0 {
-        return Err(format!(
-            "page /Rotate {} is not measured by qa yet",
-            viewport.rotate
-        ));
-    }
     if viewport.width <= 0.0 || viewport.height <= 0.0 {
         return Err("empty page box".to_string());
     }
-    let sx = viewport.pixel_width() as f64 / viewport.width as f64;
-    let sy = viewport.pixel_height() as f64 / viewport.height as f64;
-    let x_of = |x: i64| (x as f64 / 1_000_000.0 - viewport.x as f64) * sx;
-    let y_of = |y: i64| (viewport.y as f64 + viewport.height as f64 - y as f64 / 1_000_000.0) * sy;
-    let x0 = x_of(rect.left).floor() as i64;
-    let x1 = x_of(rect.right).ceil() as i64;
-    // Page y grows up, pixel y grows down: top maps to the smaller pixel row.
-    let y0 = y_of(rect.top).floor() as i64;
-    let y1 = y_of(rect.bottom).ceil() as i64;
-    Ok((x0, y0, x1, y1))
+    let transform = viewport.transform();
+    // The transform is affine and axis-aligned per rotation, so two opposite
+    // corners bound the rectangle; the f32 matrix stays the renderer's exact
+    // source while the spans are computed in f64 to keep edge rounding steady.
+    let map = |x: i64, y: i64| {
+        let x = x as f64 / 1_000_000.0;
+        let y = y as f64 / 1_000_000.0;
+        (
+            transform.sx as f64 * x + transform.kx as f64 * y + transform.tx as f64,
+            transform.ky as f64 * x + transform.sy as f64 * y + transform.ty as f64,
+        )
+    };
+    let (ax, ay) = map(rect.left, rect.bottom);
+    let (bx, by) = map(rect.right, rect.top);
+    Ok((
+        ax.min(bx).floor() as i64,
+        ay.min(by).floor() as i64,
+        ax.max(bx).ceil() as i64,
+        ay.max(by).ceil() as i64,
+    ))
 }
 
 struct Mask {
@@ -504,7 +510,7 @@ fn page_json(page: &PageResult) -> Value {
 }
 
 /// The `qa` report section.  `pages` joined the render; `skipped` carries the
-/// pages that could not be compared (rotation, missing page).
+/// pages that could not be compared (missing page, render failure).
 pub fn report_json(
     config: &QaConfig,
     pages: &[PageResult],
@@ -662,6 +668,91 @@ mod tests {
         assert!(!mask.bits[58 * 100 + 9]);
         assert!(mask.bits[80 * 100 + 30]);
         assert!(!mask.bits[81 * 100 + 31]);
+    }
+
+    fn rotated(width: f32, height: f32, rotate: i32) -> Viewport {
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width,
+            height,
+            scale: 1.0,
+            rotate,
+        }
+    }
+
+    #[test]
+    fn rotated_boxes_map_through_the_viewport_transform() {
+        // 100 x 50 pt page at 72 dpi: /Rotate 90 and 270 render 50 x 100 px,
+        // 180 stays 100 x 50 px.
+        let rect = Rect::new(10_000_000, 5_000_000, 30_000_000, 20_000_000);
+        // 90: device x comes from page y, device y from page x.
+        assert_eq!(
+            pixel_span(rect, &rotated(100.0, 50.0, 90)).unwrap(),
+            (5, 10, 20, 30)
+        );
+        // 180: both axes flip inside the same bitmap.
+        assert_eq!(
+            pixel_span(rect, &rotated(100.0, 50.0, 180)).unwrap(),
+            (70, 5, 90, 20)
+        );
+        // 270: the other diagonal, still 50 x 100 px.
+        assert_eq!(
+            pixel_span(rect, &rotated(100.0, 50.0, 270)).unwrap(),
+            (30, 70, 45, 90)
+        );
+        // Rotation 0 keeps the former y-flip mapping: page y 5..20 is pixel
+        // rows 30..45, page x 10..30 is columns 10..30.
+        assert_eq!(
+            pixel_span(rect, &rotated(100.0, 50.0, 0)).unwrap(),
+            (10, 30, 30, 45)
+        );
+    }
+
+    #[test]
+    fn rotated_mask_lands_on_the_rotated_pixels() {
+        // On a square page /Rotate 90 maps page (x, y) to device (y, x), so
+        // the 1..3 pt box occupies device rows 1..3 instead of the unrotated
+        // rows 7..9.
+        let mut mask = Mask::new(10, 10);
+        mask.add(
+            Rect::new(1_000_000, 1_000_000, 3_000_000, 3_000_000),
+            &rotated(10.0, 10.0, 90),
+            0.0,
+        );
+        assert!(mask.bits[1 * 10 + 1]);
+        assert!(mask.bits[2 * 10 + 2]);
+        assert!(!mask.bits[1 * 10 + 8]);
+        assert!(!mask.bits[7 * 10 + 1]);
+    }
+
+    #[test]
+    fn rotated_diff_counts_outside_pixels_in_device_space() {
+        let source = image(10, 10, [255, 255, 255, 255]);
+        let mut output = source.clone();
+        // Device (2, 2) is inside the rotated mask (page 2, 2).
+        place(&mut output, 2, 2, [0, 0, 0, 255]);
+        // Device (8, 2) is outside it.
+        place(&mut output, 8, 2, [0, 0, 0, 255]);
+        let placement = PlacementInput {
+            page: 1,
+            source: "x".to_string(),
+            bbox: Rect::new(1_000_000, 1_000_000, 3_000_000, 3_000_000),
+            draw: Some(Rect::new(1_000_000, 1_000_000, 3_000_000, 3_000_000)),
+            region: None,
+            allow: None,
+            line_level: true,
+        };
+        let input = PageInput {
+            page: 1,
+            viewport: rotated(10.0, 10.0, 90),
+            mask_rects: Vec::new(),
+            placements: std::slice::from_ref(&placement),
+            mask_pad_pt: 1.0,
+        };
+        let result = analyze_page(&input, &source, &output).unwrap();
+        assert_eq!(result.outside_diff_pixels, 1);
+        assert_eq!(result.inside_changed_pixels, 1);
     }
 
     #[test]
