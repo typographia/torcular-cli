@@ -45,7 +45,7 @@ Usage:
                                         append a text overlay (M3/M4)
   torcular translate <in> <out> --map MAP.json [--font FONT.ttf]
                      [--font-dir DIR] [--reflow] [--bilingual] [--in-place]
-                     [--surgical]
+                     [--surgical] [--xfa-datasets]
                      [--incremental] [--pages N[-M],...] [--report FILE] [--dry-run] [--verify]
                      [--qa] [--qa-strict] [--qa-tolerance F] [--qa-dpi D]
                                         translation (M4)
@@ -578,7 +578,7 @@ fn render_page_document(
         }
     };
     interpreter.set_annotation_visibility(visibility);
-    if let Err(err) = run_page_or_xfa(&mut interpreter, document, page, &search, path) {
+    if let Err(err) = run_page_or_xfa(&mut interpreter, document, page, &search, path, true) {
         eprintln!("torcular render: {path}: {err}");
         return ExitCode::from(1);
     }
@@ -638,6 +638,7 @@ fn render_page_image(
     page: &torcular_content::PageInfo,
     dpi: f32,
     search: &torcular_content::FontSearch,
+    bind_datasets: bool,
 ) -> Result<qa::Image, String> {
     let mut interpreter = torcular_content::Interpreter::for_page_with_search(
         document,
@@ -648,8 +649,15 @@ fn render_page_image(
     );
     interpreter.set_paint_glyphs(false);
     interpreter.set_annotation_visibility(torcular_content::AnnotationVisibility::Screen);
-    run_page_or_xfa(&mut interpreter, document, page, search, "translate qa")
-        .map_err(|err| err.to_string())?;
+    run_page_or_xfa(
+        &mut interpreter,
+        document,
+        page,
+        search,
+        "translate qa",
+        bind_datasets,
+    )
+    .map_err(|err| err.to_string())?;
     if let Err(err) = interpreter.run_annotations(document, page.object_id, search) {
         eprintln!("warning: annotation appearances: {err}");
     }
@@ -681,6 +689,7 @@ fn run_qa(
     selection: &std::collections::BTreeMap<u32, Vec<torcular_layout::Rect>>,
     config: &qa::QaConfig,
     search: &torcular_content::FontSearch,
+    bind_datasets: bool,
 ) -> Result<QaOutcome, String> {
     let file = torcular_syntax::PdfFile::from_bytes(output_bytes.to_vec());
     let output_document = file.document().map_err(|err| err.to_string())?;
@@ -720,7 +729,13 @@ fn run_qa(
             });
             continue;
         };
-        let source = match render_page_image(source_document, source_page, config.dpi, search) {
+        let source = match render_page_image(
+            source_document,
+            source_page,
+            config.dpi,
+            search,
+            bind_datasets,
+        ) {
             Ok(image) => image,
             Err(reason) => {
                 skipped.push(qa::SkippedPage {
@@ -730,7 +745,13 @@ fn run_qa(
                 continue;
             }
         };
-        let output = match render_page_image(&output_document, output_page, config.dpi, search) {
+        let output = match render_page_image(
+            &output_document,
+            output_page,
+            config.dpi,
+            search,
+            bind_datasets,
+        ) {
             Ok(image) => image,
             Err(reason) => {
                 skipped.push(qa::SkippedPage {
@@ -773,13 +794,15 @@ fn run_page_or_xfa(
     page: &torcular_content::PageInfo,
     search: &torcular_content::FontSearch,
     label: &str,
+    bind_datasets: bool,
 ) -> Result<(), torcular_content::InterpretError> {
-    match torcular_content::paint_xfa_page(
+    match torcular_content::paint_xfa_page_with_datasets(
         interpreter,
         document,
         page.object_id,
         page.index,
         search,
+        bind_datasets,
     ) {
         torcular_content::XfaPaintOutcome::Painted { warnings } => {
             for warning in warnings {
@@ -1294,6 +1317,9 @@ struct MapSegment {
     target: String,
     style: MapStyle,
     continuation: Option<String>,
+    /// Optional XFA datasets path (form1.address.city).  When present it
+    /// binds this segment to a datasets leaf before any page placement.
+    field_path: Option<String>,
 }
 
 /// A segment is accepted when the intersection covers at least half of the
@@ -1404,6 +1430,15 @@ impl TranslateMap {
                     ),
                     None => None,
                 };
+                let field_path = match segment.get("field_path") {
+                    Some(value) => Some(
+                        value
+                            .as_str()
+                            .ok_or_else(|| format!("{label}.field_path: expected a string"))?
+                            .to_string(),
+                    ),
+                    None => None,
+                };
                 let mut style = MapStyle::default();
                 if let Some(value) = segment.get("style") {
                     let style_object = value
@@ -1434,6 +1469,7 @@ impl TranslateMap {
                     target,
                     style,
                     continuation,
+                    field_path,
                 });
             }
         }
@@ -1486,6 +1522,39 @@ impl TranslateMap {
         map.iter()
             .find(|(source, _)| normalize_whitespace(source) == normalized)
             .and_then(|(_, target)| (!target.trim().is_empty()).then_some(target.as_str()))
+    }
+
+    /// Dataset match for `translate --xfa-datasets`.  v1 keys on the value
+    /// text; v2 uses `field_path` first (exact), then an unused segment with
+    /// the same source.  Datasets are document-level, so no page or bbox is
+    /// required.
+    fn match_dataset(&self, path: &str, source: &str, used: &mut [bool]) -> Option<&str> {
+        let Self::V2(segments) = self else {
+            return self.flat_lookup_annotation(source);
+        };
+        let mut by_path = None;
+        let mut by_source = None;
+        let key = normalize_whitespace(source);
+        for (index, segment) in segments.iter().enumerate() {
+            if used.get(index).copied().unwrap_or(true)
+                || segment.target.trim().is_empty()
+            {
+                continue;
+            }
+            if by_path.is_none() && segment.field_path.as_deref() == Some(path) {
+                by_path = Some(index);
+                continue;
+            }
+            if by_source.is_none()
+                && !key.is_empty()
+                && normalize_whitespace(&segment.source) == key
+            {
+                by_source = Some(index);
+            }
+        }
+        let index = by_path.or(by_source)?;
+        used[index] = true;
+        Some(segments[index].target.as_str())
     }
 
     /// Best unused v2 segment for one layout unit on `page`.  Requires both a
@@ -1555,6 +1624,9 @@ impl TranslateMap {
                 }
                 if let Some(font) = &segment.style.font {
                     value["font"] = serde_json::json!(font);
+                }
+                if let Some(path) = &segment.field_path {
+                    value["field_path"] = serde_json::json!(path);
                 }
                 value
             })
@@ -1665,6 +1737,106 @@ fn annotations_report(
     Some(value)
 }
 
+/// Plans and applies the `--xfa-datasets` write-back.
+///
+/// Static datasets values are matched through the map (v1 by value text, v2 by
+/// `field_path` then value), the matches are written into the datasets packet
+/// in `document`, and the report records what happened.  Returns `None` when
+/// the document has no XFA datasets packet, so no report section is emitted.
+fn plan_xfa_datasets(
+    document: &mut torcular_syntax::Document,
+    map: &TranslateMap,
+    used: &mut [bool],
+) -> Option<(
+    Vec<torcular_xfa::DatasetEdit>,
+    std::collections::BTreeSet<String>,
+    serde_json::Value,
+)> {
+    let values = {
+        let form = torcular_xfa::XfaForm::from_document(document).ok().flatten()?;
+        form.dataset_packet()?;
+        form.dataset_values()
+    };
+
+    let mut targets: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    let mut edits: Vec<torcular_xfa::DatasetEdit> = Vec::new();
+    let mut unmatched_fields: Vec<serde_json::Value> = Vec::new();
+    for value in values {
+        if value.value.trim().is_empty() {
+            continue;
+        }
+        match map.match_dataset(&value.path, &value.value, used) {
+            Some(target) => {
+                targets.insert(value.path.clone(), target.to_string());
+                edits.push(torcular_xfa::DatasetEdit {
+                    path: value.path,
+                    value: target.to_string(),
+                });
+            }
+            None => unmatched_fields.push(serde_json::json!({
+                "path": value.path,
+                "source": value.value,
+                "reason": "no matching map entry",
+            })),
+        }
+    }
+
+    let (applied, skipped, unmatched) = match torcular_xfa::write_dataset_edits(document, &edits) {
+        Ok(Some(report)) => (report.applied, report.skipped, report.unmatched),
+        Ok(None) => (Vec::new(), Vec::new(), Vec::new()),
+        Err(error) => {
+            eprintln!("warning: translate: XFA datasets: {error}");
+            let skipped = edits
+                .iter()
+                .map(|edit| torcular_xfa::DatasetSkip {
+                    path: edit.path.clone(),
+                    reason: error.to_string(),
+                })
+                .collect();
+            (Vec::new(), skipped, Vec::new())
+        }
+    };
+
+    let applied_paths: std::collections::BTreeSet<&str> =
+        applied.iter().map(|value| value.path.as_str()).collect();
+    let write_edits: Vec<torcular_xfa::DatasetEdit> = edits
+        .iter()
+        .filter(|edit| applied_paths.contains(edit.path.as_str()))
+        .cloned()
+        .collect();
+
+    let mut sources = std::collections::BTreeSet::new();
+    let mut fields = Vec::new();
+    for old in &applied {
+        sources.insert(old.value.trim().to_string());
+        fields.push(serde_json::json!({
+            "path": old.path,
+            "source": old.value,
+            "target": targets.get(&old.path).cloned().unwrap_or_default(),
+        }));
+    }
+    let skipped_fields: Vec<serde_json::Value> = skipped
+        .iter()
+        .map(|skip| serde_json::json!({"path": skip.path, "reason": skip.reason}))
+        .collect();
+    for path in &unmatched {
+        unmatched_fields.push(serde_json::json!({
+            "path": path,
+            "reason": "no matching datasets leaf",
+        }));
+    }
+    let report = serde_json::json!({
+        "translated": fields.len(),
+        "unmatched": unmatched_fields.len(),
+        "skipped": skipped_fields.len(),
+        "fields": fields,
+        "unmatched_fields": unmatched_fields,
+        "skipped_fields": skipped_fields,
+    });
+    Some((write_edits, sources, report))
+}
+
 /// Report fields a v2 segment contributes to a placement.  v1 placements get
 /// no new keys, so existing reports stay unchanged.
 fn add_segment_fields(value: &mut serde_json::Value, segment: Option<&MapSegment>) {
@@ -1751,6 +1923,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     let in_place = args.iter().any(|arg| arg == "--in-place");
     let incremental = args.iter().any(|arg| arg == "--incremental");
     let surgical = args.iter().any(|arg| arg == "--surgical");
+    let xfa_datasets = args.iter().any(|arg| arg == "--xfa-datasets");
     let qa_strict = args.iter().any(|arg| arg == "--qa-strict");
     let qa_tolerance = match flag_value(args, "--qa-tolerance") {
         Some(value) => match value.parse::<f64>() {
@@ -1829,6 +2002,21 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         std::collections::BTreeMap::new();
     let search = font_search(args);
     let mut font_cache = torcular_content::FontCache::new();
+    // Static datasets write-back is opt-in: without the flag the document and
+    // the output bytes follow the existing path exactly.
+    let mut xfa_dataset_sources: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut xfa_dataset_edits: Vec<torcular_xfa::DatasetEdit> = Vec::new();
+    let mut xfa_datasets_report: Option<serde_json::Value> = None;
+    if xfa_datasets {
+        if let Some((edits, sources, report)) =
+            plan_xfa_datasets(&mut document, &map, &mut used_segments)
+        {
+            xfa_dataset_edits = edits;
+            xfa_dataset_sources = sources;
+            xfa_datasets_report = Some(report);
+        }
+    }
     for page in &info.pages {
         if page_filter
             .as_ref()
@@ -1836,6 +2024,12 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         {
             continue;
         }
+        // A datasets value that the XFA painter already draws should not be
+        // overlaid a second time.  Only pages painted from the template (the
+        // XFA-owned fallback page) qualify; a static page whose visible text
+        // comes from its content stream keeps the normal overlay path.
+        let xfa_painted = !xfa_dataset_sources.is_empty()
+            && torcular_content::page_is_xfa_fallback(&document, page.object_id);
         let mut interpreter =
             torcular_content::Interpreter::for_page_with_search_and_fonts(
                 &document,
@@ -1848,7 +2042,16 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         interpreter.set_duplicate_flags(false);
         interpreter.set_line_text(false);
         interpreter.set_paint_glyphs(false);
-        if run_page_or_xfa(&mut interpreter, &document, page, &search, "translate").is_err() {
+        if run_page_or_xfa(
+            &mut interpreter,
+            &document,
+            page,
+            &search,
+            "translate",
+            xfa_datasets,
+        )
+        .is_err()
+        {
             continue;
         }
         let (layout, display_list) = interpreter.finish_page();
@@ -1877,6 +2080,11 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 let mut unsupported_lines = 0usize;
                 let mut unsupported_source: Vec<String> = Vec::new();
                 for (index, line) in block.lines.iter().enumerate() {
+                    if xfa_painted
+                        && xfa_dataset_sources.contains(line_text(&layout, line).trim())
+                    {
+                        continue;
+                    }
                     let runs = layout.line_runs(line);
                     let reason = unsupported_layout_reason(
                         vertical_flags.get(index).copied().unwrap_or(false)
@@ -2250,6 +2458,9 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                     // reading run.text here returned empty and made the
                     // default (non-reflow) path find no translations.
                     let source = line_text(&layout, line);
+                    if xfa_painted && xfa_dataset_sources.contains(source.trim()) {
+                        continue;
+                    }
                     let (target, matched_segment) = if map.is_v2() {
                         match map.match_unit(
                             page.index,
@@ -2599,6 +2810,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     if !args.iter().any(|arg| arg == "--dry-run")
         && annotation_edits.is_empty()
         && annotations_skipped.is_empty()
+        && xfa_dataset_edits.is_empty()
         && ((in_place && replacements.is_empty()) || (!in_place && overlay.is_empty()))
         && unsupported_layout.is_empty()
     {
@@ -2634,6 +2846,9 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
             value["reflow_skipped"] = serde_json::json!(reflow_skipped);
         }
         add_map_report(&mut value, &map, &used_segments);
+        if let Some(report) = &xfa_datasets_report {
+            value["xfa_datasets"] = report.clone();
+        }
         if let Some(report) = annotations_report(
             &annotations_translated,
             &annotations_skipped,
@@ -2685,10 +2900,30 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     } else {
         torcular_write::WriteMode::Full
     };
+    // Datasets live in the XFA packet streams, which the overlay writer never
+    // touches; rewrite them first and feed the result to the overlay pass.
+    let rewritten;
+    let write_file = if xfa_dataset_edits.is_empty() {
+        &file
+    } else {
+        let bytes = match torcular_write::xfa_datasets::write_with_dataset_edits(
+            &file,
+            &xfa_dataset_edits,
+            mode,
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                eprintln!("torcular translate: XFA datasets: {err}");
+                return ExitCode::from(1);
+            }
+        };
+        rewritten = torcular_syntax::PdfFile::from_bytes(bytes);
+        &rewritten
+    };
     let mut strip_report: Vec<serde_json::Value> = Vec::new();
     let result = if in_place {
         torcular_write::PdfWriter::replace_text_in_place_with_options_and_annotations(
-            &file,
+            write_file,
             &replacements,
             &search,
             font_data.as_deref(),
@@ -2697,7 +2932,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         )
     } else if surgical {
         torcular_write::PdfWriter::append_text_overlay_surgical_selected_and_annotations(
-            &file,
+            write_file,
             &overlay,
             Some(&selection),
             &search,
@@ -2715,7 +2950,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         })
     } else {
         torcular_write::PdfWriter::append_text_overlay_with_options_and_annotations(
-            &file,
+            write_file,
             &overlay,
             font_data.as_deref(),
             mode,
@@ -2742,6 +2977,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
             &qa_mask,
             config,
             &search,
+            xfa_datasets,
         ) {
             Ok(outcome) => Some(outcome),
             Err(err) => {
@@ -2786,16 +3022,21 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         .iter()
         .map(|item| item["collisions"].as_u64().unwrap_or(0))
         .sum();
+    let dataset_note = if xfa_dataset_edits.is_empty() {
+        String::new()
+    } else {
+        format!(", {} XFA dataset field(s)", xfa_dataset_edits.len())
+    };
     if in_place {
         println!(
-            "wrote {output} ({} bytes, {} replaced text operators, in-place{})",
+            "wrote {output} ({} bytes, {} replaced text operators, in-place{}{dataset_note})",
             written.len(),
             replacements.len(),
             if incremental { ", incremental" } else { "" },
         );
     } else {
         println!(
-            "wrote {output} ({} bytes, {} translated lines, {} shrunken, {} collisions{})",
+            "wrote {output} ({} bytes, {} translated lines, {} shrunken, {} collisions{}{dataset_note})",
             written.len(),
             overlay.len(),
             shrunken,
@@ -2822,6 +3063,9 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
             value["reflow_skipped"] = serde_json::json!(reflow_skipped);
         }
         add_map_report(&mut value, &map, &used_segments);
+        if let Some(report) = &xfa_datasets_report {
+            value["xfa_datasets"] = report.clone();
+        }
         if let Some(report) = annotations_report(
             &annotations_translated,
             &annotations_skipped,
@@ -3784,7 +4028,7 @@ fn layout_regions_page(
         }
     };
     interpreter.set_annotation_visibility(visibility);
-    if let Err(err) = run_page_or_xfa(&mut interpreter, document, page, &search, path) {
+    if let Err(err) = run_page_or_xfa(&mut interpreter, document, page, &search, path, true) {
         eprintln!("torcular layout regions: {path}: {err}");
         return ExitCode::from(1);
     }
@@ -3939,7 +4183,7 @@ fn layout_dump_page(
         page.page_box.clone(),
         &search,
     );
-    if let Err(err) = run_page_or_xfa(&mut interpreter, document, page, &search, path) {
+    if let Err(err) = run_page_or_xfa(&mut interpreter, document, page, &search, path, true) {
         eprintln!("torcular layout dump: {path}: {err}");
         return ExitCode::from(1);
     }
@@ -4155,7 +4399,7 @@ fn emit_text_pages(
         interpreter.set_duplicate_flags(false);
         interpreter.set_line_text(false);
         interpreter.set_paint_glyphs(false);
-        if let Err(err) = run_page_or_xfa(&mut interpreter, document, page, &search, "text") {
+        if let Err(err) = run_page_or_xfa(&mut interpreter, document, page, &search, "text", true) {
             eprintln!("warning: page {}: {err}", page.index);
             continue;
         }
@@ -4388,7 +4632,7 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
         interpreter.set_duplicate_flags(false);
         interpreter.set_line_text(false);
         interpreter.set_paint_glyphs(false);
-        if let Err(err) = run_page_or_xfa(&mut interpreter, &document, page, &search, "search") {
+        if let Err(err) = run_page_or_xfa(&mut interpreter, &document, page, &search, "search", true) {
             eprintln!("warning: page {}: {err}", page.index);
             continue;
         }
@@ -6088,5 +6332,122 @@ mod map_tests {
             .expect("report");
         assert!(report.get("widgets").is_none());
         assert_eq!(report["translated"][0]["id"], "a");
+    }
+
+    #[test]
+    fn dataset_match_v1_keys_on_the_value() {
+        let map = TranslateMap::parse(r#"{"Oslo":"Bergen","wrapped  text":"deux"}"#)
+            .expect("flat map");
+        assert_eq!(
+            map.match_dataset("form1.city", "Oslo", &mut []),
+            Some("Bergen")
+        );
+        assert_eq!(
+            map.match_dataset("form1.note", "wrapped text", &mut []),
+            Some("deux")
+        );
+        assert_eq!(map.match_dataset("form1.city", "Other", &mut []), None);
+    }
+
+    #[test]
+    fn dataset_match_v2_prefers_field_path_then_source() {
+        let map = v2(
+            r#"{"pages":[{"page":1,"segments":[
+                {"bbox":[0,0,10,10],"source":"Oslo","target":"FromPath","field_path":"form1.city"},
+                {"bbox":[10,10,20,20],"source":"Oslo","target":"FromSource"}]}]}"#,
+        );
+        let mut used = vec![false; 2];
+        assert_eq!(
+            map.match_dataset("form1.city", "Oslo", &mut used),
+            Some("FromPath")
+        );
+        assert!(used[0]);
+        assert_eq!(
+            map.match_dataset("form1.zip", "Oslo", &mut used),
+            Some("FromSource")
+        );
+        assert!(used[1]);
+        assert_eq!(map.match_dataset("form1.zip", "Oslo", &mut used), None);
+    }
+
+    fn xfa_datasets_document() -> torcular_syntax::Document {
+        use torcular_syntax::lopdf::{dictionary, Document, Object, Stream};
+        let template = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><subform name="form1"/></template>"#;
+        let datasets = r#"<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1><city>Oslo</city><zip>0150</zip></form1></xfa:data></xfa:datasets>"#;
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => Vec::<Object>::new(),
+            "XFA" => Object::Array(vec![
+                Object::string_literal(b"template".to_vec()),
+                Object::Stream(Stream::new(dictionary! {}, template.as_bytes().to_vec())),
+                Object::string_literal(b"datasets".to_vec()),
+                Object::Stream(Stream::new(dictionary! {}, datasets.as_bytes().to_vec())),
+            ]),
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        document
+    }
+
+    #[test]
+    fn plan_writes_matched_datasets_and_reports_counts() {
+        let mut document = xfa_datasets_document();
+        let map = TranslateMap::parse(r#"{"Oslo":"Bergen"}"#).expect("flat map");
+        let (edits, sources, report) =
+            plan_xfa_datasets(&mut document, &map, &mut []).expect("datasets packet");
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].path, "form1.city");
+        assert_eq!(edits[0].value, "Bergen");
+        assert!(sources.contains("Oslo"));
+        assert_eq!(report["translated"], 1);
+        assert_eq!(report["unmatched"], 1, "zip has no map entry");
+        assert_eq!(report["skipped"], 0);
+
+        let form = torcular_xfa::XfaForm::from_document(&document)
+            .unwrap()
+            .unwrap();
+        assert!(form.packet("datasets").unwrap().contains("<city>Bergen</city>"));
+        assert!(form.packet("datasets").unwrap().contains("<zip>0150</zip>"));
+        assert!(form.packet("template").unwrap().contains("<subform"));
+    }
+
+    #[test]
+    fn plan_is_absent_without_a_datasets_packet() {
+        let mut document = xfa_datasets_document();
+        let map = TranslateMap::parse(r#"{"Oslo":"Bergen"}"#).expect("flat map");
+        // Remove the datasets pair, keeping the XDP-free template packet.
+        let acroform = document
+            .catalog()
+            .unwrap()
+            .get(b"AcroForm")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let xfa = document
+            .get_dictionary_mut(acroform)
+            .unwrap()
+            .get_mut(b"XFA")
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        xfa.truncate(2);
+        assert!(plan_xfa_datasets(&mut document, &map, &mut []).is_none());
     }
 }
