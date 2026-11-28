@@ -45,10 +45,13 @@ Usage:
                                         append a text overlay (M3/M4)
   torcular translate <in> <out> --map MAP.json [--font FONT.ttf]
                      [--font-dir DIR] [--reflow] [--bilingual] [--in-place]
-                     [--surgical]
+                     [--surgical] [--shaped-measure]
                      [--incremental] [--pages N[-M],...] [--report FILE] [--dry-run] [--verify]
                      [--qa] [--qa-strict] [--qa-tolerance F] [--qa-dpi D]
                                         translation (M4)
+                     --shaped-measure  measure wrapped lines with rustybuzz
+                     shaped advances instead of per-character ones (opt-in
+                     preview; the output still paints unshaped Type0 text)
                      --qa renders source and output at one dpi and reports the
                      pixel diff outside the translated boxes plus per-placement IoU
   torcular translate-dual <in> <out> --font FONT.ttf [--seed N]
@@ -1746,11 +1749,19 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         },
         None => None,
     };
-    // Whether this run measured with shaped advances (rustybuzz); recorded in
-    // the report so a fallback to per-character widths is visible.
-    let shaped_measure = font_data
-        .as_deref()
-        .is_some_and(torcular_write::shaping::shaping_supported);
+    // --shaped-measure is a measurement preview, not a default: the writer
+    // still paints unshaped Type0/Identity-H advances, so a kerned run can
+    // paint wider than it measured (T-TYPE-1b2).  Off keeps the per-character
+    // widths of the 29a526e binary byte-for-byte.
+    let measure = if args.iter().any(|arg| arg == "--shaped-measure") {
+        Measure::ON
+    } else {
+        Measure::OFF
+    };
+    let shaped_measure = measure.shaped
+        && font_data
+            .as_deref()
+            .is_some_and(torcular_write::shaping::shaping_supported);
     let reflow = args.iter().any(|arg| arg == "--reflow");
     let bilingual = args.iter().any(|arg| arg == "--bilingual");
     let in_place = args.iter().any(|arg| arg == "--in-place");
@@ -2098,6 +2109,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                     ]);
                 }
                 let plan = plan_reflow(
+                    measure,
                     font_data.as_deref(),
                     &target,
                     base_size,
@@ -2120,6 +2132,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 // The pre-fix ladder box, kept in the report so a reviewer
                 // can see what the placement used to be.
                 let legacy_draw = legacy_reflow_box(
+                    measure,
                     font_data.as_deref(),
                     &target,
                     base_size,
@@ -2295,13 +2308,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                         }
                     };
                     if let Some(font_data) = &font_data {
-                        if let Some(width) =
-                            torcular_write::shaping::measure_text_width_shaped(
-                                font_data,
-                                target,
-                                f64::from(size),
-                            )
-                        {
+                        if let Some(width) = measure.width(font_data, target, f64::from(size)) {
                             target_width = width;
                             if width > source_width && source_width > 0.0 {
                                 size = (f64::from(size) * source_width / width) as f32;
@@ -3117,7 +3124,46 @@ fn is_unit_token(value: &str) -> bool {
     )
 }
 
-fn wrap_text(font_data: Option<&[u8]>, text: &str, size: f32, max_width: f64) -> Vec<String> {
+/// How the reflow layout measures translated text.
+///
+/// [`Measure::OFF`] sums per-character advances, which is what the writer
+/// paints: Type0/Identity-H show operators carry no kerning or TJ adjustments.
+/// [`Measure::ON`] shapes the run with rustybuzz first, previewing the widths a
+/// shaped output would need (T-TYPE-1b2); a kerned run then measures narrower
+/// than it paints, so it is opt-in per run rather than the default.
+#[derive(Clone, Copy, Default)]
+struct Measure {
+    shaped: bool,
+}
+
+impl Measure {
+    const OFF: Measure = Measure { shaped: false };
+    const ON: Measure = Measure { shaped: true };
+
+    /// Measures one run, preferring shaped advances only when asked.
+    fn width(self, font_data: &[u8], text: &str, size: f64) -> Option<f64> {
+        if self.shaped {
+            torcular_write::shaping::measure_text_width_shaped(font_data, text, size)
+        } else {
+            torcular_write::measure_text_width(font_data, text, size)
+        }
+    }
+
+    /// [`Measure::width`] with the standard Helvetica metrics as the last resort.
+    fn width_or_standard(self, font_data: Option<&[u8]>, text: &str, size: f64) -> f64 {
+        font_data
+            .and_then(|data| self.width(data, text, size))
+            .unwrap_or_else(|| torcular_write::measure_standard_text_width(text, size))
+    }
+}
+
+fn wrap_text(
+    measure: Measure,
+    font_data: Option<&[u8]>,
+    text: &str,
+    size: f32,
+    max_width: f64,
+) -> Vec<String> {
     // Tokenise into atomic words, single CJK glyphs and single punctuation
     // marks.  A number followed by a unit is merged so a line break never
     // separates 100 from % or km.
@@ -3161,13 +3207,7 @@ fn wrap_text(font_data: Option<&[u8]>, text: &str, size: f32, max_width: f64) ->
         }
     }
 
-    let width_of = |value: &str| {
-        font_data
-            .and_then(|data| {
-                torcular_write::shaping::measure_text_width_shaped(data, value, f64::from(size))
-            })
-            .unwrap_or_else(|| torcular_write::measure_standard_text_width(value, f64::from(size)))
-    };
+    let width_of = |value: &str| measure.width_or_standard(font_data, value, f64::from(size));
 
     let mut lines = Vec::new();
     let mut current = String::new();
@@ -3257,6 +3297,7 @@ fn wrap_text(font_data: Option<&[u8]>, text: &str, size: f32, max_width: f64) ->
 /// lines (max width, first baseline + ascent down to the last baseline -
 /// descent).  QA compares this with the source block box.
 fn reflow_draw_box(
+    measure: Measure,
     font_data: Option<&[u8]>,
     lines: &[String],
     size: f32,
@@ -3264,13 +3305,7 @@ fn reflow_draw_box(
     origin_x: f64,
     start_y: f64,
 ) -> Option<torcular_layout::Rect> {
-    let width_of = |value: &str| {
-        font_data
-            .and_then(|data| {
-                torcular_write::shaping::measure_text_width_shaped(data, value, f64::from(size))
-            })
-            .unwrap_or_else(|| torcular_write::measure_standard_text_width(value, f64::from(size)))
-    };
+    let width_of = |value: &str| measure.width_or_standard(font_data, value, f64::from(size));
     let mut width: f64 = 0.0;
     let mut last_index = None;
     for (index, line) in lines.iter().enumerate() {
@@ -3439,6 +3474,7 @@ fn grow_once(
 /// pitch.  Each drawn em box is clamped into the block box (and the page), so
 /// a placement can never land at negative y or outside its selection.
 fn plan_reflow(
+    measure: Measure,
     font_data: Option<&[u8]>,
     target: &str,
     size_hint: f32,
@@ -3449,11 +3485,7 @@ fn plan_reflow(
     sources: &[ReflowLineInput],
 ) -> ReflowPlan {
     let width_of = |value: &str, size: f32| {
-        font_data
-            .and_then(|data| {
-                torcular_write::shaping::measure_text_width_shaped(data, value, f64::from(size))
-            })
-            .unwrap_or_else(|| torcular_write::measure_standard_text_width(value, f64::from(size)))
+        measure.width_or_standard(font_data, value, f64::from(size))
     };
     // What a line may cover: the block box plus any degenerate source line
     // box it does not already contain, clipped to the page.
@@ -3472,7 +3504,7 @@ fn plan_reflow(
     let available = |b: [f64; 4]| ((b[2] - b[0]).max(0.0), (b[3] - b[1]).max(0.0));
     let fit = |b: [f64; 4], size: f32| -> Option<Vec<String>> {
         let (width, height) = available(b);
-        let wrapped = wrap_text(font_data, target, size, width);
+        let wrapped = wrap_text(measure, font_data, target, size, width);
         if wrapped.is_empty() {
             return None;
         }
@@ -3541,7 +3573,7 @@ fn plan_reflow(
             // Shrink until the widest line and the stack both fit the grown box.
             loop {
                 let (available_width, available_height) = available(bounds);
-                let wrapped = wrap_text(font_data, target, size, available_width);
+                let wrapped = wrap_text(measure, font_data, target, size, available_width);
                 if wrapped.is_empty() {
                     return ReflowPlan {
                         size,
@@ -3634,6 +3666,7 @@ fn plan_reflow(
 /// The box the pre-fix first-baseline ladder would have painted, kept for the
 /// report so the old and new placement can be compared.
 fn legacy_reflow_box(
+    measure: Measure,
     font_data: Option<&[u8]>,
     target: &str,
     size_hint: f32,
@@ -3644,14 +3677,14 @@ fn legacy_reflow_box(
     let width = (block[2] - block[0]).max(0.0);
     let height = (block[3] - block[1]).max(0.0);
     let mut size = size_hint;
-    let mut lines = wrap_text(font_data, target, size, width);
+    let mut lines = wrap_text(measure, font_data, target, size, width);
     let mut line_height = f64::from(size) * 1.2;
     while !lines.is_empty() && lines.len() as f64 * line_height > height && size > REFLOW_MIN_SIZE {
         size *= 0.9;
         line_height = f64::from(size) * 1.2;
-        lines = wrap_text(font_data, target, size, width);
+        lines = wrap_text(measure, font_data, target, size, width);
     }
-    reflow_draw_box(font_data, &lines, size, line_height, origin_x, start_y).map(|rect| {
+    reflow_draw_box(measure, font_data, &lines, size, line_height, origin_x, start_y).map(|rect| {
         [
             rect.left as f64 / 1_000_000.0,
             rect.bottom as f64 / 1_000_000.0,
@@ -5663,7 +5696,7 @@ mod reflow_tests {
             source(100.0, 700.0, [100.0, 694.0, 145.0, 706.0], 12.0),
             source(100.0, 680.0, [100.0, 674.0, 145.0, 686.0], 12.0),
         ];
-        let plan = plan_reflow(None, "alpha beta", 12.0, block, page, block, &[], &sources);
+        let plan = plan_reflow(Measure::OFF, None, "alpha beta", 12.0, block, page, block, &[], &sources);
         assert_eq!(plan.lines.len(), 2, "{}", plan.size);
         assert!((plan.lines[0].baseline - 700.0).abs() < 1e-6);
         assert!((plan.lines[1].baseline - 680.0).abs() < 1e-6);
@@ -5697,7 +5730,7 @@ mod reflow_tests {
                 source(x, baseline, [l, b, r, t], 12.0)
             })
             .collect();
-        let plan = plan_reflow(None, "curve text here", 12.0, block, page, block, &[], &sources);
+        let plan = plan_reflow(Measure::OFF, None, "curve text here", 12.0, block, page, block, &[], &sources);
         for line in &plan.lines {
             assert!(line.baseline > 0.0, "negative y: {}", line.baseline);
         }
@@ -5709,7 +5742,7 @@ mod reflow_tests {
         let block = [100.0, 0.0, 300.0, 40.0];
         let page = [0.0, 0.0, 612.0, 792.0];
         let sources = vec![source(100.0, 2.0, [100.0, -4.0, 200.0, 8.0], 12.0)];
-        let plan = plan_reflow(None, "bottom", 12.0, block, page, block, &[], &sources);
+        let plan = plan_reflow(Measure::OFF, None, "bottom", 12.0, block, page, block, &[], &sources);
         let draw = plan.draw.expect("draw box");
         assert!(draw[1] >= 0.0, "draw box reaches the page bottom: {draw:?}");
         assert!(plan.lines[0].baseline > 0.0);
@@ -5725,6 +5758,7 @@ mod reflow_tests {
             source(100.0, 675.0, [100.0, 669.0, 190.0, 681.0], 12.0),
         ];
         let plan = plan_reflow(
+            Measure::OFF,
             None,
             "one two three four five six seven eight nine ten",
             12.0,
@@ -5752,7 +5786,7 @@ mod reflow_tests {
         let block = [100.0, 100.0, 104.0, 110.0];
         let page = [0.0, 0.0, 612.0, 792.0];
         let sources = vec![source(100.0, 103.0, [100.0, 100.0, 104.0, 106.0], 20.0)];
-        let plan = plan_reflow(None, "a very long translation", 20.0, block, page, block, &[], &sources);
+        let plan = plan_reflow(Measure::OFF, None, "a very long translation", 20.0, block, page, block, &[], &sources);
         assert!(plan.skipped.is_some(), "narrow block must not be drawn");
         assert!(plan.draw.is_none());
         assert!(plan.lines.is_empty());
@@ -5763,7 +5797,7 @@ mod reflow_tests {
         // A long ASCII-free run so the wrapping boundary lands on many
         // different glyphs, including the punctuation.
         let text = "我们正在测试中文段落的自动换行，这一句里有很多逗号，也有很多句号。还要测试括号（包括全角括号）以及引号「测试」是否会在行首出现。";
-        let lines = wrap_text(None, text, 10.0, 90.0);
+        let lines = wrap_text(Measure::OFF, None, text, 10.0, 90.0);
         assert!(lines.len() > 1, "{lines:?}");
         for line in &lines {
             let first = line.chars().next().expect("non-empty line");
@@ -5778,7 +5812,7 @@ mod reflow_tests {
     fn a_closing_mark_is_never_orphaned_on_a_line() {
         // Width 15 fits one 10 pt glyph: the naive greedy break would put the
         // comma on its own line.
-        let lines = wrap_text(None, "一二三，四", 10.0, 15.0);
+        let lines = wrap_text(Measure::OFF, None, "一二三，四", 10.0, 15.0);
         for line in &lines {
             let first = line.chars().next().expect("non-empty line");
             assert!(!is_cjk_closing(first), "orphaned mark: {lines:?}");
@@ -5788,7 +5822,7 @@ mod reflow_tests {
 
     #[test]
     fn a_committed_opening_mark_is_moved_down() {
-        let lines = wrap_text(None, "一（二", 10.0, 15.0);
+        let lines = wrap_text(Measure::OFF, None, "一（二", 10.0, 15.0);
         for line in &lines {
             assert!(
                 !line.chars().last().is_some_and(is_cjk_opening),
@@ -5799,7 +5833,7 @@ mod reflow_tests {
 
     #[test]
     fn an_opening_bracket_is_moved_to_the_next_line() {
-        let lines = wrap_text(None, "一二三四五（六七）", 10.0, 60.0);
+        let lines = wrap_text(Measure::OFF, None, "一二三四五（六七）", 10.0, 60.0);
         for line in &lines {
             assert!(
                 !line.chars().last().is_some_and(is_cjk_opening),
@@ -5810,7 +5844,7 @@ mod reflow_tests {
 
     #[test]
     fn a_number_stays_with_its_unit() {
-        let lines = wrap_text(None, "宽度 100mm 高度 20%", 10.0, 80.0);
+        let lines = wrap_text(Measure::OFF, None, "宽度 100mm 高度 20%", 10.0, 80.0);
         for line in &lines {
             let first = line.chars().next().expect("non-empty line");
             assert!(
@@ -5819,6 +5853,25 @@ mod reflow_tests {
             );
             assert!(!line.ends_with("100"), "number orphaned at line end: {line}");
         }
+    }
+
+    #[test]
+    fn shaped_measurement_is_opt_in() {
+        let font: &[u8] =
+            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+        let shaped = torcular_write::shaping::measure_shaped_text_width(font, "To", 10.0)
+            .expect("shaped To");
+        let naive = torcular_write::measure_text_width(font, "To", 10.0).expect("naive To");
+        assert!(shaped < naive, "{shaped} vs {naive}");
+        assert_eq!(Measure::OFF.width(font, "To", 10.0), Some(naive));
+        assert_eq!(Measure::ON.width(font, "To", 10.0), Some(shaped));
+        // Off is the writer's paint advance: the pair splits at this column.
+        let limit = (shaped + naive) / 2.0;
+        assert_eq!(
+            wrap_text(Measure::OFF, Some(font), "To", 10.0, limit).len(),
+            2,
+            "default must keep the per-character wrap"
+        );
     }
 
     #[test]
@@ -5833,7 +5886,7 @@ mod reflow_tests {
         let naive = torcular_write::measure_text_width(font, "To", 10.0).expect("naive To");
         assert!(shaped < naive, "{shaped} vs {naive}");
         let limit = (shaped + naive) / 2.0;
-        let lines = wrap_text(Some(font), "To", 10.0, limit);
+        let lines = wrap_text(Measure::ON, Some(font), "To", 10.0, limit);
         assert_eq!(
             lines,
             vec!["To".to_string()],
@@ -5853,14 +5906,14 @@ mod reflow_tests {
             "joined forms must be narrower: {shaped} vs {naive}"
         );
         let limit = (shaped + naive) / 2.0;
-        let lines = wrap_text(Some(font), "السلام", 10.0, limit);
+        let lines = wrap_text(Measure::ON, Some(font), "السلام", 10.0, limit);
         assert_eq!(lines, vec!["السلام".to_string()], "limit {limit}");
     }
 
     #[test]
     fn an_unparsable_font_still_wraps() {
         let junk = [0x5au8; 64];
-        let lines = wrap_text(Some(&junk), "hello world", 10.0, 20.0);
+        let lines = wrap_text(Measure::ON, Some(&junk), "hello world", 10.0, 20.0);
         assert!(!lines.is_empty());
         assert_eq!(lines.concat().replace(' ', ""), "helloworld");
     }
@@ -5873,6 +5926,7 @@ mod reflow_tests {
         let page = [0.0, 0.0, 612.0, 792.0];
         let sources = vec![source(100.0, 610.0, [100.0, 596.0, 150.0, 626.0], 12.0)];
         let plan = plan_reflow(
+            Measure::OFF,
             None,
             "alpha beta gamma",
             12.0,
@@ -5894,6 +5948,7 @@ mod reflow_tests {
         let sources = vec![source(100.0, 610.0, [100.0, 596.0, 150.0, 620.0], 12.0)];
         let obstacle = [160.0, 590.0, 300.0, 640.0];
         let plan = plan_reflow(
+            Measure::OFF,
             None,
             "alpha beta gamma delta epsilon",
             12.0,
