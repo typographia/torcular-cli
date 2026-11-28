@@ -1263,6 +1263,341 @@ fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Translation map accepted by `translate --map`.
+///
+/// v1 is the flat `{"source": "target"}` object matched against every line or
+/// block with that source text.  v2 adds a page, a bbox and optional style /
+/// continuation per segment, so two lines with the same source text can be
+/// translated independently.
+#[derive(Clone, Debug)]
+enum TranslateMap {
+    Flat(std::collections::BTreeMap<String, String>),
+    V2(Vec<MapSegment>),
+}
+
+#[derive(Clone, Debug, Default)]
+struct MapStyle {
+    /// Point size that overrides the source size for this segment.
+    size: Option<f64>,
+    /// Recorded in the report; switching the output face is a later task.
+    font: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct MapSegment {
+    page: u32,
+    id: Option<String>,
+    /// `[left, bottom, right, top]` in points, bottom-left origin, the same
+    /// frame as the layout boxes and `layout regions`.
+    bbox: [f64; 4],
+    source: String,
+    target: String,
+    style: MapStyle,
+    continuation: Option<String>,
+}
+
+/// A segment is accepted when the intersection covers at least half of the
+/// smaller box: a line inside a selected block counts, and a block whose lines
+/// fill the selection counts.
+const MAP_BBOX_MIN_RATIO: f64 = 0.5;
+
+impl TranslateMap {
+    fn parse(text: &str) -> Result<Self, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(text).map_err(|error| error.to_string())?;
+        let serde_json::Value::Object(object) = &value else {
+            return Err("expected a JSON object".to_string());
+        };
+        // Detect v2 by shape: a `pages` array of `{page, segments}` objects.
+        if object.get("pages").is_some_and(serde_json::Value::is_array) {
+            return Self::parse_v2(object);
+        }
+        let flat: std::collections::BTreeMap<String, String> =
+            serde_json::from_value(value).map_err(|error| error.to_string())?;
+        Ok(Self::Flat(flat))
+    }
+
+    fn parse_v2(
+        object: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, String> {
+        if let Some(schema) = object.get("schema") {
+            let schema = schema
+                .as_str()
+                .ok_or_else(|| "schema: expected a string".to_string())?;
+            if schema != "torcular.translate-map.v2" {
+                return Err(format!("unsupported map schema {schema:?}"));
+            }
+        }
+        let pages = object["pages"]
+            .as_array()
+            .ok_or_else(|| "pages: expected an array".to_string())?;
+        let mut segments = Vec::new();
+        for (page_index, page) in pages.iter().enumerate() {
+            let page = page
+                .as_object()
+                .ok_or_else(|| format!("pages[{page_index}]: expected an object"))?;
+            let number = page
+                .get("page")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| format!("pages[{page_index}].page: expected a page number"))?;
+            let number = u32::try_from(number)
+                .ok()
+                .filter(|page| *page > 0)
+                .ok_or_else(|| {
+                    format!("pages[{page_index}].page: expected a 1-based page number")
+                })?;
+            let list = page
+                .get("segments")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| format!("pages[{page_index}].segments: expected an array"))?;
+            for (segment_index, segment) in list.iter().enumerate() {
+                let label = format!("pages[{page_index}].segments[{segment_index}]");
+                let segment = segment
+                    .as_object()
+                    .ok_or_else(|| format!("{label}: expected an object"))?;
+                let bbox = segment
+                    .get("bbox")
+                    .and_then(serde_json::Value::as_array)
+                    .filter(|bbox| bbox.len() == 4)
+                    .ok_or_else(|| {
+                        format!("{label}.bbox: expected [left, bottom, right, top]")
+                    })?;
+                let mut box_ = [0.0f64; 4];
+                for (value, slot) in bbox.iter().zip(box_.iter_mut()) {
+                    *slot = value
+                        .as_f64()
+                        .filter(|value| value.is_finite())
+                        .ok_or_else(|| format!("{label}.bbox: expected finite numbers"))?;
+                }
+                if box_[2] < box_[0] || box_[3] < box_[1] {
+                    return Err(format!(
+                        "{label}.bbox: right/top must not be below left/bottom"
+                    ));
+                }
+                let source = segment
+                    .get("source")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| format!("{label}.source: expected a string"))?
+                    .to_string();
+                let target = segment
+                    .get("target")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let id = match segment.get("id") {
+                    Some(value) => Some(
+                        value
+                            .as_str()
+                            .ok_or_else(|| format!("{label}.id: expected a string"))?
+                            .to_string(),
+                    ),
+                    None => None,
+                };
+                let continuation = match segment.get("continuation") {
+                    Some(value) => Some(
+                        value
+                            .as_str()
+                            .ok_or_else(|| {
+                                format!("{label}.continuation: expected a string")
+                            })?
+                            .to_string(),
+                    ),
+                    None => None,
+                };
+                let mut style = MapStyle::default();
+                if let Some(value) = segment.get("style") {
+                    let style_object = value
+                        .as_object()
+                        .ok_or_else(|| format!("{label}.style: expected an object"))?;
+                    if let Some(size) = style_object.get("size") {
+                        let size = size
+                            .as_f64()
+                            .filter(|size| size.is_finite() && *size > 0.0)
+                            .ok_or_else(|| {
+                                format!("{label}.style.size: expected a positive number")
+                            })?;
+                        style.size = Some(size);
+                    }
+                    if let Some(font) = style_object.get("font") {
+                        style.font = Some(
+                            font.as_str()
+                                .ok_or_else(|| format!("{label}.style.font: expected a string"))?
+                                .to_string(),
+                        );
+                    }
+                }
+                segments.push(MapSegment {
+                    page: number,
+                    id,
+                    bbox: box_,
+                    source,
+                    target,
+                    style,
+                    continuation,
+                });
+            }
+        }
+        Ok(Self::V2(segments))
+    }
+
+    fn is_v2(&self) -> bool {
+        matches!(self, Self::V2(_))
+    }
+
+    fn segment_count(&self) -> usize {
+        match self {
+            Self::Flat(_) => 0,
+            Self::V2(segments) => segments.len(),
+        }
+    }
+
+    fn segment(&self, index: usize) -> Option<&MapSegment> {
+        match self {
+            Self::Flat(_) => None,
+            Self::V2(segments) => segments.get(index),
+        }
+    }
+
+    /// v1 lookup, unchanged: the flat map is global and keyed by the exact
+    /// line/block source text.
+    fn flat_lookup<'a>(&'a self, key: &str) -> Option<&'a str> {
+        match self {
+            Self::Flat(map) => map
+                .get(key)
+                .map(String::as_str)
+                .filter(|target| !target.trim().is_empty()),
+            Self::V2(_) => None,
+        }
+    }
+
+    /// Best unused v2 segment for one layout unit on `page`.  Requires both a
+    /// source match (whitespace-normalised) and a bbox overlap of at least
+    /// `MAP_BBOX_MIN_RATIO` over the smaller box.
+    fn match_unit(
+        &self,
+        page: u32,
+        bbox: &torcular_layout::Rect,
+        source: &str,
+        used: &[bool],
+    ) -> Option<usize> {
+        let Self::V2(segments) = self else {
+            return None;
+        };
+        let key = normalize_whitespace(source);
+        if key.is_empty() {
+            return None;
+        }
+        let mut best: Option<(usize, f64)> = None;
+        for (index, segment) in segments.iter().enumerate() {
+            if used.get(index).copied().unwrap_or(true)
+                || segment.page != page
+                || segment.target.trim().is_empty()
+                || normalize_whitespace(&segment.source) != key
+            {
+                continue;
+            }
+            let ratio = bbox_match_ratio(&segment.bbox, bbox);
+            if ratio < MAP_BBOX_MIN_RATIO {
+                continue;
+            }
+            if best.is_none_or(|(_, best_ratio)| ratio > best_ratio) {
+                best = Some((index, ratio));
+            }
+        }
+        best.map(|(index, _)| index)
+    }
+
+    /// Segments that never matched a layout unit (or whose target is empty),
+    /// for `report.unmatched`.
+    fn unmatched_json(&self, used: &[bool]) -> Vec<serde_json::Value> {
+        let Self::V2(segments) = self else {
+            return Vec::new();
+        };
+        segments
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !used.get(*index).copied().unwrap_or(false))
+            .map(|(_, segment)| {
+                let mut value = serde_json::json!({
+                    "page": segment.page,
+                    "source": segment.source,
+                    "target": segment.target,
+                    "bbox": segment.bbox,
+                    "reason": if segment.target.trim().is_empty() {
+                        "empty target"
+                    } else {
+                        "no matching line or block"
+                    },
+                });
+                if let Some(id) = &segment.id {
+                    value["id"] = serde_json::json!(id);
+                }
+                if let Some(continuation) = &segment.continuation {
+                    value["continuation"] = serde_json::json!(continuation);
+                }
+                if let Some(font) = &segment.style.font {
+                    value["font"] = serde_json::json!(font);
+                }
+                value
+            })
+            .collect()
+    }
+}
+
+fn normalize_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn bbox_match_ratio(segment: &[f64; 4], layout: &torcular_layout::Rect) -> f64 {
+    let source = [
+        points(layout.left),
+        points(layout.bottom),
+        points(layout.right),
+        points(layout.top),
+    ];
+    let width = (segment[2].min(source[2]) - segment[0].max(source[0])).max(0.0);
+    let height = (segment[3].min(source[3]) - segment[1].max(source[1])).max(0.0);
+    let intersection = width * height;
+    let segment_area = ((segment[2] - segment[0]) * (segment[3] - segment[1])).max(0.0);
+    let source_area = ((source[2] - source[0]) * (source[3] - source[1])).max(0.0);
+    let smaller = segment_area.min(source_area);
+    if smaller <= 1e-9 {
+        // Degenerate boxes (a single glyph with no ink height): fall back to
+        // centre containment so a selected line is still matchable.
+        let x = (source[0] + source[2]) / 2.0;
+        let y = (source[1] + source[3]) / 2.0;
+        return if x >= segment[0] && x <= segment[2] && y >= segment[1] && y <= segment[3] {
+            1.0
+        } else {
+            0.0
+        };
+    }
+    intersection / smaller
+}
+
+/// Report fields a v2 segment contributes to a placement.  v1 placements get
+/// no new keys, so existing reports stay unchanged.
+fn add_segment_fields(value: &mut serde_json::Value, segment: Option<&MapSegment>) {
+    let Some(segment) = segment else {
+        return;
+    };
+    if let Some(id) = &segment.id {
+        value["id"] = serde_json::json!(id);
+    }
+    if let Some(continuation) = &segment.continuation {
+        value["continuation"] = serde_json::json!(continuation);
+    }
+    if let Some(font) = &segment.style.font {
+        value["font"] = serde_json::json!(font);
+    }
+}
+
+fn add_map_report(value: &mut serde_json::Value, map: &TranslateMap, used: &[bool]) {
+    if map.is_v2() {
+        value["unmatched"] = serde_json::json!(map.unmatched_json(used));
+    }
+}
+
 fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     let map_path = match flag_value(args, "--map") {
         Some(path) => path,
@@ -1271,16 +1606,17 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let map: std::collections::BTreeMap<String, String> = match std::fs::read_to_string(map_path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
+    let map = match std::fs::read_to_string(map_path)
+        .map_err(|error| error.to_string())
+        .and_then(|text| TranslateMap::parse(&text))
     {
-        Some(map) => map,
-        None => {
-            eprintln!("torcular translate: {map_path}: expected a JSON object");
+        Ok(map) => map,
+        Err(message) => {
+            eprintln!("torcular translate: {map_path}: {message}");
             return ExitCode::from(1);
         }
     };
+    let mut used_segments = vec![false; map.segment_count()];
     let bytes = match std::fs::read(input) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -1436,16 +1772,66 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                     continue;
                 }
                 let block_source = sources.join(" ");
-                let target = translated(&map, &block_source)
-                    .map(str::to_string)
-                    .or_else(|| {
-                        let joined = sources
-                            .iter()
-                            .filter_map(|source| translated(&map, source))
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        (!joined.is_empty()).then_some(joined)
-                    });
+                let (target, matched_segment) = if map.is_v2() {
+                    match map.match_unit(
+                        page.index,
+                        &block.bbox,
+                        &block_source,
+                        &used_segments,
+                    ) {
+                        Some(index) => {
+                            used_segments[index] = true;
+                            let segment = map.segment(index).expect("matched segment");
+                            (Some(segment.target.clone()), Some(segment))
+                        }
+                        None => {
+                            // Reflow translates a whole block, but a map may
+                            // select one line of a multi-line block.  Use the
+                            // line targets, in line order, as the block's
+                            // translation.
+                            let mut parts = Vec::new();
+                            let mut first = None;
+                            for line in &block.lines {
+                                let line_source = line_text(&layout, line);
+                                if line_source.is_empty() {
+                                    continue;
+                                }
+                                let Some(index) = map.match_unit(
+                                    page.index,
+                                    &line.bbox,
+                                    &line_source,
+                                    &used_segments,
+                                ) else {
+                                    continue;
+                                };
+                                used_segments[index] = true;
+                                let segment = map.segment(index).expect("matched segment");
+                                if first.is_none() {
+                                    first = Some(segment);
+                                }
+                                parts.push(segment.target.clone());
+                            }
+                            if parts.is_empty() {
+                                (None, None)
+                            } else {
+                                (Some(parts.join(" ")), first)
+                            }
+                        }
+                    }
+                } else {
+                    let target = map
+                        .flat_lookup(&block_source)
+                        .map(str::to_string)
+                        .or_else(|| {
+                            let joined = sources
+                                .iter()
+                                .filter_map(|source| map.flat_lookup(source))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            (!joined.is_empty()).then_some(joined)
+                        });
+                    (target, None)
+                };
                 let Some(target) = target else {
                     continue;
                 };
@@ -1483,7 +1869,10 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 if lines_in.is_empty() {
                     continue;
                 }
-                let base_size = lines_in[0].size as f32;
+                let source_size = lines_in[0].size as f32;
+                let base_size = matched_segment
+                    .and_then(|segment| segment.style.size)
+                    .map_or(source_size, |size| size as f32);
                 if base_size <= 0.0 {
                     continue;
                 }
@@ -1583,14 +1972,14 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                     region,
                     line_level: false,
                 });
-                placements.push(serde_json::json!({
+                let mut placement = serde_json::json!({
                     "page": page.index,
                     "source": block_source,
                     "target": target,
                     "mode": "reflow",
                     "lines": plan.lines.len(),
                     "font_size": plan.size,
-                    "scale": plan.size / base_size,
+                    "scale": plan.size / source_size,
                     "bbox": [
                         points(block.bbox.left),
                         points(block.bbox.bottom),
@@ -1602,7 +1991,9 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                     "legacy_draw_bbox": legacy_draw.map(|b| b.map(round3)),
                     "draw_bbox": plan.draw.map(|b| b.map(round3)),
                     "region": region_summary(&page_regions, &block.bbox),
-                }));
+                });
+                add_segment_fields(&mut placement, matched_segment);
+                placements.push(placement);
             }
         } else {
             for block in &layout.blocks {
@@ -1612,13 +2003,34 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                     // reading run.text here returned empty and made the
                     // default (non-reflow) path find no translations.
                     let source = line_text(&layout, line);
-                    let Some(target) = translated(&map, &source) else {
-                        continue;
+                    let (target, matched_segment) = if map.is_v2() {
+                        match map.match_unit(
+                            page.index,
+                            &line.bbox,
+                            &source,
+                            &used_segments,
+                        ) {
+                            Some(index) => {
+                                used_segments[index] = true;
+                                let segment = map.segment(index).expect("matched segment");
+                                (segment.target.as_str(), Some(segment))
+                            }
+                            None => continue,
+                        }
+                    } else {
+                        match map.flat_lookup(&source) {
+                            Some(target) => (target, None),
+                            None => continue,
+                        }
                     };
                     let Some(first) = line_runs.first() else {
                         continue;
                     };
                     let mut size = first.font_size as f32 / 1_000_000.0;
+                    if let Some(style_size) = matched_segment.and_then(|segment| segment.style.size)
+                    {
+                        size = style_size as f32;
+                    }
                     if size <= 0.0 {
                         continue;
                     }
@@ -1695,7 +2107,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                         region,
                         line_level: true,
                     });
-                    placements.push(serde_json::json!({
+                    let mut placement = serde_json::json!({
                         "page": page.index,
                         "mode": if in_place { "in-place" } else { "overlay" },
                         "source": source,
@@ -1713,7 +2125,9 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                             points(line.bbox.top),
                         ],
                         "region": region_summary(&page_regions, &line.bbox),
-                    }));
+                    });
+                    add_segment_fields(&mut placement, matched_segment);
+                    placements.push(placement);
                     if in_place {
                         replacements.push(torcular_write::TextReplacement {
                             page: page.index,
@@ -1778,6 +2192,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         if reflow && !reflow_skipped.is_empty() {
             value["reflow_skipped"] = serde_json::json!(reflow_skipped);
         }
+        add_map_report(&mut value, &map, &used_segments);
         if let Some(config) = &qa_config {
             value["qa"] = serde_json::json!({
                 "dpi": config.dpi,
@@ -1949,6 +2364,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         if reflow && !reflow_skipped.is_empty() {
             value["reflow_skipped"] = serde_json::json!(reflow_skipped);
         }
+        add_map_report(&mut value, &map, &used_segments);
         if let Some(outcome) = &qa_outcome {
             value["qa"] = outcome.report.clone();
         }
@@ -3283,15 +3699,6 @@ fn verify_output(path: &str, placements: &[serde_json::Value]) -> Result<(), Str
     Ok(())
 }
 
-fn translated<'a>(
-    map: &'a std::collections::BTreeMap<String, String>,
-    key: &str,
-) -> Option<&'a str> {
-    map.get(key)
-        .map(String::as_str)
-        .filter(|target| !target.trim().is_empty())
-}
-
 fn parse_page_range(
     value: Option<&str>,
 ) -> Result<Option<std::collections::BTreeSet<u32>>, String> {
@@ -4518,3 +4925,152 @@ mod reflow_tests {
         assert!(plan.lines.is_empty());
     }
 }
+
+#[cfg(test)]
+mod map_tests {
+    use super::*;
+
+    fn rect(left: f64, bottom: f64, right: f64, top: f64) -> torcular_layout::Rect {
+        torcular_layout::Rect::new(
+            (left * 1_000_000.0).round() as i64,
+            (bottom * 1_000_000.0).round() as i64,
+            (right * 1_000_000.0).round() as i64,
+            (top * 1_000_000.0).round() as i64,
+        )
+    }
+
+    fn v2(text: &str) -> TranslateMap {
+        TranslateMap::parse(text).expect("valid v2 map")
+    }
+
+    #[test]
+    fn a_flat_object_is_still_v1() {
+        let map = TranslateMap::parse(r#"{"alpha":"beta","empty":"  "}"#).expect("flat map");
+        assert!(!map.is_v2(), "flat maps must stay on the v1 path");
+        assert_eq!(map.segment_count(), 0);
+        assert_eq!(map.flat_lookup("alpha"), Some("beta"));
+        assert_eq!(map.flat_lookup("empty"), None);
+        assert_eq!(map.flat_lookup("missing"), None);
+    }
+
+    #[test]
+    fn v2_reads_segment_fields() {
+        let map = v2(
+            r#"{"schema":"torcular.translate-map.v2","pages":[{"page":3,"segments":[
+                {"id":"s1","bbox":[10,20,30,40],"source":"one  two","target":"T1",
+                 "style":{"size":9.5,"font":"Source Sans"},"continuation":"s0"}]}]}"#,
+        );
+        assert!(map.is_v2());
+        assert_eq!(map.segment_count(), 1);
+        let segment = map.segment(0).expect("segment");
+        assert_eq!(segment.page, 3);
+        assert_eq!(segment.id.as_deref(), Some("s1"));
+        assert_eq!(segment.bbox, [10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(segment.source, "one  two");
+        assert_eq!(segment.target, "T1");
+        assert_eq!(segment.style.size, Some(9.5));
+        assert_eq!(segment.style.font.as_deref(), Some("Source Sans"));
+        assert_eq!(segment.continuation.as_deref(), Some("s0"));
+    }
+
+    #[test]
+    fn v2_rejects_bad_shapes() {
+        assert!(TranslateMap::parse(r#"{"schema":"other","pages":[]}"#).is_err());
+        assert!(TranslateMap::parse(r#"{"pages":[{"page":0,"segments":[]}]}"#).is_err());
+        assert!(
+            TranslateMap::parse(r#"{"pages":[{"page":1,"segments":[{"source":"x"}]}]}"#)
+                .is_err()
+        );
+        assert!(TranslateMap::parse(
+            r#"{"pages":[{"page":1,"segments":[{"bbox":[0,0,1,1],"source":"x","target":"y","style":{"size":0}}]}]}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn duplicate_sources_match_their_own_bbox() {
+        let map = v2(
+            r#"{"pages":[{"page":1,"segments":[
+                {"id":"top","bbox":[50,700,150,720],"source":"Same","target":"TOP"},
+                {"id":"bottom","bbox":[50,100,150,120],"source":"Same","target":"BOTTOM"}]}]}"#,
+        );
+        let mut used = vec![false; map.segment_count()];
+        let top = map
+            .match_unit(1, &rect(52.0, 702.0, 148.0, 718.0), "Same", &used)
+            .expect("top line");
+        used[top] = true;
+        assert_eq!(map.segment(top).unwrap().id.as_deref(), Some("top"));
+        assert_eq!(map.segment(top).unwrap().target, "TOP");
+        let bottom = map
+            .match_unit(1, &rect(52.0, 102.0, 148.0, 118.0), "Same", &used)
+            .expect("bottom line");
+        assert_eq!(map.segment(bottom).unwrap().target, "BOTTOM");
+        // A used segment is never handed out twice.
+        assert_eq!(
+            map.match_unit(1, &rect(52.0, 702.0, 148.0, 718.0), "Same", &[true, true]),
+            None
+        );
+    }
+
+    #[test]
+    fn source_matching_normalises_whitespace() {
+        let map = v2(
+            r#"{"pages":[{"page":1,"segments":[{"id":"s","bbox":[0,0,100,20],
+                "source":"alpha   beta","target":"T"}]}]}"#,
+        );
+        let matched = map.match_unit(1, &rect(0.0, 0.0, 100.0, 20.0), "alpha beta", &[false]);
+        assert_eq!(matched, Some(0));
+    }
+
+    #[test]
+    fn bbox_must_overlap_at_least_half_the_smaller_box() {
+        let map = v2(
+            r#"{"pages":[{"page":1,"segments":[{"id":"s","bbox":[100,100,200,120],
+                "source":"Line","target":"T"}]}]}"#,
+        );
+        // The segment fully contains the line: ratio 1.0.
+        assert!(map
+            .match_unit(1, &rect(120.0, 103.0, 180.0, 117.0), "Line", &[false])
+            .is_some());
+        // Only a sliver of the line is inside the segment.
+        assert!(map
+            .match_unit(1, &rect(195.0, 100.0, 295.0, 120.0), "Line", &[false])
+            .is_none());
+        // Same bbox but another page or another source never matches.
+        assert!(map
+            .match_unit(2, &rect(120.0, 103.0, 180.0, 117.0), "Line", &[false])
+            .is_none());
+        assert!(map
+            .match_unit(1, &rect(120.0, 103.0, 180.0, 117.0), "Other", &[false])
+            .is_none());
+    }
+
+    #[test]
+    fn unmatched_segments_are_reported() {
+        let map = v2(
+            r#"{"pages":[{"page":1,"segments":[
+                {"id":"hit","bbox":[0,0,10,10],"source":"a","target":"A"},
+                {"id":"miss","bbox":[20,20,30,30],"source":"b","target":"B","continuation":"hit"},
+                {"id":"empty","bbox":[40,40,50,50],"source":"c","target":"  "}]}]}"#,
+        );
+        let unmatched = map.unmatched_json(&[true, false, false]);
+        assert_eq!(unmatched.len(), 2);
+        assert_eq!(unmatched[0]["id"], "miss");
+        assert_eq!(unmatched[0]["reason"], "no matching line or block");
+        assert_eq!(unmatched[0]["continuation"], "hit");
+        assert_eq!(unmatched[1]["id"], "empty");
+        assert_eq!(unmatched[1]["reason"], "empty target");
+    }
+
+    #[test]
+    fn v1_placements_get_no_segment_fields() {
+        let mut placement = serde_json::json!({"source": "a", "target": "A"});
+        add_segment_fields(&mut placement, None);
+        assert!(placement.get("id").is_none());
+        let map = TranslateMap::parse(r#"{"a":"A"}"#).expect("flat");
+        let mut report = serde_json::json!({});
+        add_map_report(&mut report, &map, &[]);
+        assert!(report.get("unmatched").is_none(), "v1 report stays unchanged");
+    }
+}
+
