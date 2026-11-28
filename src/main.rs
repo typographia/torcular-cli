@@ -1746,6 +1746,11 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         },
         None => None,
     };
+    // Whether this run measured with shaped advances (rustybuzz); recorded in
+    // the report so a fallback to per-character widths is visible.
+    let shaped_measure = font_data
+        .as_deref()
+        .is_some_and(torcular_write::shaping::shaping_supported);
     let reflow = args.iter().any(|arg| arg == "--reflow");
     let bilingual = args.iter().any(|arg| arg == "--bilingual");
     let in_place = args.iter().any(|arg| arg == "--in-place");
@@ -2291,7 +2296,11 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                     };
                     if let Some(font_data) = &font_data {
                         if let Some(width) =
-                            torcular_write::measure_text_width(font_data, target, f64::from(size))
+                            torcular_write::shaping::measure_text_width_shaped(
+                                font_data,
+                                target,
+                                f64::from(size),
+                            )
                         {
                             target_width = width;
                             if width > source_width && source_width > 0.0 {
@@ -2622,12 +2631,14 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 "placed": placements,
                 "surgical": { "pages": dry_strip, "selection": selection_json(&selection) },
                 "regions": { "pages": region_pages },
+                "shaped_measure": shaped_measure,
             })
         } else {
             serde_json::json!({
                 "file": input,
                 "placed": placements,
                 "regions": { "pages": region_pages },
+                "shaped_measure": shaped_measure,
             })
         };
         if reflow && !reflow_skipped.is_empty() {
@@ -2810,12 +2821,14 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 "placed": placements,
                 "surgical": { "pages": strip_report, "selection": selection_json(&selection) },
                 "regions": { "pages": region_pages },
+                "shaped_measure": shaped_measure,
             })
         } else {
             serde_json::json!({
                 "file": input,
                 "placed": placements,
                 "regions": { "pages": region_pages },
+                "shaped_measure": shaped_measure,
             })
         };
         if reflow && !reflow_skipped.is_empty() {
@@ -3150,7 +3163,9 @@ fn wrap_text(font_data: Option<&[u8]>, text: &str, size: f32, max_width: f64) ->
 
     let width_of = |value: &str| {
         font_data
-            .and_then(|data| torcular_write::measure_text_width(data, value, f64::from(size)))
+            .and_then(|data| {
+                torcular_write::shaping::measure_text_width_shaped(data, value, f64::from(size))
+            })
             .unwrap_or_else(|| torcular_write::measure_standard_text_width(value, f64::from(size)))
     };
 
@@ -3251,7 +3266,9 @@ fn reflow_draw_box(
 ) -> Option<torcular_layout::Rect> {
     let width_of = |value: &str| {
         font_data
-            .and_then(|data| torcular_write::measure_text_width(data, value, f64::from(size)))
+            .and_then(|data| {
+                torcular_write::shaping::measure_text_width_shaped(data, value, f64::from(size))
+            })
             .unwrap_or_else(|| torcular_write::measure_standard_text_width(value, f64::from(size)))
     };
     let mut width: f64 = 0.0;
@@ -3433,7 +3450,9 @@ fn plan_reflow(
 ) -> ReflowPlan {
     let width_of = |value: &str, size: f32| {
         font_data
-            .and_then(|data| torcular_write::measure_text_width(data, value, f64::from(size)))
+            .and_then(|data| {
+                torcular_write::shaping::measure_text_width_shaped(data, value, f64::from(size))
+            })
             .unwrap_or_else(|| torcular_write::measure_standard_text_width(value, f64::from(size)))
     };
     // What a line may cover: the block box plus any degenerate source line
@@ -5800,6 +5819,50 @@ mod reflow_tests {
             );
             assert!(!line.ends_with("100"), "number orphaned at line end: {line}");
         }
+    }
+
+    #[test]
+    fn shaped_measurement_keeps_a_kern_pair_together() {
+        // Liberation Sans kerns "To"; the per-character sum is wider.  A
+        // column between the two widths fits the shaped run but would split
+        // the word under byte-at-a-time measurement.
+        let font: &[u8] =
+            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+        let shaped = torcular_write::shaping::measure_shaped_text_width(font, "To", 10.0)
+            .expect("shaped To");
+        let naive = torcular_write::measure_text_width(font, "To", 10.0).expect("naive To");
+        assert!(shaped < naive, "{shaped} vs {naive}");
+        let limit = (shaped + naive) / 2.0;
+        let lines = wrap_text(Some(font), "To", 10.0, limit);
+        assert_eq!(
+            lines,
+            vec!["To".to_string()],
+            "shaped {shaped} naive {naive} limit {limit}"
+        );
+    }
+
+    #[test]
+    fn shaped_measurement_wraps_arabic_as_a_joined_run() {
+        let font: &[u8] =
+            include_bytes!("../../torcular-content/data/fonts/test/noto-arabic-subset.ttf");
+        let shaped = torcular_write::shaping::measure_shaped_text_width(font, "السلام", 10.0)
+            .expect("shaped arabic");
+        let naive = torcular_write::measure_text_width(font, "السلام", 10.0).expect("naive arabic");
+        assert!(
+            shaped < naive,
+            "joined forms must be narrower: {shaped} vs {naive}"
+        );
+        let limit = (shaped + naive) / 2.0;
+        let lines = wrap_text(Some(font), "السلام", 10.0, limit);
+        assert_eq!(lines, vec!["السلام".to_string()], "limit {limit}");
+    }
+
+    #[test]
+    fn an_unparsable_font_still_wraps() {
+        let junk = [0x5au8; 64];
+        let lines = wrap_text(Some(&junk), "hello world", 10.0, 20.0);
+        assert!(!lines.is_empty());
+        assert_eq!(lines.concat().replace(' ', ""), "helloworld");
     }
 
     #[test]
