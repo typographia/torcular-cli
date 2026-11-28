@@ -1470,6 +1470,24 @@ impl TranslateMap {
         }
     }
 
+    /// Locale-insensitive v1 lookup for annotation text: an exact key first,
+    /// then a whitespace-normalised match so a wrapped /Contents still finds
+    /// its single-line map entry.
+    fn flat_lookup_annotation<'a>(&'a self, key: &str) -> Option<&'a str> {
+        let Self::Flat(map) = self else {
+            return None;
+        };
+        if let Some(target) = map.get(key.trim()) {
+            if !target.trim().is_empty() {
+                return Some(target.as_str());
+            }
+        }
+        let normalized = normalize_whitespace(key);
+        map.iter()
+            .find(|(source, _)| normalize_whitespace(source) == normalized)
+            .and_then(|(_, target)| (!target.trim().is_empty()).then_some(target.as_str()))
+    }
+
     /// Best unused v2 segment for one layout unit on `page`.  Requires both a
     /// source match (whitespace-normalised) and a bbox overlap of at least
     /// `MAP_BBOX_MIN_RATIO` over the smaller box.
@@ -1573,6 +1591,60 @@ fn bbox_match_ratio(segment: &[f64; 4], layout: &torcular_layout::Rect) -> f64 {
         };
     }
     intersection / smaller
+}
+
+/// Annotation subtypes whose /Contents is translated.  Widgets are reported
+/// separately (form values are P3-ANN-2); every other subtype is left alone.
+const ANNOTATION_TEXT_SUBTYPES: [&str; 6] = [
+    "FreeText",
+    "Text",
+    "Highlight",
+    "Underline",
+    "Squiggly",
+    "StrikeOut",
+];
+
+/// Resolves one annotation /Contents through the map.  v2 uses the
+/// annotation /Rect as the bbox (the same 0.5 overlap rule as page lines);
+/// v1 falls back to the flat source lookup.
+fn match_annotation<'a>(
+    map: &'a TranslateMap,
+    page: u32,
+    rect: Option<[f64; 4]>,
+    contents: &str,
+    used: &mut [bool],
+) -> Option<&'a str> {
+    if map.is_v2() {
+        let rect = rect?;
+        let rect = torcular_layout::Rect::new(
+            (rect[0] * 1_000_000.0).round() as i64,
+            (rect[1] * 1_000_000.0).round() as i64,
+            (rect[2] * 1_000_000.0).round() as i64,
+            (rect[3] * 1_000_000.0).round() as i64,
+        );
+        let index = map.match_unit(page, &rect, contents, used)?;
+        used[index] = true;
+        Some(map.segment(index)?.target.as_str())
+    } else {
+        map.flat_lookup_annotation(contents)
+    }
+}
+
+/// The report section for annotation edits; absent when the document has no
+/// annotation text to translate or skip.
+fn annotations_report(
+    translated: &[serde_json::Value],
+    skipped_widget: &[serde_json::Value],
+    unmatched: &[serde_json::Value],
+) -> Option<serde_json::Value> {
+    if translated.is_empty() && skipped_widget.is_empty() && unmatched.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({
+        "translated": translated,
+        "skipped_widget": skipped_widget,
+        "unmatched": unmatched,
+    }))
 }
 
 /// Report fields a v2 segment contributes to a placement.  v1 placements get
@@ -2316,10 +2388,88 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         }
     }
 
+    // Annotation text is not part of the page layout, so it is matched after
+    // the page pass: v2 segments a translated line already consumed are not
+    // reused for an annotation with the same source.
+    let mut annotation_edits: Vec<torcular_write::annotation::AnnotationTextEdit> = Vec::new();
+    let mut annotations_translated: Vec<serde_json::Value> = Vec::new();
+    let mut annotations_skipped_widget: Vec<serde_json::Value> = Vec::new();
+    let mut annotations_unmatched: Vec<serde_json::Value> = Vec::new();
+    for page in &info.pages {
+        if page_filter
+            .as_ref()
+            .is_some_and(|filter| !filter.contains(&page.index))
+        {
+            continue;
+        }
+        for annotation in
+            torcular_write::annotation::page_annotations(&document, page.index, page.object_id)
+        {
+            let id = annotation
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("obj {} {} R", annotation.object.0, annotation.object.1));
+            if annotation.subtype == "Widget" {
+                annotations_skipped_widget.push(serde_json::json!({
+                    "page": page.index,
+                    "subtype": "Widget",
+                    "id": id,
+                    "reason": "form widget value write-back is P3-ANN-2",
+                }));
+                continue;
+            }
+            if !ANNOTATION_TEXT_SUBTYPES.contains(&annotation.subtype.as_str()) {
+                continue;
+            }
+            let Some(contents) = annotation.contents.clone() else {
+                continue;
+            };
+            let Some(target) = match_annotation(
+                &map,
+                page.index,
+                annotation.rect,
+                &contents,
+                &mut used_segments,
+            ) else {
+                annotations_unmatched.push(serde_json::json!({
+                    "page": page.index,
+                    "subtype": annotation.subtype,
+                    "id": id,
+                    "source": contents,
+                    "reason": if map.is_v2() {
+                        "no matching segment (page + /Rect bbox + source)"
+                    } else {
+                        "no map entry"
+                    },
+                }));
+                continue;
+            };
+            annotation_edits.push(torcular_write::annotation::AnnotationTextEdit {
+                page: page.index,
+                annotation: annotation.object,
+                text: target.to_string(),
+            });
+            annotations_translated.push(serde_json::json!({
+                "page": page.index,
+                "subtype": annotation.subtype,
+                "id": id,
+                "source": contents,
+                "target": target,
+                "appearance": if annotation.subtype == "FreeText" {
+                    "regenerated"
+                } else {
+                    "contents-only"
+                },
+            }));
+        }
+    }
+
     // A page whose only text is RTL/vertical is still a successful run: the
     // source is kept and reported under unsupported_layout, so an empty
-    // overlay is not an error in that case.
+    // overlay is not an error in that case.  An annotation-only document is
+    // also a successful run.
     if !args.iter().any(|arg| arg == "--dry-run")
+        && annotation_edits.is_empty()
         && ((in_place && replacements.is_empty()) || (!in_place && overlay.is_empty()))
         && unsupported_layout.is_empty()
     {
@@ -2355,6 +2505,13 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
             value["reflow_skipped"] = serde_json::json!(reflow_skipped);
         }
         add_map_report(&mut value, &map, &used_segments);
+        if let Some(report) = annotations_report(
+            &annotations_translated,
+            &annotations_skipped_widget,
+            &annotations_unmatched,
+        ) {
+            value["annotations"] = report;
+        }
         if reflow && !unsupported_layout.is_empty() {
             value["unsupported_layout"] = serde_json::json!(unsupported_layout);
         }
@@ -2398,21 +2555,23 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     };
     let mut strip_report: Vec<serde_json::Value> = Vec::new();
     let result = if in_place {
-        torcular_write::PdfWriter::replace_text_in_place_with_options(
+        torcular_write::PdfWriter::replace_text_in_place_with_options_and_annotations(
             &file,
             &replacements,
             &search,
             font_data.as_deref(),
             mode,
+            &annotation_edits,
         )
     } else if surgical {
-        torcular_write::PdfWriter::append_text_overlay_surgical_selected(
+        torcular_write::PdfWriter::append_text_overlay_surgical_selected_and_annotations(
             &file,
             &overlay,
             Some(&selection),
             &search,
             font_data.as_deref(),
             mode,
+            &annotation_edits,
         )
         .map(|out| {
             strip_report = out
@@ -2423,11 +2582,12 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
             out.bytes
         })
     } else {
-        torcular_write::PdfWriter::append_text_overlay_with_options(
+        torcular_write::PdfWriter::append_text_overlay_with_options_and_annotations(
             &file,
             &overlay,
             font_data.as_deref(),
             mode,
+            &annotation_edits,
         )
     };
     let written = match result {
@@ -2530,6 +2690,13 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
             value["reflow_skipped"] = serde_json::json!(reflow_skipped);
         }
         add_map_report(&mut value, &map, &used_segments);
+        if let Some(report) = annotations_report(
+            &annotations_translated,
+            &annotations_skipped_widget,
+            &annotations_unmatched,
+        ) {
+            value["annotations"] = report;
+        }
         if reflow && !unsupported_layout.is_empty() {
             value["unsupported_layout"] = serde_json::json!(unsupported_layout);
         }
@@ -5701,5 +5868,44 @@ mod map_tests {
         add_map_report(&mut report, &map, &[]);
         assert!(report.get("unmatched").is_none(), "v1 report stays unchanged");
     }
+
+    #[test]
+    fn annotations_match_v1_exactly_or_with_normalised_whitespace() {
+        let map = TranslateMap::parse(r#"{"Hello":"Bonjour","two  spaces":"deux"}"#)
+            .expect("flat map");
+        assert_eq!(
+            match_annotation(&map, 1, None, "Hello", &mut []),
+            Some("Bonjour")
+        );
+        assert_eq!(
+            match_annotation(&map, 1, None, "  two spaces ", &mut []),
+            Some("deux"),
+            "wrapped annotation text matches a normalised map key"
+        );
+        assert_eq!(match_annotation(&map, 1, None, "missing", &mut []), None);
+    }
+
+    #[test]
+    fn annotations_match_v2_by_rect_and_consume_the_segment() {
+        let map = v2(
+            r#"{"pages":[{"page":1,"segments":[
+                {"id":"note","bbox":[116,684,255,704],"source":"Hi","target":"Salut"}]}]}"#,
+        );
+        let mut used = vec![false];
+        assert_eq!(
+            match_annotation(&map, 1, Some([116.0, 684.0, 255.0, 704.0]), "Hi", &mut used),
+            Some("Salut")
+        );
+        assert!(used[0], "a matched annotation consumes its segment");
+
+        // A different annotation /Rect must not hit the same segment.
+        let mut used = vec![false];
+        assert_eq!(
+            match_annotation(&map, 1, Some([300.0, 100.0, 400.0, 120.0]), "Hi", &mut used),
+            None
+        );
+        assert!(!used[0]);
+    }
+
 }
 
