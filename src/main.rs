@@ -1391,8 +1391,15 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     let mut placements: Vec<serde_json::Value> = Vec::new();
     let mut qa_placements: Vec<qa::PlacementInput> = Vec::new();
     let mut reflow_skipped: Vec<serde_json::Value> = Vec::new();
+    let mut unsupported_layout: Vec<serde_json::Value> = Vec::new();
     let mut region_pages: Vec<serde_json::Value> = Vec::new();
     let mut selection: std::collections::BTreeMap<u32, Vec<torcular_layout::Rect>> =
+        std::collections::BTreeMap::new();
+    // QA mask: every source text line, translated or left untouched.  It is
+    // not the strip selection (which stays translated-only); it only tells
+    // the mask-aware diff that changes on preserved source text are not
+    // translation spill.
+    let mut qa_mask: std::collections::BTreeMap<u32, Vec<torcular_layout::Rect>> =
         std::collections::BTreeMap::new();
     let search = font_search(args);
     let mut font_cache = torcular_content::FontCache::new();
@@ -1424,10 +1431,69 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         // as the surgical strip selection below.
         let page_regions = torcular_content::page_regions(&layout, &display_list, page);
         region_pages.push(region_page_json(&page_regions));
-        if reflow {
+        {
+            let boxes = qa_mask.entry(page.index).or_default();
             for block in &layout.blocks {
-                let sources: Vec<String> = block
-                    .lines
+                for line in &block.lines {
+                    boxes.push(line_selection_box(&layout, line));
+                }
+            }
+        }
+        if reflow {
+            for (block_index, block) in layout.blocks.iter().enumerate() {
+                // RTL and vertical/rotated lines keep their source layout: the
+                // reflow path below only draws horizontal lines.  Supported
+                // lines of a mixed block are still translated; the unsupported
+                // lines of that block are never stripped.
+                let vertical_flags = vertical_cjk_lines(&layout, block);
+                let mut supported: Vec<&torcular_layout::Line> = Vec::new();
+                let mut unsupported_reason = None;
+                let mut unsupported_lines = 0usize;
+                let mut unsupported_source: Vec<String> = Vec::new();
+                for (index, line) in block.lines.iter().enumerate() {
+                    let runs = layout.line_runs(line);
+                    let reason = unsupported_layout_reason(
+                        vertical_flags.get(index).copied().unwrap_or(false)
+                            || runs.iter().any(|run| run.vertical),
+                        runs.iter()
+                            .any(|run| matches!(run.dir, torcular_layout::TextDirection::Rtl)),
+                        line.orientation,
+                    );
+                    match reason {
+                        Some(reason) => {
+                            unsupported_lines += 1;
+                            unsupported_source.push(line_text(&layout, line));
+                            unsupported_reason.get_or_insert(reason);
+                        }
+                        None => supported.push(line),
+                    }
+                }
+                if let Some(reason) = unsupported_reason {
+                    let kept_source = supported
+                        .iter()
+                        .map(|line| line_text(&layout, line))
+                        .filter(|text| !text.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    unsupported_layout.push(serde_json::json!({
+                        "page": page.index,
+                        "source": unsupported_source.join(" "),
+                        "kept_source": kept_source,
+                        "reason": reason,
+                        "unsupported_lines": unsupported_lines,
+                        "kept_lines": supported.len(),
+                        "bbox": [
+                            points(block.bbox.left),
+                            points(block.bbox.bottom),
+                            points(block.bbox.right),
+                            points(block.bbox.top),
+                        ],
+                    }));
+                }
+                if supported.is_empty() {
+                    continue;
+                }
+                let sources: Vec<String> = supported
                     .iter()
                     .map(|line| line_text(&layout, line))
                     .filter(|text| !text.is_empty())
@@ -1449,12 +1515,23 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 let Some(target) = target else {
                     continue;
                 };
+                // The placement and strip unit is the supported line subset:
+                // unsupported lines may share the block box but must not be
+                // removed.
+                let mut qa_bbox = supported[0].bbox;
+                for line in supported.iter().skip(1) {
+                    qa_bbox = torcular_layout::Rect::new(
+                        qa_bbox.left.min(line.bbox.left),
+                        qa_bbox.bottom.min(line.bbox.bottom),
+                        qa_bbox.right.max(line.bbox.right),
+                        qa_bbox.top.max(line.bbox.top),
+                    );
+                }
                 // Place from the source line geometry instead of a single
                 // baseline ladder: a block's lines can be spread over the
                 // whole page (sparse swatch sheets) or set on a curve, so a
                 // ladder from the first baseline runs off the page.
-                let lines_in: Vec<ReflowLineInput> = block
-                    .lines
+                let lines_in: Vec<ReflowLineInput> = supported
                     .iter()
                     .filter_map(|line| {
                         let run = layout.line_runs(line).first()?;
@@ -1488,10 +1565,10 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                     continue;
                 }
                 let block_box = [
-                    block.bbox.left as f64 / 1_000_000.0,
-                    block.bbox.bottom as f64 / 1_000_000.0,
-                    block.bbox.right as f64 / 1_000_000.0,
-                    block.bbox.top as f64 / 1_000_000.0,
+                    qa_bbox.left as f64 / 1_000_000.0,
+                    qa_bbox.bottom as f64 / 1_000_000.0,
+                    qa_bbox.right as f64 / 1_000_000.0,
+                    qa_bbox.top as f64 / 1_000_000.0,
                 ];
                 let crop = &page.page_box.crop;
                 let page_box = [
@@ -1500,22 +1577,60 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                     crop.right as f64 / 1_000_000.0,
                     crop.top as f64 / 1_000_000.0,
                 ];
+                // Growth may use empty page area but never leave the page; the
+                // preserved boxes below keep it off other text and graphics.
+                let growth_limit = page_box;
+                // Other blocks' lines and this block's unsupported lines are
+                // preserved boxes growth must not enter.
+                let mut obstacles: Vec<[f64; 4]> = Vec::new();
+                for (index, other) in layout.blocks.iter().enumerate() {
+                    for line in &other.lines {
+                        if index == block_index
+                            && supported
+                                .iter()
+                                .any(|kept| std::ptr::eq(*kept, line))
+                        {
+                            continue;
+                        }
+                        obstacles.push([
+                            line.bbox.left as f64 / 1_000_000.0,
+                            line.bbox.bottom as f64 / 1_000_000.0,
+                            line.bbox.right as f64 / 1_000_000.0,
+                            line.bbox.top as f64 / 1_000_000.0,
+                        ]);
+                    }
+                }
+                // Non-background graphics are preserved too; a page-wide fill
+                // is paper and does not obstruct growth.
+                for region in &page_regions.regions {
+                    if region.page_ratio >= 0.5 {
+                        continue;
+                    }
+                    obstacles.push([
+                        region.bbox.left as f64 / 1_000_000.0,
+                        region.bbox.bottom as f64 / 1_000_000.0,
+                        region.bbox.right as f64 / 1_000_000.0,
+                        region.bbox.top as f64 / 1_000_000.0,
+                    ]);
+                }
                 let plan = plan_reflow(
                     font_data.as_deref(),
                     &target,
                     base_size,
                     block_box,
                     page_box,
+                    growth_limit,
+                    &obstacles,
                     &lines_in,
                 );
                 let cover = if bilingual || surgical {
                     None
                 } else {
                     Some([
-                        block.bbox.left as f32 / 1_000_000.0,
-                        block.bbox.bottom as f32 / 1_000_000.0,
-                        block.bbox.width() as f32 / 1_000_000.0,
-                        block.bbox.height() as f32 / 1_000_000.0,
+                        qa_bbox.left as f32 / 1_000_000.0,
+                        qa_bbox.bottom as f32 / 1_000_000.0,
+                        qa_bbox.width() as f32 / 1_000_000.0,
+                        qa_bbox.height() as f32 / 1_000_000.0,
                     ])
                 };
                 // The pre-fix ladder box, kept in the report so a reviewer
@@ -1534,10 +1649,10 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                         "source": block_source,
                         "reason": reason,
                         "bbox": [
-                            points(block.bbox.left),
-                            points(block.bbox.bottom),
-                            points(block.bbox.right),
-                            points(block.bbox.top),
+                            points(qa_bbox.left),
+                            points(qa_bbox.bottom),
+                            points(qa_bbox.right),
+                            points(qa_bbox.top),
                         ],
                         "legacy_draw_bbox": legacy_draw.map(|b| b.map(round3)),
                     }));
@@ -1571,16 +1686,49 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 // line: a block box may enclose lines of a neighbouring block
                 // on a dense sheet, and those must not lose their text.
                 let boxes = selection.entry(page.index).or_default();
-                for line in &block.lines {
+                for line in &supported {
                     boxes.push(line_selection_box(&layout, line));
                 }
-                let region = qa::region_union(&page_regions, block.bbox);
+                let region = qa::region_union(&page_regions, qa_bbox);
+                let grown = !plan.growth.is_zero();
+                let allow = grown.then(|| {
+                    torcular_layout::Rect::new(
+                        (plan.bounds[0] * 1_000_000.0).round() as i64,
+                        (plan.bounds[1] * 1_000_000.0).round() as i64,
+                        (plan.bounds[2] * 1_000_000.0).round() as i64,
+                        (plan.bounds[3] * 1_000_000.0).round() as i64,
+                    )
+                });
+                let mut directions = Vec::new();
+                if plan.growth.right > 1e-9 {
+                    directions.push("right");
+                }
+                if plan.growth.down > 1e-9 {
+                    directions.push("down");
+                }
+                if plan.growth.left > 1e-9 {
+                    directions.push("left");
+                }
+                if plan.growth.up > 1e-9 {
+                    directions.push("up");
+                }
+                let growth = serde_json::json!({
+                    "dx": round3(plan.growth.left + plan.growth.right),
+                    "dy": round3(plan.growth.down + plan.growth.up),
+                    "left": round3(plan.growth.left),
+                    "right": round3(plan.growth.right),
+                    "down": round3(plan.growth.down),
+                    "up": round3(plan.growth.up),
+                    "directions": directions,
+                    "bbox": plan.bounds.map(round3),
+                });
                 qa_placements.push(qa::PlacementInput {
                     page: page.index,
                     source: block_source.clone(),
-                    bbox: block.bbox,
+                    bbox: qa_bbox,
                     draw: draw_box,
                     region,
+                    allow,
                     line_level: false,
                 });
                 placements.push(serde_json::json!({
@@ -1589,19 +1737,28 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                     "target": target,
                     "mode": "reflow",
                     "lines": plan.lines.len(),
+                    // The wrapped text, so a report reader can check line
+                    // breaking (CJK 禁则) without re-extracting the PDF.
+                    "wrapped": plan
+                        .lines
+                        .iter()
+                        .map(|line| line.text.clone())
+                        .collect::<Vec<_>>(),
                     "font_size": plan.size,
                     "scale": plan.size / base_size,
                     "bbox": [
-                        points(block.bbox.left),
-                        points(block.bbox.bottom),
-                        points(block.bbox.right),
-                        points(block.bbox.top),
+                        points(qa_bbox.left),
+                        points(qa_bbox.bottom),
+                        points(qa_bbox.right),
+                        points(qa_bbox.top),
                     ],
                     // What the old first-baseline ladder would have drawn and
                     // what we draw now; equal means the fix left it alone.
                     "legacy_draw_bbox": legacy_draw.map(|b| b.map(round3)),
                     "draw_bbox": plan.draw.map(|b| b.map(round3)),
-                    "region": region_summary(&page_regions, &block.bbox),
+                    "region": region_summary(&page_regions, &qa_bbox),
+                    "growth": growth,
+                    "allowed_bbox": grown.then(|| plan.bounds.map(round3)),
                 }));
             }
         } else {
@@ -1693,6 +1850,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                         bbox: line.bbox,
                         draw: Some(draw_rect),
                         region,
+                        allow: None,
                         line_level: true,
                     });
                     placements.push(serde_json::json!({
@@ -1744,8 +1902,12 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         }
     }
 
+    // A page whose only text is RTL/vertical is still a successful run: the
+    // source is kept and reported under unsupported_layout, so an empty
+    // overlay is not an error in that case.
     if !args.iter().any(|arg| arg == "--dry-run")
         && ((in_place && replacements.is_empty()) || (!in_place && overlay.is_empty()))
+        && unsupported_layout.is_empty()
     {
         eprintln!("torcular translate: no non-empty translations found in the map");
         return ExitCode::from(1);
@@ -1777,6 +1939,9 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         };
         if reflow && !reflow_skipped.is_empty() {
             value["reflow_skipped"] = serde_json::json!(reflow_skipped);
+        }
+        if reflow && !unsupported_layout.is_empty() {
+            value["unsupported_layout"] = serde_json::json!(unsupported_layout);
         }
         if let Some(config) = &qa_config {
             value["qa"] = serde_json::json!({
@@ -1867,7 +2032,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
             &info,
             &written,
             &qa_placements,
-            &selection,
+            &qa_mask,
             config,
             &search,
         ) {
@@ -1948,6 +2113,9 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         };
         if reflow && !reflow_skipped.is_empty() {
             value["reflow_skipped"] = serde_json::json!(reflow_skipped);
+        }
+        if reflow && !unsupported_layout.is_empty() {
+            value["unsupported_layout"] = serde_json::json!(unsupported_layout);
         }
         if let Some(outcome) = &qa_outcome {
             value["qa"] = outcome.report.clone();
@@ -2093,25 +2261,173 @@ fn is_cjk(ch: char) -> bool {
     )
 }
 
+/// Punctuation that may not start a line (CJK 禁则 / 行頭禁則): closing
+/// brackets, sentence marks and the small kana iteration/prolonged marks.
+const CJK_CLOSING: &[char] = &[
+    '，', '。', '、', '；', '：', '！', '？', '）', '》', '】', '」', '』', '〕', '〉', '〗', '〙',
+    '〛', '”', '’', '…', '‥', '·', '・', '～', 'ー', '々', '»',
+];
+/// Punctuation that may not end a line (行末禁則): opening brackets.
+const CJK_OPENING: &[char] = &[
+    '（', '《', '【', '「', '『', '〔', '〈', '〖', '〘', '〚', '«', '“', '‘',
+];
+/// Suffixes that may not be separated from a preceding number: 100%, 20C.
+const NUMBER_SUFFIX: &[char] = &['%', '％', '‰', '℃', '°'];
+
+fn is_cjk_closing(ch: char) -> bool {
+    CJK_CLOSING.contains(&ch)
+}
+
+fn is_cjk_opening(ch: char) -> bool {
+    CJK_OPENING.contains(&ch)
+}
+
+fn is_cjk_punctuation(ch: char) -> bool {
+    is_cjk_closing(ch) || is_cjk_opening(ch)
+}
+
+/// Why a line cannot be reflowed horizontally: vertical writing, an RTL run
+/// or a non-horizontal angle.  All three leave the source untouched.
+fn unsupported_layout_reason(
+    vertical: bool,
+    rtl: bool,
+    orientation: i32,
+) -> Option<&'static str> {
+    if vertical {
+        Some("vertical")
+    } else if rtl {
+        Some("rtl")
+    } else if orientation != 0 {
+        Some("rotated")
+    } else {
+        None
+    }
+}
+
+/// Flags lines that form a vertical CJK run: three or more consecutive
+/// single-glyph CJK lines set at the same x and stepping down the page.  Some
+/// PDFs set vertical writing without a vertical font mode, so the layout sees
+/// ordinary 0-degree lines; the geometry still makes the column obvious.
+fn vertical_cjk_lines(
+    layout: &torcular_layout::LayoutPage,
+    block: &torcular_layout::Block,
+) -> Vec<bool> {
+    let mut flags = vec![false; block.lines.len()];
+    let mut run_start = 0usize;
+    let mut run_len = 0usize;
+    let mut prev_x: Option<f64> = None;
+    for (index, line) in block.lines.iter().enumerate() {
+        let text = line_text(layout, line);
+        let text = text.trim();
+        let mut chars = text.chars();
+        let single = matches!((chars.next(), chars.next()), (Some(ch), None) if is_cjk(ch));
+        let x = line.bbox.left as f64 / 1_000_000.0;
+        if single && prev_x.map_or(true, |prev| (prev - x).abs() <= 2.0) {
+            if run_len == 0 {
+                run_start = index;
+            }
+            run_len += 1;
+            prev_x = Some(x);
+        } else if single {
+            run_start = index;
+            run_len = 1;
+            prev_x = Some(x);
+        } else {
+            if run_len >= 3 {
+                for flag in &mut flags[run_start..run_start + run_len] {
+                    *flag = true;
+                }
+            }
+            run_len = 0;
+            prev_x = None;
+        }
+    }
+    if run_len >= 3 {
+        for flag in &mut flags[run_start..run_start + run_len] {
+            *flag = true;
+        }
+    }
+    flags
+}
+
+fn is_number_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || ch == '.' || ch == ',')
+        && value.chars().any(|ch| ch.is_ascii_digit())
+}
+
+fn is_unit_token(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "%" | "‰"
+            | "℃"
+            | "°"
+            | "kg"
+            | "mg"
+            | "g"
+            | "km"
+            | "cm"
+            | "mm"
+            | "m"
+            | "ml"
+            | "l"
+            | "ms"
+            | "s"
+            | "h"
+            | "pt"
+            | "px"
+            | "em"
+            | "db"
+            | "kb"
+            | "mb"
+            | "gb"
+    )
+}
+
 fn wrap_text(font_data: Option<&[u8]>, text: &str, size: f32, max_width: f64) -> Vec<String> {
-    let mut tokens = Vec::new();
+    // Tokenise into atomic words, single CJK glyphs and single punctuation
+    // marks.  A number followed by a unit is merged so a line break never
+    // separates 100 from % or km.
+    let mut tokens: Vec<String> = Vec::new();
     let mut word = String::new();
     for ch in text.chars() {
         if ch.is_whitespace() {
             if !word.is_empty() {
                 tokens.push(std::mem::take(&mut word));
             }
-        } else if is_cjk(ch) {
+        } else if is_cjk(ch) || is_cjk_punctuation(ch) {
             if !word.is_empty() {
                 tokens.push(std::mem::take(&mut word));
             }
             tokens.push(ch.to_string());
+        } else if NUMBER_SUFFIX.contains(&ch)
+            && word.chars().last().is_some_and(|last| last.is_ascii_digit())
+        {
+            word.push(ch);
         } else {
             word.push(ch);
         }
     }
     if !word.is_empty() {
         tokens.push(word);
+    }
+    let mut merged: Vec<(String, bool)> = Vec::with_capacity(tokens.len());
+    let mut index = 0;
+    while index < tokens.len() {
+        if index + 1 < tokens.len()
+            && is_number_token(&tokens[index])
+            && is_unit_token(&tokens[index + 1])
+        {
+            let mut joined = std::mem::take(&mut tokens[index]);
+            joined.push_str(&tokens[index + 1]);
+            merged.push((joined, true));
+            index += 2;
+        } else {
+            merged.push((std::mem::take(&mut tokens[index]), false));
+            index += 1;
+        }
     }
 
     let width_of = |value: &str| {
@@ -2122,33 +2438,80 @@ fn wrap_text(font_data: Option<&[u8]>, text: &str, size: f32, max_width: f64) ->
 
     let mut lines = Vec::new();
     let mut current = String::new();
-    for token in tokens {
-        // A single word wider than the column (a long Latin run in a narrow
-        // box) is broken per character instead of overflowing the block.
-        let pieces: Vec<String> =
-            if max_width > 0.0 && token.chars().count() > 1 && width_of(&token) > max_width {
-                token.chars().map(|ch| ch.to_string()).collect()
-            } else {
-                vec![token]
-            };
+    for (token, atomic) in merged {
+        // A word wider than the column (a long Latin run in a narrow box) is
+        // broken per character instead of overflowing.  A number+unit token
+        // stays whole and lets the box grow or the size shrink instead.
+        let pieces: Vec<String> = if !atomic
+            && max_width > 0.0
+            && token.chars().count() > 1
+            && width_of(&token) > max_width
+        {
+            token.chars().map(|ch| ch.to_string()).collect()
+        } else {
+            vec![token]
+        };
         let split = pieces.len() > 1;
-        for (index, piece) in pieces.into_iter().enumerate() {
+        for (piece_index, piece) in pieces.into_iter().enumerate() {
+            let first_punct = piece.chars().next().is_some_and(is_cjk_punctuation);
+            let last_punct = current.chars().last().is_some_and(is_cjk_punctuation);
             let separator = if current.is_empty()
                 || piece.chars().next().is_some_and(is_cjk)
                 || current.chars().last().is_some_and(is_cjk)
-                || (split && index > 0)
+                || first_punct
+                || last_punct
+                || (split && piece_index > 0)
             {
                 ""
             } else {
                 " "
             };
             let candidate = format!("{current}{separator}{piece}");
-            if !current.is_empty() && width_of(&candidate) > max_width {
-                lines.push(std::mem::take(&mut current));
-                current = piece;
-            } else {
+            if current.is_empty() || width_of(&candidate) <= max_width + 1e-6 {
                 current = candidate;
+                continue;
             }
+            // 禁则: a closing mark may not start a line.  Push the previous
+            // glyph down with it when that glyph is CJK; otherwise hang the
+            // mark rather than orphan it.
+            if piece.chars().next().is_some_and(is_cjk_closing) {
+                let last = current.chars().last();
+                let mut head = current.clone();
+                if last.is_some() {
+                    head.pop();
+                }
+                if !head.is_empty()
+                    && last.is_some_and(|last| is_cjk(last) || is_cjk_punctuation(last))
+                {
+                    lines.push(head);
+                    current = format!("{}{piece}", last.unwrap());
+                    continue;
+                }
+                current.push_str(&separator);
+                current.push_str(&piece);
+                continue;
+            }
+            // 禁则: an opening bracket may not end a line.  Move it to the
+            // next line and start the new line with it.
+            if current.chars().last().is_some_and(is_cjk_opening) {
+                let mut head = current.clone();
+                let mut moved = String::new();
+                while let Some(last) = head.chars().last() {
+                    if is_cjk_opening(last) {
+                        moved.insert(0, last);
+                        head.pop();
+                    } else {
+                        break;
+                    }
+                }
+                if !head.is_empty() {
+                    lines.push(head);
+                    current = format!("{moved}{piece}");
+                    continue;
+                }
+            }
+            lines.push(std::mem::take(&mut current));
+            current = piece;
         }
     }
     if !current.is_empty() {
@@ -2257,6 +2620,79 @@ pub(crate) struct ReflowPlan {
     draw: Option<[f64; 4]>,
     /// Set when the block cannot be placed without leaving its box.
     skipped: Option<String>,
+    /// How far the em box was grown before any shrink was attempted.
+    growth: ReflowGrowth,
+    /// The grown box the placement may use: left, bottom, right, top.
+    bounds: [f64; 4],
+}
+
+/// Per-direction growth of a reflow block em box, in points.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ReflowGrowth {
+    pub left: f64,
+    pub right: f64,
+    pub down: f64,
+    pub up: f64,
+}
+
+impl ReflowGrowth {
+    fn is_zero(&self) -> bool {
+        self.left <= 1e-9 && self.right <= 1e-9 && self.down <= 1e-9 && self.up <= 1e-9
+    }
+}
+
+/// A box may grow by at most 20 percent per side before the size is shrunk.
+const REFLOW_GROWTH_CAP: f64 = 1.2;
+
+#[derive(Clone, Copy, PartialEq)]
+enum GrowDir {
+    Right,
+    Down,
+    Left,
+}
+
+fn rects_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] < b[2] - 1e-6
+        && b[0] < a[2] - 1e-6
+        && a[1] < b[3] - 1e-6
+        && b[1] < a[3] - 1e-6
+}
+
+/// Grows the box one step in the given direction, never past the limit, the
+/// growth cap or a preserved box.  Returns false when nothing could grow.
+fn grow_once(
+    bounds: &mut [f64; 4],
+    dir: GrowDir,
+    limit: [f64; 4],
+    max_width: f64,
+    max_height: f64,
+    obstacles: &[[f64; 4]],
+    step: f64,
+) -> bool {
+    let mut next = *bounds;
+    match dir {
+        GrowDir::Right => next[2] = (next[2] + step).min(limit[2]),
+        GrowDir::Down => next[1] = (next[1] - step).max(limit[1]),
+        GrowDir::Left => next[0] = (next[0] - step).max(limit[0]),
+    }
+    if next[2] - next[0] > max_width {
+        match dir {
+            GrowDir::Right => next[2] = next[0] + max_width,
+            GrowDir::Left => next[0] = next[2] - max_width,
+            GrowDir::Down => {}
+        }
+    }
+    if next[3] - next[1] > max_height {
+        next[1] = next[3] - max_height;
+    }
+    if next == *bounds {
+        return false;
+    }
+    if obstacles.iter().any(|obstacle| rects_overlap(next, *obstacle)) {
+        return false;
+    }
+    *bounds = next;
+    true
 }
 
 /// Lays the translated text out on the source line geometry.
@@ -2273,6 +2709,8 @@ fn plan_reflow(
     size_hint: f32,
     block: [f64; 4],
     page: [f64; 4],
+    growth_limit: [f64; 4],
+    obstacles: &[[f64; 4]],
     sources: &[ReflowLineInput],
 ) -> ReflowPlan {
     let width_of = |value: &str, size: f32| {
@@ -2294,44 +2732,114 @@ fn plan_reflow(
     bounds[1] = bounds[1].max(page[1]);
     bounds[2] = bounds[2].min(page[2]);
     bounds[3] = bounds[3].min(page[3]);
-    let available_width = (bounds[2] - bounds[0]).max(0.0);
-    let available_height = (bounds[3] - bounds[1]).max(0.0);
-
-    // Shrink until the widest line and the line stack both fit the box.
-    let mut size = size_hint.max(REFLOW_MIN_SIZE);
-    let lines;
-    loop {
-        let wrapped = wrap_text(font_data, target, size, available_width);
+    let available = |b: [f64; 4]| ((b[2] - b[0]).max(0.0), (b[3] - b[1]).max(0.0));
+    let fit = |b: [f64; 4], size: f32| -> Option<Vec<String>> {
+        let (width, height) = available(b);
+        let wrapped = wrap_text(font_data, target, size, width);
         if wrapped.is_empty() {
-            return ReflowPlan {
-                size,
-                lines: Vec::new(),
-                draw: None,
-                skipped: Some("no text to place".to_string()),
-            };
+            return None;
         }
         let widest = wrapped
             .iter()
             .map(|line| width_of(line, size))
             .fold(0.0_f64, f64::max);
         let tall = wrapped.len() as f64 * f64::from(size) * 1.2;
-        if widest <= available_width + 1e-6 && tall <= available_height + 1e-6 {
-            lines = wrapped;
-            break;
+        (widest <= width + 1e-6 && tall <= height + 1e-6).then_some(wrapped)
+    };
+
+    let mut size = size_hint.max(REFLOW_MIN_SIZE);
+    // Grow the em box before shrinking: right, then down, then left, each
+    // capped at 1.2x and bounded by the region/page and preserved boxes.
+    let original = bounds;
+    let base_width = (original[2] - original[0]).max(0.0);
+    let base_height = (original[3] - original[1]).max(0.0);
+    let max_width = if base_width > 1e-6 {
+        base_width * REFLOW_GROWTH_CAP
+    } else {
+        (growth_limit[2] - growth_limit[0]).max(0.0)
+    };
+    let max_height = if base_height > 1e-6 {
+        base_height * REFLOW_GROWTH_CAP
+    } else {
+        (growth_limit[3] - growth_limit[1]).max(0.0)
+    };
+    let mut lines = fit(bounds, size);
+    if lines.is_none() {
+        let step = (f64::from(size) * 0.5).max(1.0);
+        for dir in [GrowDir::Right, GrowDir::Down, GrowDir::Left] {
+            loop {
+                let before = bounds;
+                let grew = grow_once(
+                    &mut bounds,
+                    dir,
+                    growth_limit,
+                    max_width,
+                    max_height,
+                    obstacles,
+                    step,
+                );
+                if !grew || fit(bounds, size).is_some() {
+                    break;
+                }
+                if bounds == before {
+                    break;
+                }
+            }
+            if fit(bounds, size).is_some() {
+                break;
+            }
         }
-        if size <= REFLOW_MIN_SIZE {
-            return ReflowPlan {
-                size,
-                lines: Vec::new(),
-                draw: None,
-                skipped: Some(format!(
-                    "does not fit {:.1}x{:.1}pt at {:.1}pt",
-                    available_width, available_height, REFLOW_MIN_SIZE
-                )),
-            };
-        }
-        size = (size * 0.9).max(REFLOW_MIN_SIZE);
+        lines = fit(bounds, size);
     }
+    let growth = ReflowGrowth {
+        left: (original[0] - bounds[0]).max(0.0),
+        right: (bounds[2] - original[2]).max(0.0),
+        down: (original[1] - bounds[1]).max(0.0),
+        up: (bounds[3] - original[3]).max(0.0),
+    };
+
+    let lines = match lines {
+        Some(lines) => lines,
+        None => {
+            // Shrink until the widest line and the stack both fit the grown box.
+            loop {
+                let (available_width, available_height) = available(bounds);
+                let wrapped = wrap_text(font_data, target, size, available_width);
+                if wrapped.is_empty() {
+                    return ReflowPlan {
+                        size,
+                        lines: Vec::new(),
+                        draw: None,
+                        skipped: Some("no text to place".to_string()),
+                        growth,
+                        bounds,
+                    };
+                }
+                let widest = wrapped
+                    .iter()
+                    .map(|line| width_of(line, size))
+                    .fold(0.0_f64, f64::max);
+                let tall = wrapped.len() as f64 * f64::from(size) * 1.2;
+                if widest <= available_width + 1e-6 && tall <= available_height + 1e-6 {
+                    break wrapped;
+                }
+                if size <= REFLOW_MIN_SIZE {
+                    return ReflowPlan {
+                        size,
+                        lines: Vec::new(),
+                        draw: None,
+                        skipped: Some(format!(
+                            "does not fit {:.1}x{:.1}pt at {:.1}pt",
+                            available_width, available_height, REFLOW_MIN_SIZE
+                        )),
+                        growth,
+                        bounds,
+                    };
+                }
+                size = (size * 0.9).max(REFLOW_MIN_SIZE);
+            }
+        }
+    };
 
     let em_up = f64::from(size) * 0.95;
     let em_down = f64::from(size) * 0.25;
@@ -2381,6 +2889,8 @@ fn plan_reflow(
         lines: placed,
         draw,
         skipped: None,
+        growth,
+        bounds,
     }
 }
 
@@ -4425,7 +4935,7 @@ mod reflow_tests {
             source(100.0, 700.0, [100.0, 694.0, 145.0, 706.0], 12.0),
             source(100.0, 680.0, [100.0, 674.0, 145.0, 686.0], 12.0),
         ];
-        let plan = plan_reflow(None, "alpha beta", 12.0, block, page, &sources);
+        let plan = plan_reflow(None, "alpha beta", 12.0, block, page, block, &[], &sources);
         assert_eq!(plan.lines.len(), 2, "{}", plan.size);
         assert!((plan.lines[0].baseline - 700.0).abs() < 1e-6);
         assert!((plan.lines[1].baseline - 680.0).abs() < 1e-6);
@@ -4459,7 +4969,7 @@ mod reflow_tests {
                 source(x, baseline, [l, b, r, t], 12.0)
             })
             .collect();
-        let plan = plan_reflow(None, "curve text here", 12.0, block, page, &sources);
+        let plan = plan_reflow(None, "curve text here", 12.0, block, page, block, &[], &sources);
         for line in &plan.lines {
             assert!(line.baseline > 0.0, "negative y: {}", line.baseline);
         }
@@ -4471,7 +4981,7 @@ mod reflow_tests {
         let block = [100.0, 0.0, 300.0, 40.0];
         let page = [0.0, 0.0, 612.0, 792.0];
         let sources = vec![source(100.0, 2.0, [100.0, -4.0, 200.0, 8.0], 12.0)];
-        let plan = plan_reflow(None, "bottom", 12.0, block, page, &sources);
+        let plan = plan_reflow(None, "bottom", 12.0, block, page, block, &[], &sources);
         let draw = plan.draw.expect("draw box");
         assert!(draw[1] >= 0.0, "draw box reaches the page bottom: {draw:?}");
         assert!(plan.lines[0].baseline > 0.0);
@@ -4492,6 +5002,8 @@ mod reflow_tests {
             12.0,
             block,
             page,
+            block,
+            &[],
             &sources,
         );
         assert!(plan.lines.len() > sources.len(), "{}", plan.lines.len());
@@ -4512,9 +5024,126 @@ mod reflow_tests {
         let block = [100.0, 100.0, 104.0, 110.0];
         let page = [0.0, 0.0, 612.0, 792.0];
         let sources = vec![source(100.0, 103.0, [100.0, 100.0, 104.0, 106.0], 20.0)];
-        let plan = plan_reflow(None, "a very long translation", 20.0, block, page, &sources);
+        let plan = plan_reflow(None, "a very long translation", 20.0, block, page, block, &[], &sources);
         assert!(plan.skipped.is_some(), "narrow block must not be drawn");
         assert!(plan.draw.is_none());
         assert!(plan.lines.is_empty());
+    }
+
+    #[test]
+    fn cjk_lines_never_start_with_a_closing_mark() {
+        // A long ASCII-free run so the wrapping boundary lands on many
+        // different glyphs, including the punctuation.
+        let text = "我们正在测试中文段落的自动换行，这一句里有很多逗号，也有很多句号。还要测试括号（包括全角括号）以及引号「测试」是否会在行首出现。";
+        let lines = wrap_text(None, text, 10.0, 90.0);
+        assert!(lines.len() > 1, "{lines:?}");
+        for line in &lines {
+            let first = line.chars().next().expect("non-empty line");
+            let last = line.chars().last().expect("non-empty line");
+            assert!(!is_cjk_closing(first), "line starts with {first:?}: {line}");
+            assert!(!is_cjk_opening(last), "line ends with {last:?}: {line}");
+        }
+    }
+
+
+    #[test]
+    fn a_closing_mark_is_never_orphaned_on_a_line() {
+        // Width 15 fits one 10 pt glyph: the naive greedy break would put the
+        // comma on its own line.
+        let lines = wrap_text(None, "一二三，四", 10.0, 15.0);
+        for line in &lines {
+            let first = line.chars().next().expect("non-empty line");
+            assert!(!is_cjk_closing(first), "orphaned mark: {lines:?}");
+        }
+        assert!(lines.iter().any(|line| line.contains('，')), "{lines:?}");
+    }
+
+    #[test]
+    fn a_committed_opening_mark_is_moved_down() {
+        let lines = wrap_text(None, "一（二", 10.0, 15.0);
+        for line in &lines {
+            assert!(
+                !line.chars().last().is_some_and(is_cjk_opening),
+                "opening mark left at line end: {lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_opening_bracket_is_moved_to_the_next_line() {
+        let lines = wrap_text(None, "一二三四五（六七）", 10.0, 60.0);
+        for line in &lines {
+            assert!(
+                !line.chars().last().is_some_and(is_cjk_opening),
+                "line ends with an opening bracket: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_number_stays_with_its_unit() {
+        let lines = wrap_text(None, "宽度 100mm 高度 20%", 10.0, 80.0);
+        for line in &lines {
+            let first = line.chars().next().expect("non-empty line");
+            assert!(
+                !first.is_ascii_alphabetic() || line.starts_with("100") || line.starts_with("20"),
+                "unit orphaned at line start: {line}"
+            );
+            assert!(!line.ends_with("100"), "number orphaned at line end: {line}");
+        }
+    }
+
+    #[test]
+    fn growth_is_tried_before_shrinking() {
+        // The block is too small for the text at 12 pt, but the page has room
+        // on the right; the size must stay 12 pt and the box grows.
+        let block = [100.0, 600.0, 150.0, 626.0];
+        let page = [0.0, 0.0, 612.0, 792.0];
+        let sources = vec![source(100.0, 610.0, [100.0, 596.0, 150.0, 626.0], 12.0)];
+        let plan = plan_reflow(
+            None,
+            "alpha beta gamma",
+            12.0,
+            block,
+            page,
+            page,
+            &[],
+            &sources,
+        );
+        assert_eq!(plan.size, 12.0, "{:?}", plan.skipped);
+        assert!(plan.growth.right > 0.0, "growth {:?}", plan.growth);
+        assert!(plan.bounds[2] <= page[2] + 1e-6);
+    }
+
+    #[test]
+    fn growth_stops_at_a_preserved_box() {
+        let block = [100.0, 600.0, 150.0, 620.0];
+        let page = [0.0, 0.0, 612.0, 792.0];
+        let sources = vec![source(100.0, 610.0, [100.0, 596.0, 150.0, 620.0], 12.0)];
+        let obstacle = [160.0, 590.0, 300.0, 640.0];
+        let plan = plan_reflow(
+            None,
+            "alpha beta gamma delta epsilon",
+            12.0,
+            block,
+            page,
+            page,
+            &[obstacle],
+            &sources,
+        );
+        let draw = plan.draw.expect("draw box");
+        assert!(
+            !rects_overlap(draw, obstacle),
+            "draw {draw:?} overlaps preserved {obstacle:?}"
+        );
+    }
+
+    #[test]
+    fn vertical_rtl_and_rotated_lines_are_unsupported() {
+        assert_eq!(unsupported_layout_reason(true, false, 0), Some("vertical"));
+        assert_eq!(unsupported_layout_reason(false, true, 0), Some("rtl"));
+        assert_eq!(unsupported_layout_reason(false, false, 90), Some("rotated"));
+        assert_eq!(unsupported_layout_reason(false, false, 180), Some("rotated"));
+        assert_eq!(unsupported_layout_reason(false, false, 0), None);
     }
 }

@@ -44,6 +44,10 @@ pub struct PlacementInput {
     pub bbox: Rect,
     pub draw: Option<Rect>,
     pub region: Option<Rect>,
+    /// Area a grown reflow box legitimately claims beyond the source box.
+    /// Added to the mask and the allowed region so growth is not reported as
+    /// a paint outside the source.
+    pub allow: Option<Rect>,
     /// True for the default one-line-per-placement path; false for reflow
     /// blocks, whose source box is a sparse union of many lines and cannot be
     /// compared with a single drawn box by IoU.
@@ -261,6 +265,9 @@ pub fn analyze_page(
     }
     for placement in input.placements {
         mask.add(placement.bbox, &input.viewport, input.mask_pad_pt);
+        if let Some(allow) = placement.allow {
+            mask.add(allow, &input.viewport, 0.0);
+        }
         if let Some(draw) = placement.draw {
             mask.add(draw, &input.viewport, input.mask_pad_pt);
         }
@@ -275,6 +282,9 @@ pub fn analyze_page(
     }
     for placement in input.placements {
         allowed.add(placement.bbox, &input.viewport, 0.0);
+        if let Some(allow) = placement.allow {
+            allowed.add(allow, &input.viewport, 0.0);
+        }
     }
 
     let mut outside_diff_pixels = 0u64;
@@ -680,6 +690,7 @@ mod tests {
             bbox: Rect::new(1_000_000, 1_000_000, 3_000_000, 3_000_000),
             draw: Some(Rect::new(1_000_000, 1_000_000, 3_000_000, 3_000_000)),
             region: None,
+            allow: None,
             line_level: true,
         };
         let input = PageInput {
