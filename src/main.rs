@@ -50,8 +50,9 @@ Usage:
                      [--qa] [--qa-strict] [--qa-tolerance F] [--qa-dpi D]
                                         translation (M4)
                      --shaped-measure  measure wrapped lines with rustybuzz
-                     shaped advances instead of per-character ones (opt-in
-                     preview; the output still paints unshaped Type0 text)
+                     shaped advances instead of per-character ones, and paint
+                     the same kern as TJ adjustments on plain one-to-one runs
+                     (opt-in; ligatures and joined scripts stay unshaped)
                      --qa renders source and output at one dpi and reports the
                      pixel diff outside the translated boxes plus per-placement IoU
   torcular translate-dual <in> <out> --font FONT.ttf [--seed N]
@@ -1921,10 +1922,11 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         },
         None => None,
     };
-    // --shaped-measure is a measurement preview, not a default: the writer
-    // still paints unshaped Type0/Identity-H advances, so a kerned run can
-    // paint wider than it measured (T-TYPE-1b2).  Off keeps the per-character
-    // widths of the 29a526e binary byte-for-byte.
+    // --shaped-measure shapes the measurement and, when the run is a plain
+    // one-to-one mapping, carries the same kern into the painted TJ array so
+    // ink width matches the measurement.  Ligatures and joined scripts still
+    // paint unshaped (T-TYPE-1b2).  Off keeps the per-character widths and the
+    // plain Tj bytes of the 29a526e binary.
     let measure = if args.iter().any(|arg| arg == "--shaped-measure") {
         Measure::ON
     } else {
@@ -2385,6 +2387,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                         size: plan.size,
                         text: line.text.clone(),
                         cover: if index == 0 { cover } else { None },
+                        shaped: shaped_measure,
                     });
                 }
                 // The translated unit is the block, but the strip unit is the
@@ -2616,6 +2619,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                             y: line.baseline as f32 / 1_000_000.0,
                             size: size.max(5.0),
                             text: target.to_string(),
+                            shaped: shaped_measure,
                             cover: if surgical || args.iter().any(|arg| arg == "--bilingual") {
                                 None
                             } else {
@@ -3984,6 +3988,7 @@ fn overlay_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         size,
         text: text.to_string(),
         cover: None,
+        shaped: false,
     }];
     let result = if let Some(font_path) = flag_value(args, "--font") {
         match std::fs::read(font_path) {
