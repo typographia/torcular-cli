@@ -800,13 +800,30 @@ fn run_page_or_xfa(
     label: &str,
     bind_datasets: bool,
 ) -> Result<(), torcular_content::InterpretError> {
-    match torcular_content::paint_xfa_page_with_datasets(
+    run_page_or_xfa_with_options(interpreter, document, page, search, label, bind_datasets, false)
+}
+
+/// Like [run_page_or_xfa], with control over the pageArea's own draw/field
+/// children.  Only the layout/text commands pass `true`; the renderer keeps
+/// its page-1 output until multi-page rendering lands.
+#[allow(clippy::too_many_arguments)]
+fn run_page_or_xfa_with_options(
+    interpreter: &mut torcular_content::Interpreter,
+    document: &torcular_syntax::Document,
+    page: &torcular_content::PageInfo,
+    search: &torcular_content::FontSearch,
+    label: &str,
+    bind_datasets: bool,
+    include_page_area_furniture: bool,
+) -> Result<(), torcular_content::InterpretError> {
+    match torcular_content::paint_xfa_page_with_options(
         interpreter,
         document,
         page.object_id,
         page.index,
         search,
         bind_datasets,
+        include_page_area_furniture,
     ) {
         torcular_content::XfaPaintOutcome::Painted { warnings } => {
             for warning in warnings {
@@ -820,6 +837,38 @@ fn run_page_or_xfa(
         }
         torcular_content::XfaPaintOutcome::NotXfa => interpreter.run_page(document, page.object_id),
     }
+}
+
+/// Maps a virtual XFA page number onto the single PDF page that carries the
+/// template.
+///
+/// A dynamic XFA document has one placeholder PDF page but the page set may
+/// resolve to several logical pages.  When `requested` is one of those
+/// logical pages, return the placeholder page with its `index` set to the
+/// requested number, so the layout/painter code (which reads `page.index`
+/// as the XFA page) lays out that page without a second page tree.
+fn xfa_virtual_page(
+    document: &torcular_syntax::Document,
+    info: &torcular_content::DocumentInfo,
+    requested: u32,
+) -> Option<torcular_content::PageInfo> {
+    if info.pages.len() != 1 {
+        return None;
+    }
+    let page = info.pages.first()?;
+    if !torcular_content::page_is_xfa_fallback(document, page.object_id) {
+        return None;
+    }
+    let form = torcular_xfa::XfaForm::from_document(document)
+        .ok()
+        .flatten()?;
+    let count = torcular_xfa::layout::page_count(&form).ok()?;
+    if requested == 0 || requested > count {
+        return None;
+    }
+    let mut page = page.clone();
+    page.index = requested;
+    Some(page)
 }
 
 fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -4085,7 +4134,15 @@ fn layout_regions_page(
         }
     };
     interpreter.set_annotation_visibility(visibility);
-    if let Err(err) = run_page_or_xfa(&mut interpreter, document, page, &search, path, true) {
+    if let Err(err) = run_page_or_xfa_with_options(
+        &mut interpreter,
+        document,
+        page,
+        &search,
+        path,
+        true,
+        true,
+    ) {
         eprintln!("torcular layout regions: {path}: {err}");
         return ExitCode::from(1);
     }
@@ -4205,21 +4262,28 @@ fn layout_dump(
             return ExitCode::from(1);
         }
     };
-    let Some(page) = info.pages.iter().find(|page| page.index == page_number) else {
-        // A recovered document with no usable page tree has no comparable
-        // geometry; emit an empty layout like pdfium's empty text page
-        // instead of refusing (pdfium-dump exits 0 with no glyphs).
-        if info.pages.is_empty() {
-            println!("{{ \"glyphs\": [] }}");
-            return ExitCode::SUCCESS;
-        }
-        eprintln!(
-            "torcular layout dump: {path}: page {page_number} not found (1..={})",
-            info.pages.len()
-        );
-        return ExitCode::from(1);
+    let page = match info.pages.iter().find(|page| page.index == page_number) {
+        Some(page) => page.clone(),
+        None => match xfa_virtual_page(&document, &info, page_number) {
+            Some(page) => page,
+            None => {
+                // A recovered document with no usable page tree has no
+                // comparable geometry; emit an empty layout like pdfium's
+                // empty text page instead of refusing (pdfium-dump exits 0
+                // with no glyphs).
+                if info.pages.is_empty() {
+                    println!("{{ \"glyphs\": [] }}");
+                    return ExitCode::SUCCESS;
+                }
+                eprintln!(
+                    "torcular layout dump: {path}: page {page_number} not found (1..={})",
+                    info.pages.len()
+                );
+                return ExitCode::from(1);
+            }
+        },
     };
-    layout_dump_page(path, page, &document, args, mode)
+    layout_dump_page(path, &page, &document, args, mode)
 }
 
 fn layout_dump_page(
@@ -4240,7 +4304,15 @@ fn layout_dump_page(
         page.page_box.clone(),
         &search,
     );
-    if let Err(err) = run_page_or_xfa(&mut interpreter, document, page, &search, path, true) {
+    if let Err(err) = run_page_or_xfa_with_options(
+        &mut interpreter,
+        document,
+        page,
+        &search,
+        path,
+        true,
+        true,
+    ) {
         eprintln!("torcular layout dump: {path}: {err}");
         return ExitCode::from(1);
     }
@@ -4370,7 +4442,7 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
         }
     };
     drop(file);
-    let info = match torcular_content::document_info(&document) {
+    let mut info = match torcular_content::document_info(&document) {
         Ok(info) => info,
         Err(err) => {
             eprintln!("torcular text: {path}: page tree: {err}");
@@ -4379,11 +4451,18 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
     };
     if let Some(number) = page_number {
         if !info.pages.iter().any(|page| page.index == number) {
-            eprintln!(
-                "torcular text: {path}: page {number} not found (1..={})",
-                info.pages.len()
-            );
-            return ExitCode::from(1);
+            // A multi-page XFA template has one PDF page; map the requested
+            // XFA page onto it so the template page is extracted.
+            match xfa_virtual_page(&document, &info, number) {
+                Some(page) => info.pages = vec![page],
+                None => {
+                    eprintln!(
+                        "torcular text: {path}: page {number} not found (1..={})",
+                        info.pages.len()
+                    );
+                    return ExitCode::from(1);
+                }
+            }
         }
     }
     emit_text_pages(
@@ -4456,7 +4535,15 @@ fn emit_text_pages(
         interpreter.set_duplicate_flags(false);
         interpreter.set_line_text(false);
         interpreter.set_paint_glyphs(false);
-        if let Err(err) = run_page_or_xfa(&mut interpreter, document, page, &search, "text", true) {
+        if let Err(err) = run_page_or_xfa_with_options(
+            &mut interpreter,
+            document,
+            page,
+            &search,
+            "text",
+            true,
+            true,
+        ) {
             eprintln!("warning: page {}: {err}", page.index);
             continue;
         }
@@ -4689,7 +4776,15 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
         interpreter.set_duplicate_flags(false);
         interpreter.set_line_text(false);
         interpreter.set_paint_glyphs(false);
-        if let Err(err) = run_page_or_xfa(&mut interpreter, &document, page, &search, "search", true) {
+        if let Err(err) = run_page_or_xfa_with_options(
+                &mut interpreter,
+                &document,
+                page,
+                &search,
+                "search",
+                true,
+                true,
+            ) {
             eprintln!("warning: page {}: {err}", page.index);
             continue;
         }
