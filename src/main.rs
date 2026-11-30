@@ -520,7 +520,15 @@ fn render_page(path: &str, page_number: u32, dpi: f32, output: &str, args: &[Str
     // the page, its content stream, resources and annotation appearances.
     if !force_eager(args) {
         if let Some((document, page, _pages)) = lazy_page(path, page_number, password(args)) {
-            return render_page_document(path, dpi, output, &document, &page, args);
+            return render_page_document(
+                path,
+                dpi,
+                output,
+                &document,
+                &page,
+                args,
+                XfaRenderOptions::for_page(false),
+            );
         }
     }
 
@@ -548,13 +556,58 @@ fn render_page(path: &str, page_number: u32, dpi: f32, output: &str, args: &[Str
         }
     };
     let Some(page) = info.pages.iter().find(|page| page.index == page_number) else {
-        eprintln!(
-            "torcular render: {path}: page {page_number} not found (1..={})",
-            info.pages.len()
+        // A dynamic XFA document resolves to several logical pages while its
+        // PDF page tree still has the one placeholder page.  Render those
+        // later logical pages through the placeholder without touching the
+        // page tree; page 1 keeps the pre-multi-page output.
+        let Some(page) = xfa_virtual_page(&document, &info, page_number) else {
+            let last = xfa_page_count(&document, &info)
+                .unwrap_or(info.pages.len() as u32)
+                .max(1);
+            eprintln!("torcular render: {path}: page {page_number} not found (1..={last})");
+            return ExitCode::from(1);
+        };
+        return render_page_document(
+            path,
+            dpi,
+            output,
+            &document,
+            &page,
+            args,
+            XfaRenderOptions::for_page(true),
         );
-        return ExitCode::from(1);
     };
-    render_page_document(path, dpi, output, &document, page, args)
+    render_page_document(
+        path,
+        dpi,
+        output,
+        &document,
+        page,
+        args,
+        XfaRenderOptions::for_page(false),
+    )
+}
+
+/// Furniture and annotation policy for one rendered page.
+///
+/// Page 1 of a dynamic XFA document keeps slice 1's output: the body flow
+/// only, no pageArea furniture.  A virtual page N>1 paints the selected
+/// pageArea's own draw/field children (that is all a later page has), and the
+/// placeholder page's annotations run once on page 1 instead of repeating on
+/// every logical page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct XfaRenderOptions {
+    include_page_area_furniture: bool,
+    paint_annotations: bool,
+}
+
+impl XfaRenderOptions {
+    fn for_page(virtual_page: bool) -> Self {
+        Self {
+            include_page_area_furniture: virtual_page,
+            paint_annotations: !virtual_page,
+        }
+    }
 }
 
 fn render_page_document(
@@ -564,6 +617,7 @@ fn render_page_document(
     document: &torcular_syntax::Document,
     page: &torcular_content::PageInfo,
     args: &[String],
+    xfa: XfaRenderOptions,
 ) -> ExitCode {
     let search = font_search(args);
     let mut interpreter = torcular_content::Interpreter::for_page_with_search(
@@ -582,12 +636,24 @@ fn render_page_document(
         }
     };
     interpreter.set_annotation_visibility(visibility);
-    if let Err(err) = run_page_or_xfa(&mut interpreter, document, page, &search, path, true) {
+    if let Err(err) = run_page_or_xfa_with_options(
+        &mut interpreter,
+        document,
+        page,
+        &search,
+        path,
+        true,
+        xfa.include_page_area_furniture,
+    ) {
         eprintln!("torcular render: {path}: {err}");
         return ExitCode::from(1);
     }
-    if let Err(err) = interpreter.run_annotations(document, page.object_id, &search) {
-        eprintln!("warning: annotation appearances: {err}");
+    // A virtual XFA page borrows the placeholder page's object and has no
+    // annotations of its own; the placeholder's run once on page 1.
+    if xfa.paint_annotations {
+        if let Err(err) = interpreter.run_annotations(document, page.object_id, &search) {
+            eprintln!("warning: annotation appearances: {err}");
+        }
     }
     for diagnostic in interpreter.diagnostics() {
         eprintln!("warning: {diagnostic}");
@@ -804,8 +870,8 @@ fn run_page_or_xfa(
 }
 
 /// Like [run_page_or_xfa], with control over the pageArea's own draw/field
-/// children.  Only the layout/text commands pass `true`; the renderer keeps
-/// its page-1 output until multi-page rendering lands.
+/// children.  The layout/text commands pass `true`; the renderer passes it
+/// only for a virtual XFA page N>1, so page 1 keeps its existing output.
 #[allow(clippy::too_many_arguments)]
 fn run_page_or_xfa_with_options(
     interpreter: &mut torcular_content::Interpreter,
@@ -852,6 +918,22 @@ fn xfa_virtual_page(
     info: &torcular_content::DocumentInfo,
     requested: u32,
 ) -> Option<torcular_content::PageInfo> {
+    let count = xfa_page_count(document, info)?;
+    if requested == 0 || requested > count {
+        return None;
+    }
+    let mut page = info.pages.first()?.clone();
+    page.index = requested;
+    Some(page)
+}
+
+/// Logical page count of the XFA template, or `None` when the document is not
+/// a single-placeholder-page dynamic XFA.  This is template state, not
+/// `Document::get_pages()`.
+fn xfa_page_count(
+    document: &torcular_syntax::Document,
+    info: &torcular_content::DocumentInfo,
+) -> Option<u32> {
     if info.pages.len() != 1 {
         return None;
     }
@@ -862,13 +944,7 @@ fn xfa_virtual_page(
     let form = torcular_xfa::XfaForm::from_document(document)
         .ok()
         .flatten()?;
-    let count = torcular_xfa::layout::page_count(&form).ok()?;
-    if requested == 0 || requested > count {
-        return None;
-    }
-    let mut page = page.clone();
-    page.index = requested;
-    Some(page)
+    torcular_xfa::layout::page_count(&form).ok()
 }
 
 fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -6667,5 +6743,149 @@ mod map_tests {
             .unwrap();
         xfa.truncate(2);
         assert!(plan_xfa_datasets(&mut document, &map, &mut []).is_none());
+    }
+}
+
+#[cfg(test)]
+mod xfa_render_tests {
+    use super::*;
+    use torcular_syntax::lopdf::{dictionary, Document, Object, Stream};
+
+    const FALLBACK: &[u8] = b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET";
+
+    fn page_area(name: &str, position: Option<&str>, text: &str) -> String {
+        let position = position
+            .map(|value| format!(" pagePosition=\"{value}\""))
+            .unwrap_or_default();
+        format!(
+            r#"<pageArea name="{name}"{position}>
+                 <medium short="612pt" long="792pt"/>
+                 <contentArea x="0.25in" y="0.25in" w="576pt" h="756pt"/>
+                 <draw name="{name}Draw" x="10pt" y="20pt">
+                   <value><text>{text}</text></value>
+                   <font size="12pt"/>
+                 </draw>
+               </pageArea>"#
+        )
+    }
+
+    /// The PagePosition corpus sample: five areas and four breakBefore
+    /// siblings, so the template resolves to five logical pages.
+    fn template() -> String {
+        let areas = [
+            page_area("OnlyArea", Some("only"), "Only"),
+            page_area("AnyArea", None, "Any"),
+            page_area("RestArea", Some("rest"), "Rest"),
+            page_area("LastArea", Some("last"), "Last"),
+            page_area("FirstArea", Some("first"), "First"),
+        ]
+        .join("");
+        let breaks = r#"<subform w="576pt" h="756pt"><breakBefore targetType="pageArea" startNew="1"/></subform>"#
+            .repeat(4);
+        format!(
+            r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+              <subform name="form1" layout="tb">
+                <pageSet>{areas}</pageSet>
+                <subform w="576pt" h="756pt">
+                  <draw name="BodyDraw" x="10pt" y="40pt">
+                    <value><text>Body</text></value>
+                    <font size="12pt"/>
+                  </draw>
+                </subform>
+                {breaks}
+              </subform>
+            </template>"#
+        )
+    }
+
+    fn document(pages: u32, xfa: bool) -> torcular_syntax::Document {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let mut kids = Vec::new();
+        for _ in 0..pages {
+            let content_id = document.add_object(Stream::new(dictionary! {}, FALLBACK.to_vec()));
+            let page_id = document.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Contents" => Object::Reference(content_id),
+                "Resources" => dictionary! {},
+            });
+            kids.push(Object::Reference(page_id));
+        }
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => kids,
+                "Count" => Object::Integer(pages as i64),
+            }),
+        );
+        let mut catalog = dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        };
+        if xfa {
+            let acroform_id = document.add_object(dictionary! {
+                "Fields" => Vec::<Object>::new(),
+                "XFA" => Object::Array(vec![
+                    Object::string_literal(b"template".to_vec()),
+                    Object::Stream(Stream::new(dictionary! {}, template().into_bytes())),
+                ]),
+            });
+            catalog.set("AcroForm", Object::Reference(acroform_id));
+            catalog.set("NeedsRendering", true);
+        }
+        let catalog_id = document.add_object(catalog);
+        document.trailer.set("Root", catalog_id);
+        document
+    }
+
+    #[test]
+    fn xfa_virtual_pages_follow_the_page_set() {
+        let document = document(1, true);
+        let info = torcular_content::document_info(&document).unwrap();
+        assert_eq!(info.pages.len(), 1);
+        let placeholder = &info.pages[0];
+        assert_eq!(xfa_page_count(&document, &info), Some(5));
+        for number in 1..=5u32 {
+            let page = xfa_virtual_page(&document, &info, number).expect("virtual page");
+            assert_eq!(page.index, number);
+            assert_eq!(page.object_id, placeholder.object_id);
+            assert_eq!(page.page_box, placeholder.page_box);
+        }
+        // 0 and below, and past the page set, have no placeholder to borrow.
+        assert!(xfa_virtual_page(&document, &info, 0).is_none());
+        assert!(xfa_virtual_page(&document, &info, 6).is_none());
+    }
+
+    #[test]
+    fn virtual_pages_need_an_xfa_fallback_shell() {
+        let plain = document(1, false);
+        let info = torcular_content::document_info(&plain).unwrap();
+        assert_eq!(xfa_page_count(&plain, &info), None);
+        assert!(xfa_virtual_page(&plain, &info, 2).is_none());
+
+        let multi = document(2, false);
+        let info = torcular_content::document_info(&multi).unwrap();
+        assert!(xfa_virtual_page(&multi, &info, 3).is_none());
+    }
+
+    #[test]
+    fn page_one_render_options_keep_furniture_off() {
+        assert_eq!(
+            XfaRenderOptions::for_page(false),
+            XfaRenderOptions {
+                include_page_area_furniture: false,
+                paint_annotations: true,
+            }
+        );
+        assert_eq!(
+            XfaRenderOptions::for_page(true),
+            XfaRenderOptions {
+                include_page_area_furniture: true,
+                paint_annotations: false,
+            }
+        );
     }
 }
