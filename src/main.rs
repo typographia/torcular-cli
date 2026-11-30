@@ -9,14 +9,14 @@ torcular — a pure-Rust PDF engine
 Usage:
   torcular info <file>                 show the header, size and page count (M0)
   torcular layout dump <file> [page]    dump the layout IR as JSON (M1)
-                     [--font-dir DIR] [--eager] [--items]
+                     [--font-dir DIR] [--eager] [--items] [--xfa-wrap-fixed]
   torcular layout items <file> [page]   item-level layout for translation/OCR fusion
                      (schema torcular.layout-items.v1)
   torcular layout regions <file> [page] text lines plus preserved graphic regions
                      (schema torcular.layout-regions.v1)
   torcular text <file> [page]           extract line text (M1)
                      [--json | --map [--blocks] | --chunks] [--font-dir DIR] [--pages N[-M],...]
-                     [--order pdfium|structure|pdfcraft] [--eager]
+                     [--order pdfium|structure|pdfcraft] [--eager] [--xfa-wrap-fixed]
   torcular search <file> <query>        find text lines (M1)
                      [--json] [--font-dir DIR] [--pages N[-M],...]
                      [--order pdfium|structure|pdfcraft]
@@ -37,10 +37,11 @@ Usage:
   torcular xfa <file>                   read static XFA packets and data
                      [--json] [--packet NAME]
   torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
-                     [--font-dir DIR] [--eager] [--fast-png]
+                     [--font-dir DIR] [--eager] [--fast-png] [--xfa-wrap-fixed]
                      [--type-map FILE]   write a content-kind map (text/image/vector/tiling/shading)
                      [--annotations screen|print|all]  annotation /F visibility mode
   torcular write <in> <out>             write a PDF (M3)
+                     [--xfa-pages [--keep-xfa] [--xfa-wrap-fixed]]
   torcular overlay <in> <out> --text T [--page N --x X --y Y --size S --font FONT.ttf]
                                         append a text overlay (M3/M4)
   torcular translate <in> <out> --map MAP.json [--font FONT.ttf]
@@ -246,7 +247,7 @@ fn main() -> ExitCode {
             }
             _ => {
                 eprintln!(
-                    "usage: torcular write <in> <out> [--full] [--xfa-pages [--keep-xfa]] [--font-dir DIR]"
+                    "usage: torcular write <in> <out> [--full] [--xfa-pages [--keep-xfa] [--xfa-wrap-fixed]] [--font-dir DIR]"
                 );
                 ExitCode::from(2)
             }
@@ -520,6 +521,7 @@ fn print_info(
 }
 
 fn render_page(path: &str, page_number: u32, dpi: f32, output: &str, args: &[String]) -> ExitCode {
+    let wrap_fixed = args.iter().any(|arg| arg == "--xfa-wrap-fixed");
     // One page means the on-demand closure is exactly what a render needs:
     // the page, its content stream, resources and annotation appearances.
     if !force_eager(args) {
@@ -531,7 +533,7 @@ fn render_page(path: &str, page_number: u32, dpi: f32, output: &str, args: &[Str
                 &document,
                 &page,
                 args,
-                XfaRenderOptions::for_page(false),
+                XfaRenderOptions::for_page(false, wrap_fixed),
             );
         }
     }
@@ -578,7 +580,7 @@ fn render_page(path: &str, page_number: u32, dpi: f32, output: &str, args: &[Str
             &document,
             &page,
             args,
-            XfaRenderOptions::for_page(true),
+            XfaRenderOptions::for_page(true, wrap_fixed),
         );
     };
     render_page_document(
@@ -588,7 +590,7 @@ fn render_page(path: &str, page_number: u32, dpi: f32, output: &str, args: &[Str
         &document,
         page,
         args,
-        XfaRenderOptions::for_page(false),
+        XfaRenderOptions::for_page(false, wrap_fixed),
     )
 }
 
@@ -603,13 +605,15 @@ fn render_page(path: &str, page_number: u32, dpi: f32, output: &str, args: &[Str
 struct XfaRenderOptions {
     include_page_area_furniture: bool,
     paint_annotations: bool,
+    wrap_fixed: bool,
 }
 
 impl XfaRenderOptions {
-    fn for_page(virtual_page: bool) -> Self {
+    fn for_page(virtual_page: bool, wrap_fixed: bool) -> Self {
         Self {
             include_page_area_furniture: virtual_page,
             paint_annotations: !virtual_page,
+            wrap_fixed,
         }
     }
 }
@@ -648,6 +652,7 @@ fn render_page_document(
         path,
         true,
         xfa.include_page_area_furniture,
+        xfa.wrap_fixed,
     ) {
         eprintln!("torcular render: {path}: {err}");
         return ExitCode::from(1);
@@ -870,7 +875,16 @@ fn run_page_or_xfa(
     label: &str,
     bind_datasets: bool,
 ) -> Result<(), torcular_content::InterpretError> {
-    run_page_or_xfa_with_options(interpreter, document, page, search, label, bind_datasets, false)
+    run_page_or_xfa_with_options(
+        interpreter,
+        document,
+        page,
+        search,
+        label,
+        bind_datasets,
+        false,
+        false,
+    )
 }
 
 /// Like [run_page_or_xfa], with control over the pageArea's own draw/field
@@ -885,6 +899,7 @@ fn run_page_or_xfa_with_options(
     label: &str,
     bind_datasets: bool,
     include_page_area_furniture: bool,
+    wrap_fixed: bool,
 ) -> Result<(), torcular_content::InterpretError> {
     match torcular_content::paint_xfa_page_with_options(
         interpreter,
@@ -894,6 +909,7 @@ fn run_page_or_xfa_with_options(
         search,
         bind_datasets,
         include_page_area_furniture,
+        wrap_fixed,
     ) {
         torcular_content::XfaPaintOutcome::Painted { warnings } => {
             for warning in warnings {
@@ -4177,7 +4193,12 @@ fn write_pdf(
     };
     if xfa_pages {
         let search = font_search(args);
-        let options = torcular_write::xfa_pages::XfaWriteOptions { mode, keep_xfa };
+        let wrap_fixed = args.iter().any(|arg| arg == "--xfa-wrap-fixed");
+        let options = torcular_write::xfa_pages::XfaWriteOptions {
+            mode,
+            keep_xfa,
+            wrap_fixed,
+        };
         let (written, report) =
             match torcular_write::xfa_pages::write_xfa_pages(&file, &search, options) {
                 Ok(result) => result,
@@ -4256,6 +4277,7 @@ fn layout_regions_page(
         path,
         true,
         true,
+        args.iter().any(|arg| arg == "--xfa-wrap-fixed"),
     ) {
         eprintln!("torcular layout regions: {path}: {err}");
         return ExitCode::from(1);
@@ -4426,6 +4448,7 @@ fn layout_dump_page(
         path,
         true,
         true,
+        args.iter().any(|arg| arg == "--xfa-wrap-fixed"),
     ) {
         eprintln!("torcular layout dump: {path}: {err}");
         return ExitCode::from(1);
@@ -4657,6 +4680,7 @@ fn emit_text_pages(
             "text",
             true,
             true,
+            args.iter().any(|arg| arg == "--xfa-wrap-fixed"),
         ) {
             eprintln!("warning: page {}: {err}", page.index);
             continue;
@@ -4898,6 +4922,7 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
                 "search",
                 true,
                 true,
+                false,
             ) {
             eprintln!("warning: page {}: {err}", page.index);
             continue;
@@ -6912,17 +6937,19 @@ mod xfa_render_tests {
     #[test]
     fn page_one_render_options_keep_furniture_off() {
         assert_eq!(
-            XfaRenderOptions::for_page(false),
+            XfaRenderOptions::for_page(false, false),
             XfaRenderOptions {
                 include_page_area_furniture: false,
                 paint_annotations: true,
+                wrap_fixed: false,
             }
         );
         assert_eq!(
-            XfaRenderOptions::for_page(true),
+            XfaRenderOptions::for_page(true, false),
             XfaRenderOptions {
                 include_page_area_furniture: true,
                 paint_annotations: false,
+                wrap_fixed: false,
             }
         );
     }
