@@ -2787,6 +2787,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     // reused for an annotation with the same source.  Form widgets are
     // matched through their inherited /V; the writer applies /V and /AP.
     let mut annotation_edits: Vec<torcular_write::annotation::AnnotationTextEdit> = Vec::new();
+    let mut widget_value_edits: Vec<torcular_write::annotation::WidgetValueEdit> = Vec::new();
     let mut annotations_translated: Vec<serde_json::Value> = Vec::new();
     let mut annotations_skipped: Vec<serde_json::Value> = Vec::new();
     let mut annotations_unmatched: Vec<serde_json::Value> = Vec::new();
@@ -2828,16 +2829,159 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                     }
                     value
                 };
-                if !matches!(widget.field_type.as_deref(), Some("Tx")) {
-                    widgets_skipped.push(skip("not_text_field", widget.field_type.clone()));
-                    continue;
-                }
                 if widget.read_only {
                     widgets_skipped.push(skip("read_only", None));
                     continue;
                 }
                 if widget.hidden {
                     widgets_skipped.push(skip("hidden", None));
+                    continue;
+                }
+                if !matches!(widget.field_type.as_deref(), Some("Tx")) {
+                    match widget.field_type.as_deref() {
+                        Some("Ch") => {
+                            let selections =
+                                torcular_write::annotation::choice_selections(&document, widget.widget);
+                            if selections.is_empty() {
+                                widgets_skipped.push(skip("empty_value", None));
+                                continue;
+                            }
+                            let mut targets = Vec::with_capacity(selections.len());
+                            let mut displays = Vec::with_capacity(selections.len());
+                            let mut matched = false;
+                            for selection in &selections {
+                                displays.push(selection.display.clone());
+                                match match_annotation(
+                                    &map,
+                                    page.index,
+                                    widget.rect,
+                                    &selection.display,
+                                    &mut used_segments,
+                                ) {
+                                    Some(target) => {
+                                        targets.push(target.to_string());
+                                        matched = true;
+                                    }
+                                    None => targets.push(selection.export.clone()),
+                                }
+                            }
+                            if !matched {
+                                widgets_unmatched.push(serde_json::json!({
+                                    "page": page.index,
+                                    "subtype": "Widget",
+                                    "kind": "choice",
+                                    "id": widget_id,
+                                    "source": displays.join(" / "),
+                                    "reason": if map.is_v2() {
+                                        "no matching segment (page + /Rect bbox + source)"
+                                    } else {
+                                        "no map entry"
+                                    },
+                                }));
+                                continue;
+                            }
+                            let edit = torcular_write::annotation::WidgetValueEdit {
+                                page: page.index,
+                                widget: widget.widget,
+                                target: torcular_write::annotation::WidgetValueTarget::Choice(
+                                    targets.clone(),
+                                ),
+                            };
+                            if let Err(problem) = torcular_write::annotation::preflight_widget_value(
+                                &mut document,
+                                &edit,
+                                &search,
+                            ) {
+                                let mut value = skip(problem.reason, problem.detail.clone());
+                                if !problem.missing_glyphs.is_empty() {
+                                    value["missing_glyphs"] = serde_json::json!(
+                                        problem.missing_glyphs.iter().collect::<String>()
+                                    );
+                                }
+                                widgets_skipped.push(value);
+                                continue;
+                            }
+                            widget_value_edits.push(edit);
+                            widgets_translated.push(serde_json::json!({
+                                "page": page.index,
+                                "subtype": "Widget",
+                                "kind": "choice",
+                                "id": widget_id,
+                                "source": displays.join(" / "),
+                                "target": targets.join(" / "),
+                                "appearance": "regenerated",
+                            }));
+                            continue;
+                        }
+                        Some("Btn") => {
+                            // /Ff bit 17 is Pushbutton: never a value target.
+                            if widget.flags & 65536 != 0 {
+                                widgets_skipped.push(skip("push_button", None));
+                                continue;
+                            }
+                            let source = match &widget.value {
+                                torcular_write::annotation::FieldValueKind::Text(text) => {
+                                    text.clone()
+                                }
+                                _ => widget.state.clone().unwrap_or_else(|| "Off".to_string()),
+                            };
+                            let Some(target) = match_annotation(
+                                &map,
+                                page.index,
+                                widget.rect,
+                                &source,
+                                &mut used_segments,
+                            ) else {
+                                widgets_unmatched.push(serde_json::json!({
+                                    "page": page.index,
+                                    "subtype": "Widget",
+                                    "kind": "button",
+                                    "id": widget_id,
+                                    "source": source,
+                                    "reason": if map.is_v2() {
+                                        "no matching segment (page + /Rect bbox + source)"
+                                    } else {
+                                        "no map entry"
+                                    },
+                                }));
+                                continue;
+                            };
+                            let edit = torcular_write::annotation::WidgetValueEdit {
+                                page: page.index,
+                                widget: widget.widget,
+                                target: torcular_write::annotation::WidgetValueTarget::ButtonState(
+                                    target.to_string(),
+                                ),
+                            };
+                            if let Err(problem) = torcular_write::annotation::preflight_widget_value(
+                                &mut document,
+                                &edit,
+                                &search,
+                            ) {
+                                let mut value = skip(problem.reason, problem.detail.clone());
+                                if !problem.missing_glyphs.is_empty() {
+                                    value["missing_glyphs"] = serde_json::json!(
+                                        problem.missing_glyphs.iter().collect::<String>()
+                                    );
+                                }
+                                widgets_skipped.push(value);
+                                continue;
+                            }
+                            widget_value_edits.push(edit);
+                            widgets_translated.push(serde_json::json!({
+                                "page": page.index,
+                                "subtype": "Widget",
+                                "kind": "button",
+                                "id": widget_id,
+                                "source": source,
+                                "target": target,
+                                "appearance": "state-only",
+                            }));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    widgets_skipped.push(skip("not_text_field", widget.field_type.clone()));
                     continue;
                 }
                 let source = match &widget.value {
@@ -2974,6 +3118,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     // also a successful run.
     if !args.iter().any(|arg| arg == "--dry-run")
         && annotation_edits.is_empty()
+        && widget_value_edits.is_empty()
         && annotations_skipped.is_empty()
         && xfa_dataset_edits.is_empty()
         && ((in_place && replacements.is_empty()) || (!in_place && overlay.is_empty()))
@@ -3086,6 +3231,29 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         };
         rewritten = torcular_syntax::PdfFile::from_bytes(bytes);
         &rewritten
+    };
+    // Choice and check/radio widgets are rewritten in their own pass: the
+    // /Ch appearance regeneration needs the raw widget dictionary, and a
+    // button only changes /V and /AS.  Empty edits take the exact same path,
+    // so documents without them stay byte-identical.
+    let rewritten_widgets;
+    let write_file = if widget_value_edits.is_empty() {
+        write_file
+    } else {
+        let bytes = match torcular_write::annotation::write_with_widget_values(
+            write_file,
+            &widget_value_edits,
+            &search,
+            mode,
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                eprintln!("torcular translate: widget values: {err}");
+                return ExitCode::from(1);
+            }
+        };
+        rewritten_widgets = torcular_syntax::PdfFile::from_bytes(bytes);
+        &rewritten_widgets
     };
     let mut strip_report: Vec<serde_json::Value> = Vec::new();
     let result = if in_place {
