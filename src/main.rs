@@ -2859,10 +2859,18 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                                     &mut used_segments,
                                 ) {
                                     Some(target) => {
-                                        targets.push(target.to_string());
+                                        targets.push(torcular_write::annotation::ChoiceValue {
+                                            value: target.to_string(),
+                                            display: Some(target.to_string()),
+                                        });
                                         matched = true;
                                     }
-                                    None => targets.push(selection.export.clone()),
+                                    None => {
+                                        targets.push(torcular_write::annotation::ChoiceValue {
+                                            value: selection.export.clone(),
+                                            display: None,
+                                        });
+                                    }
                                 }
                             }
                             if !matched {
@@ -2908,7 +2916,11 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                                 "kind": "choice",
                                 "id": widget_id,
                                 "source": displays.join(" / "),
-                                "target": targets.join(" / "),
+                                "target": targets
+                                    .iter()
+                                    .map(|value| value.value.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(" / "),
                                 "appearance": "regenerated",
                             }));
                             continue;
