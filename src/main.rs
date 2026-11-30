@@ -2832,9 +2832,13 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         for annotation in
             torcular_write::annotation::page_annotations(&document, page.index, page.object_id)
         {
-            let id = annotation.name.clone().unwrap_or_else(|| {
-                format!("obj {} {} R", annotation.object.0, annotation.object.1)
-            });
+            // Inline entries are addressed by /Annots index; keep that in the
+            // report id so a name does not hide which entry was edited.
+            let id = match (annotation.name.clone(), annotation.object.inline_index()) {
+                (Some(name), Some(index)) => format!("annots[{index}] {name}"),
+                (Some(name), None) => name,
+                (None, _) => annotation.object.label(),
+            };
             if annotation.subtype == "Widget" {
                 let Some(widget) = widgets
                     .iter()
@@ -2842,7 +2846,11 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 else {
                     continue;
                 };
-                let widget_id = widget.name.clone().unwrap_or_else(|| id.clone());
+                let widget_id = match (widget.name.clone(), widget.widget.inline_index()) {
+                    (Some(name), Some(index)) => format!("annots[{index}] {name}"),
+                    (Some(name), None) => name,
+                    (None, _) => id.clone(),
+                };
                 let skip = |reason: &str, detail: Option<String>| {
                     let mut value = serde_json::json!({
                         "page": page.index,
