@@ -240,10 +240,14 @@ fn main() -> ExitCode {
         Some("write") => match (args.get(1), args.get(2)) {
             (Some(input), Some(output)) => {
                 let full = args.iter().any(|arg| arg == "--full");
-                write_pdf(input, output, full)
+                let xfa_pages = args.iter().any(|arg| arg == "--xfa-pages");
+                let keep_xfa = args.iter().any(|arg| arg == "--keep-xfa");
+                write_pdf(input, output, full, xfa_pages, keep_xfa, &args)
             }
             _ => {
-                eprintln!("usage: torcular write <in> <out> [--full]");
+                eprintln!(
+                    "usage: torcular write <in> <out> [--full] [--xfa-pages [--keep-xfa]] [--font-dir DIR]"
+                );
                 ExitCode::from(2)
             }
         },
@@ -4146,7 +4150,14 @@ fn overlay_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn write_pdf(input: &str, output: &str, full: bool) -> ExitCode {
+fn write_pdf(
+    input: &str,
+    output: &str,
+    full: bool,
+    xfa_pages: bool,
+    keep_xfa: bool,
+    args: &[String],
+) -> ExitCode {
     let bytes = match std::fs::read(input) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -4159,12 +4170,39 @@ fn write_pdf(input: &str, output: &str, full: bool) -> ExitCode {
         eprintln!("torcular write: {message}");
         return ExitCode::from(1);
     }
+    let mode = if full {
+        torcular_write::WriteMode::Full
+    } else {
+        torcular_write::WriteMode::Incremental
+    };
+    if xfa_pages {
+        let search = font_search(args);
+        let options = torcular_write::xfa_pages::XfaWriteOptions { mode, keep_xfa };
+        let (written, report) =
+            match torcular_write::xfa_pages::write_xfa_pages(&file, &search, options) {
+                Ok(result) => result,
+                Err(err) => {
+                    eprintln!("torcular write: {input}: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+        for warning in &report.warnings {
+            eprintln!("warning: {warning}");
+        }
+        if let Err(err) = std::fs::write(output, &written) {
+            eprintln!("torcular write: {output}: {err}");
+            return ExitCode::from(1);
+        }
+        println!(
+            "wrote {output} ({} bytes, {} XFA pages{})",
+            written.len(),
+            report.pages,
+            if report.flattened { ", flattened" } else { "" }
+        );
+        return ExitCode::SUCCESS;
+    }
     let options = torcular_write::WriteOptions {
-        mode: if full {
-            torcular_write::WriteMode::Full
-        } else {
-            torcular_write::WriteMode::Incremental
-        },
+        mode,
         ..torcular_write::WriteOptions::default()
     };
     let written = match torcular_write::PdfWriter.write(&file, &options) {
