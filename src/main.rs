@@ -1851,6 +1851,25 @@ fn match_annotation<'a>(
     }
 }
 
+/// Matches one choice /Opt entry: the display text first, then the export
+/// value when it differs.  Unlike the selection path this is called for every
+/// row, so an unselected option can be translated without touching /V.
+fn match_choice_option<'a>(
+    map: &'a TranslateMap,
+    page: u32,
+    rect: Option<[f64; 4]>,
+    option: &torcular_write::annotation::ChoiceOptionEntry,
+    used: &mut [bool],
+) -> Option<&'a str> {
+    if let Some(target) = match_annotation(map, page, rect, &option.display, used) {
+        return Some(target);
+    }
+    if option.export != option.display {
+        return match_annotation(map, page, rect, &option.export, used);
+    }
+    None
+}
+
 /// The report section for annotation edits; absent when the document has no
 /// annotation text and no form widgets to translate, skip or leave unmatched.
 /// Widget outcomes live under "widgets" so documents without widgets keep
@@ -2846,24 +2865,44 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                                 widgets_skipped.push(skip("empty_value", None));
                                 continue;
                             }
-                            let mut targets = Vec::with_capacity(selections.len());
-                            let mut displays = Vec::with_capacity(selections.len());
+                            // Every /Opt row is a translation target, not only
+                            // the selected ones: a list box paints unselected
+                            // rows too, and a combo keeps the other choices in
+                            // /Opt.  Match each row once by display, then by
+                            // export, so /V can reuse the selected row's target.
+                            let options =
+                                torcular_write::annotation::choice_options(&document, widget.widget);
+                            let mut option_targets: Vec<Option<String>> = vec![None; options.len()];
                             let mut matched = false;
-                            for selection in &selections {
-                                displays.push(selection.display.clone());
-                                match match_annotation(
+                            for (slot, option) in option_targets.iter_mut().zip(&options) {
+                                if let Some(target) = match_choice_option(
                                     &map,
                                     page.index,
                                     widget.rect,
-                                    &selection.display,
+                                    option,
                                     &mut used_segments,
                                 ) {
+                                    *slot = Some(target.to_string());
+                                    matched = true;
+                                }
+                            }
+                            let translated: std::collections::HashMap<i64, &str> = options
+                                .iter()
+                                .zip(&option_targets)
+                                .filter_map(|(option, target)| {
+                                    target.as_deref().map(|target| (option.index, target))
+                                })
+                                .collect();
+                            let mut targets = Vec::with_capacity(selections.len());
+                            let mut displays = Vec::with_capacity(selections.len());
+                            for selection in &selections {
+                                displays.push(selection.display.clone());
+                                match translated.get(&selection.index) {
                                     Some(target) => {
                                         targets.push(torcular_write::annotation::ChoiceValue {
-                                            value: target.to_string(),
-                                            display: Some(target.to_string()),
+                                            value: (*target).to_string(),
+                                            display: Some((*target).to_string()),
                                         });
-                                        matched = true;
                                     }
                                     None => {
                                         targets.push(torcular_write::annotation::ChoiceValue {
@@ -2888,12 +2927,28 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                                 }));
                                 continue;
                             }
+                            let option_edits: Vec<
+                                torcular_write::annotation::ChoiceOption,
+                            > = options
+                                .iter()
+                                .zip(&option_targets)
+                                .filter_map(|(option, target)| {
+                                    target.as_ref().map(|target| {
+                                        torcular_write::annotation::ChoiceOption {
+                                            index: option.index as usize,
+                                            display: target.clone(),
+                                        }
+                                    })
+                                })
+                                .collect();
+                            let options_translated = option_edits.len();
                             let edit = torcular_write::annotation::WidgetValueEdit {
                                 page: page.index,
                                 widget: widget.widget,
-                                target: torcular_write::annotation::WidgetValueTarget::Choice(
-                                    targets.clone(),
-                                ),
+                                target: torcular_write::annotation::WidgetValueTarget::Choice {
+                                    values: targets.clone(),
+                                    options: option_edits,
+                                },
                             };
                             if let Err(problem) = torcular_write::annotation::preflight_widget_value(
                                 &mut document,
@@ -2921,6 +2976,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                                     .map(|value| value.value.as_str())
                                     .collect::<Vec<_>>()
                                     .join(" / "),
+                                "options": options_translated,
                                 "appearance": "regenerated",
                             }));
                             continue;
