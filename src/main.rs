@@ -9,14 +9,14 @@ torcular — a pure-Rust PDF engine
 Usage:
   torcular info <file>                 show the header, size and page count (M0)
   torcular layout dump <file> [page]    dump the layout IR as JSON (M1)
-                     [--font-dir DIR] [--eager] [--items] [--xfa-wrap-fixed]
+                     [--font-dir DIR] [--eager] [--items] [--xfa-no-wrap-fixed]
   torcular layout items <file> [page]   item-level layout for translation/OCR fusion
                      (schema torcular.layout-items.v1)
   torcular layout regions <file> [page] text lines plus preserved graphic regions
                      (schema torcular.layout-regions.v1)
   torcular text <file> [page]           extract line text (M1)
                      [--json | --map [--blocks] | --chunks] [--font-dir DIR] [--pages N[-M],...]
-                     [--order pdfium|structure|pdfcraft] [--eager] [--xfa-wrap-fixed]
+                     [--order pdfium|structure|pdfcraft] [--eager] [--xfa-no-wrap-fixed]
   torcular search <file> <query>        find text lines (M1)
                      [--json] [--font-dir DIR] [--pages N[-M],...]
                      [--order pdfium|structure|pdfcraft]
@@ -37,11 +37,11 @@ Usage:
   torcular xfa <file>                   read static XFA packets and data
                      [--json] [--packet NAME]
   torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
-                     [--font-dir DIR] [--eager] [--fast-png] [--xfa-wrap-fixed]
+                     [--font-dir DIR] [--eager] [--fast-png] [--xfa-no-wrap-fixed]
                      [--type-map FILE]   write a content-kind map (text/image/vector/tiling/shading)
                      [--annotations screen|print|all]  annotation /F visibility mode
   torcular write <in> <out>             write a PDF (M3)
-                     [--xfa-pages [--keep-xfa] [--xfa-wrap-fixed]]
+                     [--xfa-pages [--keep-xfa] [--xfa-no-wrap-fixed]]
   torcular overlay <in> <out> --text T [--page N --x X --y Y --size S --font FONT.ttf]
                                         append a text overlay (M3/M4)
   torcular translate <in> <out> --map MAP.json [--font FONT.ttf]
@@ -247,7 +247,7 @@ fn main() -> ExitCode {
             }
             _ => {
                 eprintln!(
-                    "usage: torcular write <in> <out> [--full] [--xfa-pages [--keep-xfa] [--xfa-wrap-fixed]] [--font-dir DIR]"
+                    "usage: torcular write <in> <out> [--full] [--xfa-pages [--keep-xfa] [--xfa-no-wrap-fixed]] [--font-dir DIR]"
                 );
                 ExitCode::from(2)
             }
@@ -520,8 +520,15 @@ fn print_info(
     ExitCode::SUCCESS
 }
 
+/// Fixed-height XFA text wraps by default (pdfium's CFGAS_Break reflows static
+/// text to the content width); --xfa-no-wrap-fixed keeps the historical
+/// one-line clamp.
+fn wrap_fixed_default(args: &[String]) -> bool {
+    !args.iter().any(|arg| arg == "--xfa-no-wrap-fixed")
+}
+
 fn render_page(path: &str, page_number: u32, dpi: f32, output: &str, args: &[String]) -> ExitCode {
-    let wrap_fixed = args.iter().any(|arg| arg == "--xfa-wrap-fixed");
+    let wrap_fixed = wrap_fixed_default(args);
     // One page means the on-demand closure is exactly what a render needs:
     // the page, its content stream, resources and annotation appearances.
     if !force_eager(args) {
@@ -4429,7 +4436,7 @@ fn write_pdf(
     };
     if xfa_pages {
         let search = font_search(args);
-        let wrap_fixed = args.iter().any(|arg| arg == "--xfa-wrap-fixed");
+        let wrap_fixed = wrap_fixed_default(args);
         let options = torcular_write::xfa_pages::XfaWriteOptions {
             mode,
             keep_xfa,
@@ -4513,7 +4520,7 @@ fn layout_regions_page(
         path,
         true,
         true,
-        args.iter().any(|arg| arg == "--xfa-wrap-fixed"),
+        wrap_fixed_default(args),
     ) {
         eprintln!("torcular layout regions: {path}: {err}");
         return ExitCode::from(1);
@@ -4684,7 +4691,7 @@ fn layout_dump_page(
         path,
         true,
         true,
-        args.iter().any(|arg| arg == "--xfa-wrap-fixed"),
+        wrap_fixed_default(args),
     ) {
         eprintln!("torcular layout dump: {path}: {err}");
         return ExitCode::from(1);
@@ -4916,7 +4923,7 @@ fn emit_text_pages(
             "text",
             true,
             true,
-            args.iter().any(|arg| arg == "--xfa-wrap-fixed"),
+            wrap_fixed_default(args),
         ) {
             eprintln!("warning: page {}: {err}", page.index);
             continue;
