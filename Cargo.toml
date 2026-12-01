@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 torcular-syntax = { path = "../torcular-syntax" }
-torcular-content = { path = "../torcular-content", features = ["cjk-bundled-fonts"] }
+torcular-content = { path = "../torcular-content" }
 torcular-layout = { path = "../torcular-layout" }
 torcular-write = { path = "../torcular-write" }
 torcular-render = { path = "../torcular-render" }
