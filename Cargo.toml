@@ -28,6 +28,9 @@ harfbuzz = ["torcular-content/harfbuzz"]
 js-qjs = ["torcular-js/qjs"]
 freetype-text = ["torcular-render/freetype-text", "torcular-content/freetype-text"]
 freetype-hinting = ["torcular-content/freetype-hinting"]
+# Inline PNG template images in both the painter and the XFA writer; alpha
+# rides as a /SMask.  Off by default: no PNG decoder is compiled or linked.
+image-png = ["torcular-content/image-png", "torcular-write/image-png"]
 # S2b layout head: PP-DocLayoutV3 ONNX inference through a dynamically
 # loaded onnxruntime (ort load-dynamic — no static link, ~0 binding
 # delta; the libonnxruntime.so ships as a sidecar, not a dependency).
