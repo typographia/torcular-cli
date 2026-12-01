@@ -2175,6 +2175,10 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         }
     }
     let mut overlay = Vec::new();
+    // Source lines that had a single MCID but could not be re-tagged (a
+    // neighbouring line shares the MCID, or a reflow split it into several
+    // output lines) fall back to an unmarked overlay and are counted here.
+    let mut untagged_fallback_lines = 0usize;
     let mut replacements = Vec::new();
     let mut placements: Vec<serde_json::Value> = Vec::new();
     let mut qa_placements: Vec<qa::PlacementInput> = Vec::new();
@@ -2547,6 +2551,19 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                         (b[3] * 1_000_000.0).round() as i64,
                     )
                 });
+                // One MCID may only appear once: a reflow that wrapped the
+                // source into several output lines cannot re-use it for every
+                // line, so the whole block falls back to unmarked text.
+                let block_mcid = eligible_mcid(&layout, &supported);
+                let emitted = plan
+                    .lines
+                    .iter()
+                    .filter(|line| !line.text.is_empty())
+                    .count();
+                let mcid = block_mcid.filter(|_| emitted == 1);
+                if block_mcid.is_some() && mcid.is_none() {
+                    untagged_fallback_lines += emitted;
+                }
                 for (index, line) in plan.lines.iter().enumerate() {
                     if line.text.is_empty() {
                         continue;
@@ -2559,6 +2576,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                         text: line.text.clone(),
                         cover: if index == 0 { cover } else { None },
                         shaped: shaped_measure,
+                        mcid,
                     });
                 }
                 // The translated unit is the block, but the strip unit is the
@@ -2784,6 +2802,10 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                             target: target.to_string(),
                         });
                     } else {
+                        let source_mcid = eligible_mcid(&layout, &[line]);
+                        if source_mcid.is_none() && layout.line_mcid(line).is_some() {
+                            untagged_fallback_lines += 1;
+                        }
                         overlay.push(torcular_write::OverlayText {
                             page: page.index,
                             x: first.origin.x as f32 / 1_000_000.0,
@@ -2791,6 +2813,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                             size: size.max(5.0),
                             text: target.to_string(),
                             shaped: shaped_measure,
+                            mcid: source_mcid,
                             cover: if surgical || args.iter().any(|arg| arg == "--bilingual") {
                                 None
                             } else {
@@ -3463,6 +3486,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         );
     }
     if let Some(path) = flag_value(args, "--report") {
+        let tagged_lines = overlay.iter().filter(|item| item.mcid.is_some()).count();
         let mut value = if surgical {
             serde_json::json!({
                 "file": input,
@@ -3470,6 +3494,8 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 "surgical": { "pages": strip_report, "selection": selection_json(&selection) },
                 "regions": { "pages": region_pages },
                 "shaped_measure": shaped_measure,
+                "tagged_lines": tagged_lines,
+                "untagged_fallback_lines": untagged_fallback_lines,
             })
         } else {
             serde_json::json!({
@@ -3477,6 +3503,8 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 "placed": placements,
                 "regions": { "pages": region_pages },
                 "shaped_measure": shaped_measure,
+                "tagged_lines": tagged_lines,
+                "untagged_fallback_lines": untagged_fallback_lines,
             })
         };
         if reflow && !reflow_skipped.is_empty() {
@@ -3574,6 +3602,41 @@ fn strip_stats_json(
         }
     }
     out
+}
+
+/// MCID a translated line can safely inherit.
+///
+/// Re-mark only when one MCID covers all of the source text *and* every
+/// source line carrying that MCID is being translated.  Re-marking part of an
+/// MCID would leave the parent tree pointing at text still painted from the
+/// source; reusing one MCID for two overlay lines would duplicate it
+/// (ISO 32000-1 §14.8.4.4).  `eligible_source` holds references into
+/// `layout.blocks`, so pointer identity tests membership exactly.
+fn eligible_mcid(
+    layout: &torcular_layout::LayoutPage,
+    eligible_source: &[&torcular_layout::Line],
+) -> Option<u32> {
+    let mut candidate: Option<u32> = None;
+    for line in eligible_source {
+        let mcid = layout.line_mcid(line)?;
+        match candidate {
+            None => candidate = Some(mcid),
+            Some(existing) if existing == mcid => {}
+            _ => return None,
+        }
+    }
+    let candidate = candidate?;
+    let all_covered = layout
+        .blocks
+        .iter()
+        .flat_map(|block| block.lines.iter())
+        .filter(|line| layout.line_mcid(line) == Some(candidate))
+        .all(|line| {
+            eligible_source
+                .iter()
+                .any(|source| std::ptr::eq(*source, line))
+        });
+    all_covered.then_some(candidate)
 }
 
 fn line_text(layout: &torcular_layout::LayoutPage, line: &torcular_layout::Line) -> String {
@@ -4385,6 +4448,7 @@ fn overlay_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         text: text.to_string(),
         cover: None,
         shaped: false,
+        mcid: None,
     }];
     let result = if let Some(font_path) = flag_value(args, "--font") {
         match std::fs::read(font_path) {
@@ -7203,5 +7267,48 @@ mod xfa_render_tests {
                 wrap_fixed: false,
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod tagged_mcid_tests {
+    use super::eligible_mcid;
+
+    #[test]
+    fn eligible_mcid_rejects_partial_and_multi_mcid_lines() {
+        let mut layout = torcular_layout::LayoutPage::new(1, torcular_layout::PageBox::default());
+        let line = |mcid_start, mcid_len, text: &str| torcular_layout::Line {
+            baseline: 0,
+            orientation: 0,
+            bbox: torcular_layout::Rect::ZERO,
+            run_start: 0,
+            run_len: 1,
+            mcid_start,
+            mcid_len,
+            text: text.to_string(),
+        };
+        layout.mcids = vec![3, 3, 5];
+        let multi = line(1, 2, "a");
+        let first = line(0, 1, "b");
+        let second = line(1, 1, "c");
+        let other = line(2, 1, "d");
+        layout.blocks = vec![torcular_layout::Block {
+            reading_order: 0,
+            bbox: torcular_layout::Rect::ZERO,
+            lines: vec![multi.clone(), first.clone(), second.clone(), other.clone()],
+        }];
+
+        assert_eq!(layout.line_mcid(&multi), None, "two ids on one line");
+        // Membership is by identity, so use the lines stored in the layout,
+        // not the locals the block was cloned from.
+        let stored = &layout.blocks[0].lines;
+        assert_eq!(
+            eligible_mcid(&layout, &[&stored[1]]),
+            None,
+            "line 2 still carries MCID 3 and was not translated"
+        );
+        assert_eq!(eligible_mcid(&layout, &[&stored[1], &stored[2]]), Some(3));
+        assert_eq!(eligible_mcid(&layout, &[&stored[3]]), Some(5));
+        assert_eq!(eligible_mcid(&layout, &[&stored[0]]), None);
     }
 }
