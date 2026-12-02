@@ -4768,6 +4768,25 @@ fn layout_dump_page(
         eprintln!("torcular layout dump: {path}: {err}");
         return ExitCode::from(1);
     }
+    if interpreter.glyph_count() == 0
+        && torcular_content::page_is_xfa_fallback(document, page.object_id)
+    {
+        // A script-only/broken dynamic XFA template lays out no glyphs; keep
+        // the placeholder page's text for layout-dump consumers (T2).
+        drop(interpreter);
+        let mut fallback = torcular_content::Interpreter::for_text_with_search(
+            document,
+            page.object_id,
+            page.index,
+            page.page_box.clone(),
+            &search,
+        );
+        if let Err(err) = fallback.run_page(document, page.object_id) {
+            eprintln!("torcular layout dump: {path}: {err}");
+            return ExitCode::from(1);
+        }
+        interpreter = fallback;
+    }
     for diagnostic in interpreter.diagnostics() {
         eprintln!("warning: {diagnostic}");
     }
@@ -4999,6 +5018,32 @@ fn emit_text_pages(
         ) {
             eprintln!("warning: page {}: {err}", page.index);
             continue;
+        }
+        if interpreter.glyph_count() == 0
+            && torcular_content::page_is_xfa_fallback(document, page.object_id)
+        {
+            // A dynamic XFA template that lays out no text (a script-only
+            // form, a broken template) must not lose the placeholder page's
+            // text; fall back to the page content stream for extraction.
+            drop(interpreter);
+            let fallback_layout =
+                torcular_layout::LayoutPage::new(page.index, page.page_box.clone());
+            let mut fallback =
+                torcular_content::Interpreter::for_text_with_search_and_fonts_on_page(
+                    document,
+                    page.object_id,
+                    fallback_layout,
+                    &search,
+                    &mut font_cache,
+                );
+            fallback.set_duplicate_flags(false);
+            fallback.set_line_text(false);
+            fallback.set_paint_glyphs(false);
+            if let Err(err) = fallback.run_page(document, page.object_id) {
+                eprintln!("warning: page {}: {err}", page.index);
+                continue;
+            }
+            interpreter = fallback;
         }
         let mut layout = if blocks {
             interpreter.finish()
