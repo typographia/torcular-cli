@@ -31,6 +31,11 @@ freetype-hinting = ["torcular-content/freetype-hinting"]
 # Inline PNG template images in both the painter and the XFA writer; alpha
 # rides as a /SMask.  Off by default: no PNG decoder is compiled or linked.
 image-png = ["torcular-content/image-png", "torcular-write/image-png"]
+# BMP / GIF / TIFF template images in both the painter and the XFA writer.
+image-bmp = ["torcular-content/image-bmp", "torcular-write/image-bmp"]
+image-gif = ["torcular-content/image-gif", "torcular-write/image-gif"]
+image-tiff = ["torcular-content/image-tiff", "torcular-write/image-tiff"]
+image-formats = ["image-bmp", "image-gif", "image-tiff"]
 # S2b layout head: PP-DocLayoutV3 ONNX inference through a dynamically
 # loaded onnxruntime (ort load-dynamic — no static link, ~0 binding
 # delta; the libonnxruntime.so ships as a sidecar, not a dependency).
