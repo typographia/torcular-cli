@@ -35,6 +35,8 @@ Usage:
                      [--json] [--save DIR]
   torcular structure <file>             dump the Tagged PDF structure tree
                      [--json] [--page N]
+  torcular a11y <file>                  accessibility report over the structure tree
+                     [--json]
   torcular js <file>                    list field JavaScript actions
                      [--json] [--field NAME --run calculate|format|validate|keystroke]
                                         (--run needs the js-qjs cargo feature)
@@ -198,6 +200,13 @@ fn main() -> ExitCode {
             Some(path) => show_structure(path, &args),
             None => {
                 eprintln!("usage: torcular structure <file> [--json] [--page N]");
+                ExitCode::from(2)
+            }
+        },
+        Some("a11y") => match args.get(1) {
+            Some(path) => show_a11y(path, &args),
+            None => {
+                eprintln!("usage: torcular a11y <file> [--json]");
                 ExitCode::from(2)
             }
         },
@@ -6314,6 +6323,88 @@ fn forms_listing(
 }
 
 /// Dumps the Tagged PDF structure tree (plain text or JSON).
+fn show_a11y(path: &str, args: &[String]) -> ExitCode {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("torcular a11y: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let document = match open_document(&file, args) {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("torcular a11y: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    drop(file);
+    let Some(report) = torcular_content::a11y::accessibility_report(&document) else {
+        eprintln!("torcular a11y: {path}: document has no /StructTreeRoot");
+        return ExitCode::from(1);
+    };
+    if args.iter().any(|arg| arg == "--json") {
+        let nodes = report
+            .nodes
+            .iter()
+            .map(a11y_node_json)
+            .collect::<Vec<_>>();
+        let json = serde_json::json!({
+            "language": report.language,
+            "figuresWithoutAlt": report.figures_without_alt,
+            "nodes": nodes,
+        });
+        return match print_json_pretty(&json) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("torcular a11y: JSON: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    if let Some(language) = &report.language {
+        println!("lang: {language}");
+    }
+    if report.figures_without_alt > 0 {
+        println!("figures without alt: {}", report.figures_without_alt);
+    }
+    for node in &report.nodes {
+        print_a11y_node(node, 0);
+    }
+    ExitCode::SUCCESS
+}
+
+fn a11y_node_json(node: &torcular_content::a11y::A11yNode) -> serde_json::Value {
+    serde_json::json!({
+        "role": node.role,
+        "alt": node.alt,
+        "actualText": node.actual_text,
+        "title": node.title,
+        "lang": node.lang,
+        "page": node.page,
+        "mcid": node.mcid,
+        "kids": node.kids.iter().map(a11y_node_json).collect::<Vec<_>>(),
+    })
+}
+
+fn print_a11y_node(node: &torcular_content::a11y::A11yNode, depth: usize) {
+    let mut line = format!("{}{}", "  ".repeat(depth), node.role);
+    if let Some(page) = node.page {
+        line.push_str(&format!(" @page {page}"));
+    }
+    if let Some(mcid) = node.mcid {
+        line.push_str(&format!(" mcid {mcid}"));
+    }
+    if let Some(text) = node.text_alternative() {
+        line.push_str(&format!(" alt: {text}"));
+    }
+    println!("{line}");
+    for kid in &node.kids {
+        print_a11y_node(kid, depth + 1);
+    }
+}
+
 fn show_structure(path: &str, args: &[String]) -> ExitCode {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
