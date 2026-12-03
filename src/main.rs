@@ -6279,6 +6279,11 @@ fn forms_listing(
                     "name": field.name,
                     "type": field.field_type.as_str(),
                     "value": field.value,
+                    "richText": field.rich_text,
+                    "richTextPlain": field
+                        .rich_text
+                        .as_deref()
+                        .map(torcular_content::forms::rich_text_plain),
                     "options": field.options,
                     "read_only": field.read_only,
                     "required": field.required,
@@ -6322,8 +6327,18 @@ fn forms_listing(
             } else {
                 format!(" options=[{}]", field.options.join(", "))
             };
+            let rich = field
+                .rich_text
+                .as_deref()
+                .map(|markup| {
+                    format!(
+                        " rich={:?}",
+                        torcular_content::forms::rich_text_plain(markup)
+                    )
+                })
+                .unwrap_or_default();
             println!(
-                "{} ({}){value}{options}{note}",
+                "{} ({}){value}{options}{rich}{note}",
                 field.name,
                 field.field_type.as_str()
             );
