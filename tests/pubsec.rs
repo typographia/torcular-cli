@@ -7,7 +7,7 @@ use std::process::Command;
 #[test]
 fn pubsec_fixture_reports_the_unsupported_handler() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../torcular-syntax/tests/fixtures/pubsec/pubsec_s5.pdf");
+        .join("../torcular-content/tests/fixtures/pubsec/pubsec_s5.pdf");
     let output = Command::new(env!("CARGO_BIN_EXE_torcular"))
         .arg("text")
         .arg(&fixture)
