@@ -28,7 +28,8 @@ Usage:
                      [--json] [--xfdf-out FILE | --xfdf-in FILE --out PDF]
                      [--json]
   torcular signatures <file>            list signature fields and verify detached CMS
-                     [--json] [--trust-store FILE] [--trust-sha256 HASH]...
+                     [--json] [--trust-store FILE] [--ocsp DER]...
+                     [--trust-sha256 HASH]...
   torcular attachments <file>           list embedded files
                      [--json] [--save DIR]
   torcular structure <file>             dump the Tagged PDF structure tree
@@ -6040,7 +6041,22 @@ fn show_signatures(path: &str, args: &[String]) -> ExitCode {
                 }
             };
             match torcular_content::ChainTrust::from_pem(&pem) {
-                Ok(store) => Box::new(store),
+                Ok(store) => {
+                    let mut responses = Vec::new();
+                    for ocsp_path in flag_values(args, "--ocsp") {
+                        let parsed = std::fs::read(ocsp_path)
+                            .map_err(|error| error.to_string())
+                            .and_then(|der| torcular_content::OcspResponse::from_der(&der));
+                        match parsed {
+                            Ok(response) => responses.push(response),
+                            Err(error) => {
+                                eprintln!("torcular signatures: {ocsp_path}: {error}");
+                                return ExitCode::from(1);
+                            }
+                        }
+                    }
+                    Box::new(store.with_ocsp(responses))
+                }
                 Err(error) => {
                     eprintln!("torcular signatures: {path}: {error}");
                     return ExitCode::from(1);
