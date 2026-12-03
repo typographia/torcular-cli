@@ -46,6 +46,26 @@ fn lazy_multipage_text_matches_the_eager_scan() {
     assert_eq!(run(&[]), run(&["--eager"]));
 }
 
+
+#[test]
+fn lazy_search_matches_the_eager_scan() {
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tricky.pdf");
+    let run = |extra: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_torcular"))
+            .arg("search")
+            .arg(fixture)
+            .arg("A")
+            .arg("--pages")
+            .arg("1-2")
+            .args(extra)
+            .output()
+            .expect("run torcular search");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    };
+    assert_eq!(run(&[]), run(&["--eager"]));
+}
+
 #[test]
 fn tricky_embedded_face_uses_hinted_outline() {
     let tricky = render(1, "tricky-page1.png");

@@ -4963,6 +4963,7 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
                         if result != ExitCode::SUCCESS {
                             return result;
                         }
+                        lazy.clear_page_caches();
                     }
                     return ExitCode::SUCCESS;
                 }
@@ -5279,6 +5280,67 @@ fn emit_text_pages(
     ExitCode::SUCCESS
 }
 
+fn search_page(
+    document: &torcular_syntax::Document,
+    page: &torcular_content::PageInfo,
+    order: TextOrder,
+    search: &torcular_content::FontSearch,
+    font_cache: &mut torcular_content::FontCache,
+    needle: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    let page_layout = torcular_layout::LayoutPage::new(page.index, page.page_box.clone());
+    let mut interpreter =
+        torcular_content::Interpreter::for_text_with_search_and_fonts_on_page(
+            document,
+            page.object_id,
+            page_layout,
+            search,
+            font_cache,
+        );
+    interpreter.set_duplicate_flags(false);
+    interpreter.set_line_text(false);
+    interpreter.set_paint_glyphs(false);
+    run_page_or_xfa_with_options(
+        &mut interpreter,
+        document,
+        page,
+        search,
+        "search",
+        true,
+        true,
+        false,
+    )
+    .map_err(|error| error.to_string())?;
+    let layout = interpreter.finish_ungrouped();
+    let text_page = match order {
+        TextOrder::Pdfium => layout.build_pdfium_text_page(),
+        TextOrder::Pdfcraft => layout.build_pdfcraft_text_page(),
+        TextOrder::Item => layout.build_item_text_page(),
+        TextOrder::Structure => {
+            torcular_content::textpage::structure_text_page(document, page.object_id, &layout)?
+        }
+    };
+    let mut records = Vec::new();
+    for line in &text_page.lines {
+        let text = line.text.as_str();
+        if text.trim().is_empty() || !contains_case_insensitive(text, needle) {
+            continue;
+        }
+        records.push(serde_json::json!({
+            "page": page.index,
+            "text": text,
+            "baseline": points(line.baseline),
+            "bbox": [
+                points(line.bbox.left),
+                points(line.bbox.bottom),
+                points(line.bbox.right),
+                points(line.bbox.top),
+            ],
+        }));
+    }
+    Ok(records)
+}
+
 fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
     let json = args.iter().any(|arg| arg == "--json");
     let order = match parse_text_order(args) {
@@ -5288,6 +5350,71 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let page_filter = match parse_page_range(flag_value(args, "--pages")) {
+        Ok(filter) => filter,
+        Err(message) => {
+            eprintln!("torcular search: --pages: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    let needle = query.to_lowercase();
+    let search = font_search(args);
+    if !force_eager(args) {
+        if let Ok(mut lazy) =
+            torcular_syntax::LazyDocument::open_file_with_password(path, password(args))
+        {
+            if let Ok(info) = torcular_content::document_info(lazy.shell()) {
+                let pages: Vec<torcular_content::PageInfo> = info
+                    .pages
+                    .iter()
+                    .filter(|page| {
+                        page_filter
+                            .as_ref()
+                            .is_none_or(|filter| filter.contains(&page.index))
+                    })
+                    .cloned()
+                    .collect();
+                let mut records = Vec::new();
+                for page in &pages {
+                    let document = if order == TextOrder::Structure {
+                        lazy.page_document_with_structure(page.object_id)
+                    } else {
+                        lazy.page_document(page.object_id)
+                    };
+                    let Ok(document) = document else {
+                        eprintln!("warning: page {}: cannot load page document", page.index);
+                        continue;
+                    };
+                    let mut font_cache = torcular_content::FontCache::new();
+                    match search_page(&document, page, order, &search, &mut font_cache, &needle) {
+                        Ok(mut hits) => records.append(&mut hits),
+                        Err(error) => eprintln!("warning: page {}: {error}", page.index),
+                    }
+                    lazy.clear_page_caches();
+                }
+                if json {
+                    match serde_json::to_string_pretty(&records) {
+                        Ok(text) => println!("{text}"),
+                        Err(error) => {
+                            eprintln!("torcular search: JSON: {error}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                } else {
+                    for record in &records {
+                        let page = record["page"].as_u64().unwrap_or(0);
+                        let text = record["text"].as_str().unwrap_or_default();
+                        println!("{page}: {text}");
+                    }
+                }
+                return if records.is_empty() {
+                    ExitCode::from(1)
+                } else {
+                    ExitCode::SUCCESS
+                };
+            }
+        }
+    }
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -5311,15 +5438,6 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let page_filter = match parse_page_range(flag_value(args, "--pages")) {
-        Ok(filter) => filter,
-        Err(message) => {
-            eprintln!("torcular search: --pages: {message}");
-            return ExitCode::from(2);
-        }
-    };
-    let needle = query.to_lowercase();
-    let search = font_search(args);
     let mut font_cache = torcular_content::FontCache::new();
     let mut recycled_page: Option<torcular_layout::LayoutPage> = None;
     let mut records = Vec::new();
