@@ -17,6 +17,7 @@ Usage:
   torcular text <file> [page]           extract line text (M1)
                      [--json | --map [--blocks] | --chunks] [--font-dir DIR] [--pages N[-M],...]
                      [--order pdfium|structure|pdfcraft] [--eager] [--xfa-no-wrap-fixed]
+                     [--pubsec-key PEM]
   torcular search <file> <query>        find text lines (M1)
                      [--json] [--font-dir DIR] [--pages N[-M],...]
                      [--order pdfium|structure|pdfcraft]
@@ -4995,6 +4996,17 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
         eprintln!("torcular text: --blocks requires --map");
         return ExitCode::from(2);
     }
+
+    let pubsec_pem = match flag_value(args, "--pubsec-key") {
+        Some(key_path) => match std::fs::read_to_string(key_path) {
+            Ok(pem) => Some(pem),
+            Err(error) => {
+                eprintln!("torcular text: {key_path}: {error}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
     let page_filter = match parse_page_range(flag_value(args, "--pages")) {
         Ok(filter) => filter,
         Err(message) => {
@@ -5019,7 +5031,7 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
     // One selected page is the common `torcular text file.pdf N` case and
     // the case where an on-demand closure cannot re-fetch shared resources
     // repeatedly; multi-page scans keep the eager loader.
-    if !force_eager(args) {
+    if !force_eager(args) && pubsec_pem.is_none() {
         if let Ok(mut lazy) =
             torcular_syntax::LazyDocument::open_file_with_password(path, password(args))
         {
@@ -5156,7 +5168,12 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
         }
     };
     let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match open_document(&file, args) {
+    let loaded = match &pubsec_pem {
+        Some(pem) => torcular_content::unlock_pubsec(&file, pem)
+            .and_then(|key| file.document_with_pubsec_key(key).map_err(|error| error.to_string())),
+        None => open_document(&file, args).map_err(|error| error.to_string()),
+    };
+    let document = match loaded {
         Ok(document) => document,
         Err(err) => {
             eprintln!("torcular text: {path}: {err}");
