@@ -27,6 +27,7 @@ Usage:
                      [--json]
   torcular annotate <file> --json SPEC --out PDF
                      [--incremental]   create Ink/Caret/Stamp/Highlight annotations
+                                       (textstamp draws a /Helvetica label)
   torcular forms <file>                 list AcroForm fields and their /AA scripts
                      [--json] [--xfdf-out FILE | --xfdf-in FILE --out PDF]
                      [--rv-appearance --out PDF]
@@ -6681,6 +6682,33 @@ fn apply_annotation_spec(
                         .map(str::to_string),
                 };
                 torcular_write::annotation::create_stamp_annotation(document, &spec)?;
+            }
+            "textstamp" => {
+                let rect = rect.ok_or("textstamp needs a rect")?;
+                let spec = torcular_write::annotation::TextStampAnnotation {
+                    page,
+                    rect,
+                    name: entry
+                        .get("name")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("Draft")
+                        .to_string(),
+                    text: entry
+                        .get("text")
+                        .and_then(|value| value.as_str())
+                        .ok_or("textstamp needs text")?
+                        .to_string(),
+                    color: json_colour(entry.get("color")),
+                    border_width: entry
+                        .get("width")
+                        .and_then(|value| value.as_f64())
+                        .unwrap_or(2.0) as f32,
+                    contents: entry
+                        .get("contents")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string),
+                };
+                torcular_write::annotation::create_text_stamp_annotation(document, &spec)?;
             }
             "highlight" => {
                 let rects = entry

@@ -120,3 +120,63 @@ fn annotates_a_pdf_with_a_highlight() {
     let gs = ext.get(b"GS").unwrap().as_dict().unwrap();
     assert_eq!(gs.get(b"BM").unwrap().as_name().unwrap(), b"Multiply");
 }
+
+
+#[test]
+fn annotates_a_pdf_with_a_text_stamp() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../torcular-content/tests/fixtures/a11y_160f.pdf");
+    let dir = std::env::temp_dir().join(format!("torcular-stamp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec = dir.join("spec.json");
+    let output = dir.join("out.pdf");
+    std::fs::write(
+        &spec,
+        r#"{"annotations":[{"type":"textstamp","page":1,"rect":[60,600,240,650],
+            "name":"Draft","text":"DRAFT (review)","color":[0.8,0.1,0.1]}]}"#,
+    )
+    .unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("annotate")
+        .arg(&fixture)
+        .arg("--json")
+        .arg(&spec)
+        .arg("--out")
+        .arg(&output)
+        .output()
+        .expect("run torcular annotate");
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let document = torcular_syntax::lopdf::Document::load(&output).expect("output parses");
+    let page_id = *document.get_pages().get(&1).expect("page 1");
+    let page = document.get_dictionary(page_id).unwrap();
+    let annots = page.get(b"Annots").unwrap().as_array().unwrap();
+    let id = annots.last().unwrap().as_reference().unwrap();
+    let dict = document.get_dictionary(id).unwrap();
+    assert_eq!(dict.get(b"Subtype").unwrap().as_name().unwrap(), b"Stamp");
+    assert_eq!(dict.get(b"Name").unwrap().as_name().unwrap(), b"Draft");
+    let appearance = dict
+        .get(b"AP")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get(b"N")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let stream = document.get_object(appearance).unwrap().as_stream().unwrap();
+    let content = String::from_utf8_lossy(&stream.content);
+    assert!(content.contains("(DRAFT \\(review\\)) Tj"), "{content}");
+    let resources = stream.dict.get(b"Resources").unwrap().as_dict().unwrap();
+    let fonts = resources.get(b"Font").unwrap().as_dict().unwrap();
+    let font = fonts.get(b"F1").unwrap().as_reference().unwrap();
+    let font = document.get_dictionary(font).unwrap();
+    assert_eq!(
+        font.get(b"BaseFont").unwrap().as_name().unwrap(),
+        b"Helvetica"
+    );
+}
