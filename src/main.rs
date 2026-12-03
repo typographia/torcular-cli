@@ -27,6 +27,8 @@ Usage:
   torcular forms <file>                 list AcroForm fields and their /AA scripts
                      [--json] [--xfdf-out FILE | --xfdf-in FILE --out PDF]
                      [--json]
+  torcular signatures <file>            list signature fields (range/filter/metadata, no crypto verify)
+                     [--json]
   torcular attachments <file>           list embedded files
                      [--json] [--save DIR]
   torcular structure <file>             dump the Tagged PDF structure tree
@@ -172,6 +174,13 @@ fn main() -> ExitCode {
             Some(path) => show_forms(path, &args),
             None => {
                 eprintln!("usage: torcular forms <file> [--json] [--xfdf-out FILE | --xfdf-in FILE --out PDF]");
+                ExitCode::from(2)
+            }
+        },
+        Some("signatures") => match args.get(1) {
+            Some(path) => show_signatures(path, &args),
+            None => {
+                eprintln!("usage: torcular signatures <file> [--json]");
                 ExitCode::from(2)
             }
         },
@@ -5643,6 +5652,82 @@ fn show_links(path: &str, args: &[String]) -> ExitCode {
                 points(link.rect.top),
             );
         }
+    }
+    ExitCode::SUCCESS
+}
+
+fn show_signatures(path: &str, args: &[String]) -> ExitCode {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("torcular signatures: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let file_len = bytes.len() as u64;
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let document = match open_document(&file, args) {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("torcular signatures: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let signatures = torcular_content::document_signatures(&document);
+    let entry = |signature: &torcular_content::SignatureField| {
+        let covered =
+            torcular_content::byte_range_covers_document(&signature.byte_range, file_len);
+        serde_json::json!({
+            "name": signature.name,
+            "signed": signature.signed,
+            "sub_filter": signature.sub_filter,
+            "filter": signature.filter,
+            "byte_range": signature.byte_range,
+            "covers_document": covered,
+            "signer_name": signature.signer_name,
+            "signing_time": signature.signing_time,
+            "reason": signature.reason,
+            "location": signature.location,
+            "contact_info": signature.contact_info,
+            "contents_len": signature.contents_len,
+            "verified": serde_json::Value::Null,
+        })
+    };
+    if args.iter().any(|arg| arg == "--json") {
+        let report = serde_json::json!({
+            "schema": "torcular.signatures.v1",
+            "file_len": file_len,
+            "signatures": signatures.iter().map(entry).collect::<Vec<_>>(),
+        });
+        return match print_json_pretty(&report) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("torcular signatures: JSON: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    if signatures.is_empty() {
+        println!("no signature fields");
+        return ExitCode::SUCCESS;
+    }
+    for signature in &signatures {
+        if !signature.signed {
+            println!("{}: unsigned", signature.name);
+            continue;
+        }
+        let covered =
+            torcular_content::byte_range_covers_document(&signature.byte_range, file_len);
+        println!(
+            "{}: signed sub_filter={} filter={} range={:?} covers_document={} signer={} reason={}",
+            signature.name,
+            signature.sub_filter.as_deref().unwrap_or("?"),
+            signature.filter.as_deref().unwrap_or("?"),
+            signature.byte_range,
+            covered,
+            signature.signer_name.as_deref().unwrap_or(""),
+            signature.reason.as_deref().unwrap_or(""),
+        );
     }
     ExitCode::SUCCESS
 }
