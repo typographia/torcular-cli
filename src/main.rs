@@ -26,7 +26,7 @@ Usage:
   torcular links <file>                 list link annotations
                      [--json]
   torcular annotate <file> --json SPEC --out PDF
-                     [--incremental]   create Ink/Caret/Stamp annotations
+                     [--incremental]   create Ink/Caret/Stamp/Highlight annotations
   torcular forms <file>                 list AcroForm fields and their /AA scripts
                      [--json] [--xfdf-out FILE | --xfdf-in FILE --out PDF]
                      [--rv-appearance --out PDF]
@@ -6597,9 +6597,13 @@ fn apply_annotation_spec(
             .and_then(|value| value.as_str())
             .ok_or("annotation needs a type")?;
         let page = entry.get("page").and_then(|value| value.as_u64()).unwrap_or(1) as u32;
-        let rect = json_rect(entry.get("rect").ok_or("annotation needs a rect")?)?;
+        let rect = match entry.get("rect") {
+            Some(value) => Some(json_rect(value)?),
+            None => None,
+        };
         match kind {
             "ink" => {
+                let rect = rect.ok_or("ink needs a rect")?;
                 let strokes = entry
                     .get("strokes")
                     .and_then(|value| value.as_array())
@@ -6640,6 +6644,7 @@ fn apply_annotation_spec(
                 torcular_write::annotation::create_ink_annotation(document, &spec)?;
             }
             "caret" => {
+                let rect = rect.ok_or("caret needs a rect")?;
                 let spec = torcular_write::annotation::CaretAnnotation {
                     page,
                     rect,
@@ -6656,6 +6661,7 @@ fn apply_annotation_spec(
                 torcular_write::annotation::create_caret_annotation(document, &spec)?;
             }
             "stamp" => {
+                let rect = rect.ok_or("stamp needs a rect")?;
                 let name = entry
                     .get("name")
                     .and_then(|value| value.as_str())
@@ -6675,6 +6681,29 @@ fn apply_annotation_spec(
                         .map(str::to_string),
                 };
                 torcular_write::annotation::create_stamp_annotation(document, &spec)?;
+            }
+            "highlight" => {
+                let rects = entry
+                    .get("rects")
+                    .and_then(|value| value.as_array())
+                    .ok_or("highlight needs rects")?
+                    .iter()
+                    .map(json_rect)
+                    .collect::<Result<Vec<_>, String>>()?;
+                let spec = torcular_write::annotation::HighlightAnnotation {
+                    page,
+                    rects,
+                    color: json_colour(entry.get("color")),
+                    opacity: entry
+                        .get("opacity")
+                        .and_then(|value| value.as_f64())
+                        .unwrap_or(0.4) as f32,
+                    contents: entry
+                        .get("contents")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string),
+                };
+                torcular_write::annotation::create_highlight_annotation(document, &spec)?;
             }
             other => return Err(format!("unknown annotation type {other}")),
         }
