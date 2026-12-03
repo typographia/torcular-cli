@@ -48,6 +48,8 @@ Usage:
                                         (--run needs the js-qjs cargo feature)
   torcular xfa <file>                   read static XFA packets and data
                      [--json] [--packet NAME]
+  torcular export <file> --out DIR [--dpi 144] [--pages N[-M],...] [--prefix NAME]
+                                        export pages as PNG files
   torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
                      [--font-dir DIR] [--eager] [--fast-png] [--xfa-no-wrap-fixed]
                      [--parallel N]     native horizontal-band scheduling (default: auto, <=4)
@@ -289,6 +291,15 @@ fn main() -> ExitCode {
             _ => {
                 eprintln!(
                     "usage: torcular write <in> <out> [--full] [--xfa-pages [--keep-xfa] [--xfa-no-wrap-fixed]] [--font-dir DIR]"
+                );
+                ExitCode::from(2)
+            }
+        },
+        Some("export") => match args.get(1) {
+            Some(path) => export_pages(path, &args),
+            None => {
+                eprintln!(
+                    "usage: torcular export <file> --out DIR [--dpi 144] [--pages N[-M],...] [--prefix NAME]"
                 );
                 ExitCode::from(2)
             }
@@ -553,6 +564,68 @@ fn print_info(
 /// one-line clamp.
 fn wrap_fixed_default(args: &[String]) -> bool {
     !args.iter().any(|arg| arg == "--xfa-no-wrap-fixed")
+}
+
+/// Render every selected page to a PNG in --out DIR.
+fn export_pages(path: &str, args: &[String]) -> ExitCode {
+    let Some(directory) = flag_value(args, "--out") else {
+        eprintln!("torcular export: --out DIR is required");
+        return ExitCode::from(2);
+    };
+    let dpi = flag_value(args, "--dpi")
+        .and_then(|value| value.parse::<f32>().ok())
+        .unwrap_or(144.0);
+    let filter = match parse_page_range(flag_value(args, "--pages")) {
+        Ok(filter) => filter,
+        Err(message) => {
+            eprintln!("torcular export: --pages: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    let prefix = flag_value(args, "--prefix")
+        .map(str::to_string)
+        .or_else(|| {
+            std::path::Path::new(path)
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "page".to_string());
+    let pages = match torcular_syntax::LazyDocument::open_file_with_password(path, password(args)) {
+        Ok(lazy) => match torcular_content::document_info(lazy.shell()) {
+            Ok(info) => info.pages,
+            Err(error) => {
+                eprintln!("torcular export: {path}: page tree: {error}");
+                return ExitCode::from(1);
+            }
+        },
+        Err(error) => {
+            eprintln!("torcular export: {path}: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(error) = std::fs::create_dir_all(directory) {
+        eprintln!("torcular export: {directory}: {error}");
+        return ExitCode::from(1);
+    }
+    let mut failures = 0;
+    for page in pages {
+        if let Some(filter) = &filter {
+            if !filter.contains(&page.index) {
+                continue;
+            }
+        }
+        let output = std::path::Path::new(directory)
+            .join(format!("{prefix}-{}.png", page.index));
+        let output = output.to_string_lossy().into_owned();
+        if render_page(path, page.index, dpi, &output, args) != ExitCode::SUCCESS {
+            failures += 1;
+        }
+    }
+    if failures > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 fn render_page(path: &str, page_number: u32, dpi: f32, output: &str, args: &[String]) -> ExitCode {
