@@ -40,6 +40,7 @@ Usage:
                      [--json] [--packet NAME]
   torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
                      [--font-dir DIR] [--eager] [--fast-png] [--xfa-no-wrap-fixed]
+                     [--parallel N]     native horizontal-band scheduling
                      [--type-map FILE]   write a content-kind map (text/image/vector/tiling/shading)
                      [--annotations screen|print|all]  annotation /F visibility mode
   torcular write <in> <out>             write a PDF (M3)
@@ -685,7 +686,15 @@ fn render_page_document(
     }
     let (_layout, display_list) = interpreter.finish_page();
     let viewport = torcular_render::Viewport::from_page_box(&page.page_box, dpi);
-    let pixmap = match torcular_render::render(&display_list, &viewport) {
+    let parallel = flag_value(args, "--parallel")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let pixmap = if parallel > 1 {
+        torcular_render::render_parallel(&display_list, &viewport, parallel)
+    } else {
+        torcular_render::render(&display_list, &viewport)
+    };
+    let pixmap = match pixmap {
         Ok(pixmap) => pixmap,
         Err(err) => {
             eprintln!("torcular render: {err}");
