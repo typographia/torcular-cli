@@ -7033,7 +7033,8 @@ fn show_js(path: &str, args: &[String]) -> ExitCode {
                 .map(torcular_js::JsValue::String)
                 .unwrap_or(torcular_js::JsValue::String(String::new()));
             let event = torcular_js::FieldEvent::new(field.name.clone(), value)
-                .with_target(field.name.clone());
+                .with_target(field.name.clone())
+                .with_page(field.page.map(|page| page.saturating_sub(1)));
             let entries = fields
                 .iter()
                 .map(|candidate| {
