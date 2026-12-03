@@ -25,6 +25,8 @@ Usage:
                      [--json]
   torcular links <file>                 list link annotations
                      [--json]
+  torcular annotate <file> --json SPEC --out PDF
+                     [--incremental]   create Ink/Caret/Stamp annotations
   torcular forms <file>                 list AcroForm fields and their /AA scripts
                      [--json] [--xfdf-out FILE | --xfdf-in FILE --out PDF]
                      [--json]
@@ -175,6 +177,13 @@ fn main() -> ExitCode {
             Some(path) => show_links(path, &args),
             None => {
                 eprintln!("usage: torcular links <file> [--json]");
+                ExitCode::from(2)
+            }
+        },
+        Some("annotate") => match args.get(1) {
+            Some(path) => show_annotate(path, &args),
+            None => {
+                eprintln!("usage: torcular annotate <file> --json SPEC --out PDF [--incremental]");
                 ExitCode::from(2)
             }
         },
@@ -6401,6 +6410,178 @@ fn show_manifest(path: &str, args: &[String]) -> ExitCode {
         println!("page {} {}", page.index, page.content_sha256);
     }
     ExitCode::SUCCESS
+}
+
+fn show_annotate(path: &str, args: &[String]) -> ExitCode {
+    let Some(spec_path) = flag_value(args, "--json") else {
+        eprintln!("torcular annotate: --json SPEC is required");
+        return ExitCode::from(2);
+    };
+    let Some(output) = flag_value(args, "--out") else {
+        eprintln!("torcular annotate: --out PDF is required");
+        return ExitCode::from(2);
+    };
+    let spec_text = match std::fs::read_to_string(spec_path) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("torcular annotate: {spec_path}: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let spec: serde_json::Value = match serde_json::from_str(&spec_text) {
+        Ok(spec) => spec,
+        Err(error) => {
+            eprintln!("torcular annotate: {spec_path}: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("torcular annotate: {path}: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let incremental = args.iter().any(|arg| arg == "--incremental");
+    let written = torcular_write::annotation::write_with_edit(&file, incremental, |document| {
+        apply_annotation_spec(document, &spec)
+    });
+    match written {
+        Ok(bytes) => match std::fs::write(output, bytes) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("torcular annotate: {output}: {error}");
+                ExitCode::from(1)
+            }
+        },
+        Err(error) => {
+            eprintln!("torcular annotate: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn json_rect(value: &serde_json::Value) -> Result<[f32; 4], String> {
+    let array = value.as_array().ok_or("rect must be an array")?;
+    if array.len() != 4 {
+        return Err("rect must have four numbers".to_string());
+    }
+    let mut rect = [0.0f32; 4];
+    for (slot, item) in rect.iter_mut().zip(array) {
+        *slot = item.as_f64().ok_or("rect values must be numbers")? as f32;
+    }
+    Ok(rect)
+}
+
+fn json_colour(value: Option<&serde_json::Value>) -> [f32; 3] {
+    let mut colour = [0.0f32; 3];
+    if let Some(array) = value.and_then(|value| value.as_array()) {
+        for (slot, item) in colour.iter_mut().zip(array) {
+            *slot = item.as_f64().unwrap_or(0.0) as f32;
+        }
+    }
+    colour
+}
+
+fn apply_annotation_spec(
+    document: &mut torcular_syntax::Document,
+    spec: &serde_json::Value,
+) -> Result<(), String> {
+    let entries = spec
+        .get("annotations")
+        .and_then(|value| value.as_array())
+        .or_else(|| spec.as_array())
+        .ok_or("spec needs an annotations array")?;
+    for entry in entries {
+        let kind = entry
+            .get("type")
+            .and_then(|value| value.as_str())
+            .ok_or("annotation needs a type")?;
+        let page = entry.get("page").and_then(|value| value.as_u64()).unwrap_or(1) as u32;
+        let rect = json_rect(entry.get("rect").ok_or("annotation needs a rect")?)?;
+        match kind {
+            "ink" => {
+                let strokes = entry
+                    .get("strokes")
+                    .and_then(|value| value.as_array())
+                    .ok_or("ink needs strokes")?
+                    .iter()
+                    .map(|stroke| {
+                        stroke
+                            .as_array()
+                            .ok_or("stroke must be an array")?
+                            .iter()
+                            .map(|point| {
+                                let point = point.as_array().ok_or("point must be an array")?;
+                                if point.len() != 2 {
+                                    return Err("point needs x and y".to_string());
+                                }
+                                Ok([
+                                    point[0].as_f64().unwrap_or(0.0) as f32,
+                                    point[1].as_f64().unwrap_or(0.0) as f32,
+                                ])
+                            })
+                            .collect::<Result<Vec<_>, String>>()
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                let spec = torcular_write::annotation::InkAnnotation {
+                    page,
+                    rect,
+                    strokes,
+                    color: json_colour(entry.get("color")),
+                    border_width: entry
+                        .get("width")
+                        .and_then(|value| value.as_f64())
+                        .unwrap_or(1.5) as f32,
+                    opacity: entry
+                        .get("opacity")
+                        .and_then(|value| value.as_f64())
+                        .unwrap_or(1.0) as f32,
+                };
+                torcular_write::annotation::create_ink_annotation(document, &spec)?;
+            }
+            "caret" => {
+                let spec = torcular_write::annotation::CaretAnnotation {
+                    page,
+                    rect,
+                    color: json_colour(entry.get("color")),
+                    opacity: entry
+                        .get("opacity")
+                        .and_then(|value| value.as_f64())
+                        .unwrap_or(1.0) as f32,
+                    contents: entry
+                        .get("contents")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string),
+                };
+                torcular_write::annotation::create_caret_annotation(document, &spec)?;
+            }
+            "stamp" => {
+                let name = entry
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .ok_or("stamp needs a name")?;
+                let appearance = entry
+                    .get("appearance")
+                    .and_then(|value| value.as_str())
+                    .ok_or("stamp needs appearance content")?;
+                let spec = torcular_write::annotation::StampAnnotation {
+                    page,
+                    rect,
+                    name: name.to_string(),
+                    appearance: appearance.as_bytes().to_vec(),
+                    contents: entry
+                        .get("contents")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string),
+                };
+                torcular_write::annotation::create_stamp_annotation(document, &spec)?;
+            }
+            other => return Err(format!("unknown annotation type {other}")),
+        }
+    }
+    Ok(())
 }
 
 fn show_a11y(path: &str, args: &[String]) -> ExitCode {
