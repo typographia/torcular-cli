@@ -11,7 +11,7 @@ Usage:
   torcular layout dump <file> [page]    dump the layout IR as JSON (M1)
                      [--font-dir DIR] [--eager] [--items] [--xfa-no-wrap-fixed]
   torcular layout items <file> [page]   item-level layout for translation/OCR fusion
-                     (schema torcular.layout-items.v3)
+                     (schema torcular.layout-items.v4)
   torcular layout regions <file> [page] text lines plus preserved graphic regions
                      (schema torcular.layout-regions.v1)
   torcular text <file> [page]           extract line text (M1)
@@ -4796,7 +4796,7 @@ fn layout_dump_page(
             let media = &page.page_box.media;
             let crop = &page.page_box.crop;
             let report = serde_json::json!({
-                "schema": "torcular.layout-items.v3",
+                "schema": "torcular.layout-items.v4",
                 "page": page.index,
                 "units": "pt",
                 "origin": "bottom-left",
