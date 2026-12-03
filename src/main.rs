@@ -29,6 +29,7 @@ Usage:
                      [--incremental]   create Ink/Caret/Stamp annotations
   torcular forms <file>                 list AcroForm fields and their /AA scripts
                      [--json] [--xfdf-out FILE | --xfdf-in FILE --out PDF]
+                     [--rv-appearance --out PDF]
                      [--json]
   torcular signatures <file>            list signature fields and verify detached CMS
                      [--json] [--trust-store FILE] [--ocsp DER]...
@@ -6209,6 +6210,30 @@ fn show_forms(path: &str, args: &[String]) -> ExitCode {
         }
     };
     let fields = torcular_content::document_form_fields(&document);
+
+    if args.iter().any(|arg| arg == "--rv-appearance") {
+        let Some(output) = flag_value(args, "--out") else {
+            eprintln!("torcular forms: --rv-appearance requires --out <pdf>");
+            return ExitCode::from(2);
+        };
+        let incremental = args.iter().any(|arg| arg == "--incremental");
+        let written = torcular_write::annotation::write_with_edit(&file, incremental, |document| {
+            torcular_write::annotation::refresh_rich_text_appearances(document).map(|_| ())
+        });
+        return match written {
+            Ok(bytes) => match std::fs::write(output, bytes) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("torcular forms: {output}: {error}");
+                    ExitCode::from(1)
+                }
+            },
+            Err(error) => {
+                eprintln!("torcular forms: {error}");
+                ExitCode::from(1)
+            }
+        };
+    }
 
     if let Some(output) = flag_value(args, "--xfdf-out") {
         let xml = torcular_write::xfdf::export(&fields);
