@@ -40,7 +40,7 @@ Usage:
                      [--json] [--packet NAME]
   torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
                      [--font-dir DIR] [--eager] [--fast-png] [--xfa-no-wrap-fixed]
-                     [--parallel N]     native horizontal-band scheduling
+                     [--parallel N]     native horizontal-band scheduling (default: auto, <=4)
                      [--type-map FILE]   write a content-kind map (text/image/vector/tiling/shading)
                      [--annotations screen|print|all]  annotation /F visibility mode
   torcular write <in> <out>             write a PDF (M3)
@@ -687,8 +687,18 @@ fn render_page_document(
     let (_layout, display_list) = interpreter.finish_page();
     let viewport = torcular_render::Viewport::from_page_box(&page.page_box, dpi);
     let parallel = flag_value(args, "--parallel")
+        .map(str::to_string)
+        .or_else(|| std::env::var("TORCULAR_RENDER_PARALLEL").ok())
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
+        .unwrap_or_else(|| {
+            let pixels = u64::from(viewport.pixel_width()) * u64::from(viewport.pixel_height());
+            if pixels >= 512 * 512 {
+                std::thread::available_parallelism()
+                    .map_or(1, |threads| threads.get().min(4))
+            } else {
+                1
+            }
+        });
     let pixmap = if parallel > 1 {
         torcular_render::render_parallel(&display_list, &viewport, parallel)
     } else {
