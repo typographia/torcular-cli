@@ -37,6 +37,8 @@ Usage:
                      [--json] [--page N]
   torcular a11y <file>                  accessibility report over the structure tree
                      [--json]
+  torcular manifest <file>              canonical content hash manifest
+                     [--json]
   torcular js <file>                    list field JavaScript actions
                      [--json] [--field NAME --run calculate|format|validate|keystroke]
                                         (--run needs the js-qjs cargo feature)
@@ -207,6 +209,13 @@ fn main() -> ExitCode {
             Some(path) => show_a11y(path, &args),
             None => {
                 eprintln!("usage: torcular a11y <file> [--json]");
+                ExitCode::from(2)
+            }
+        },
+        Some("manifest") => match args.get(1) {
+            Some(path) => show_manifest(path, &args),
+            None => {
+                eprintln!("usage: torcular manifest <file> [--json]");
                 ExitCode::from(2)
             }
         },
@@ -6323,6 +6332,61 @@ fn forms_listing(
 }
 
 /// Dumps the Tagged PDF structure tree (plain text or JSON).
+fn show_manifest(path: &str, args: &[String]) -> ExitCode {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("torcular manifest: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes.clone());
+    let document = match open_document(&file, args) {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("torcular manifest: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    drop(file);
+    let manifest = torcular_content::document_manifest(&document, &bytes);
+    if args.iter().any(|arg| arg == "--json") {
+        let pages = manifest
+            .pages
+            .iter()
+            .map(|page| {
+                serde_json::json!({
+                    "index": page.index,
+                    "contentSha256": page.content_sha256,
+                })
+            })
+            .collect::<Vec<_>>();
+        let json = serde_json::json!({
+            "rootSha256": manifest.root_sha256,
+            "fileSha256": manifest.file_sha256,
+            "bytes": manifest.bytes,
+            "version": manifest.version,
+            "pages": pages,
+        });
+        return match print_json_pretty(&json) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("torcular manifest: JSON: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    println!("root {}", manifest.root_sha256);
+    println!(
+        "file {} ({} bytes, PDF {})",
+        manifest.file_sha256, manifest.bytes, manifest.version
+    );
+    for page in &manifest.pages {
+        println!("page {} {}", page.index, page.content_sha256);
+    }
+    ExitCode::SUCCESS
+}
+
 fn show_a11y(path: &str, args: &[String]) -> ExitCode {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
