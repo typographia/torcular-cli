@@ -4862,6 +4862,7 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
     let map = args.iter().any(|arg| arg == "--map");
     let blocks = args.iter().any(|arg| arg == "--blocks");
     let chunks = args.iter().any(|arg| arg == "--chunks");
+    let plain_output = !json && !map && !blocks && !chunks;
     if json && map || chunks && (json || map || blocks) {
         eprintln!("torcular text: --json, --map and --chunks cannot be combined");
         return ExitCode::from(2);
@@ -4920,6 +4921,50 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
                             args,
                         );
                     }
+                } else if plain_output && pages.len() > 1 {
+                    // Multi-page plain text is the memory-sensitive scan:
+                    // load one page document at a time instead of the whole
+                    // file.  JSON/map/chunks still take the eager path because
+                    // they need one document-wide output object.
+                    let mut first = true;
+                    for page in &pages {
+                        let document = if order == TextOrder::Structure {
+                            lazy.page_document_with_structure(page.object_id)
+                        } else {
+                            lazy.page_document(page.object_id)
+                        };
+                        let Ok(document) = document else {
+                            eprintln!(
+                                "warning: page {}: cannot load page document",
+                                page.index
+                            );
+                            continue;
+                        };
+                        if !first {
+                            println!();
+                        }
+                        first = false;
+                        let one_info = torcular_content::DocumentInfo {
+                            version: info.version.clone(),
+                            pages: vec![page.clone()],
+                            diagnostics: Vec::new(),
+                        };
+                        let result = emit_text_pages(
+                            path,
+                            &document,
+                            &one_info,
+                            Some(page.index),
+                            &None,
+                            false,
+                            false,
+                            false,
+                            args,
+                        );
+                        if result != ExitCode::SUCCESS {
+                            return result;
+                        }
+                    }
+                    return ExitCode::SUCCESS;
                 }
             }
         }
