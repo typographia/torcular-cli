@@ -27,8 +27,8 @@ Usage:
   torcular forms <file>                 list AcroForm fields and their /AA scripts
                      [--json] [--xfdf-out FILE | --xfdf-in FILE --out PDF]
                      [--json]
-  torcular signatures <file>            list signature fields (range/filter/metadata, no crypto verify)
-                     [--json]
+  torcular signatures <file>            list signature fields and verify detached CMS
+                     [--json] [--trust-sha256 HASH]...
   torcular attachments <file>           list embedded files
                      [--json] [--save DIR]
   torcular structure <file>             dump the Tagged PDF structure tree
@@ -5674,10 +5674,18 @@ fn show_signatures(path: &str, args: &[String]) -> ExitCode {
         }
     };
     let signatures = torcular_content::document_signatures(&document);
+    let pinned = flag_values(args, "--trust-sha256");
+    let trust: Box<dyn torcular_content::SignatureTrustProvider> = if pinned.is_empty() {
+        Box::new(torcular_content::NoTrust)
+    } else {
+        Box::new(torcular_content::FingerprintTrust::new(
+            pinned.into_iter().map(str::to_string),
+        ))
+    };
     let entry = |signature: &torcular_content::SignatureField| {
         let covered =
             torcular_content::byte_range_covers_document(&signature.byte_range, file_len);
-        let verification = signature.verify(&bytes);
+        let verification = signature.verify_with_trust(&bytes, trust.as_ref());
         serde_json::json!({
             "name": signature.name,
             "signed": signature.signed,
@@ -5700,6 +5708,8 @@ fn show_signatures(path: &str, args: &[String]) -> ExitCode {
                 "digest_algorithm": verification.digest_algorithm,
                 "signed_attributes": verification.signed_attributes,
                 "certificate_trusted": verification.certificate_trusted,
+                "trust_error": verification.trust_error,
+                "signer_sha256": verification.signer_sha256,
             },
         })
     };
@@ -5728,7 +5738,7 @@ fn show_signatures(path: &str, args: &[String]) -> ExitCode {
         }
         let covered =
             torcular_content::byte_range_covers_document(&signature.byte_range, file_len);
-        let verification = signature.verify(&bytes);
+        let verification = signature.verify_with_trust(&bytes, trust.as_ref());
         println!(
             "{}: signed sub_filter={} filter={} range={:?} covers_document={} verified={} status={} trusted={} signer={} reason={}",
             signature.name,
@@ -5744,6 +5754,9 @@ fn show_signatures(path: &str, args: &[String]) -> ExitCode {
         );
         if let Some(error) = verification.error.as_deref() {
             println!("  verification error: {error}");
+        }
+        if let Some(error) = verification.trust_error.as_deref() {
+            println!("  trust error: {error}");
         }
     }
     ExitCode::SUCCESS

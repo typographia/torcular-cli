@@ -1,11 +1,12 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-fn signatures(path: &std::path::Path) -> serde_json::Value {
+fn signatures_with(path: &std::path::Path, extra: &[&str]) -> serde_json::Value {
     let output = Command::new(env!("CARGO_BIN_EXE_torcular"))
         .arg("signatures")
         .arg(path)
         .arg("--json")
+        .args(extra)
         .output()
         .expect("run torcular signatures");
     assert!(
@@ -14,6 +15,10 @@ fn signatures(path: &std::path::Path) -> serde_json::Value {
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).expect("signature JSON")
+}
+
+fn signatures(path: &std::path::Path) -> serde_json::Value {
+    signatures_with(path, &[])
 }
 
 #[test]
@@ -29,6 +34,19 @@ fn verifies_a_signed_pdf_and_detects_mutated_bytes() {
     assert_eq!(
         first["verification"]["signer_subject"],
         "CN=test-pdf-signer"
+    );
+    let fingerprint = first["verification"]["signer_sha256"]
+        .as_str()
+        .expect("signer fingerprint");
+    let trusted = signatures_with(&fixture, &["--trust-sha256", fingerprint]);
+    assert_eq!(
+        trusted["signatures"][0]["verification"]["certificate_trusted"],
+        true
+    );
+    let untrusted = signatures_with(&fixture, &["--trust-sha256", "0000"]);
+    assert_eq!(
+        untrusted["signatures"][0]["verification"]["certificate_trusted"],
+        false
     );
 
     let mut bytes = std::fs::read(&fixture).unwrap();
