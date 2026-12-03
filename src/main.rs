@@ -305,13 +305,8 @@ fn lazy_page(
     path: &str,
     page_number: u32,
     password: Option<&str>,
-) -> Option<(
-    torcular_syntax::Document,
-    torcular_content::PageInfo,
-    usize,
-)> {
-    let mut lazy =
-        torcular_syntax::LazyDocument::open_file_with_password(path, password).ok()?;
+) -> Option<(torcular_syntax::Document, torcular_content::PageInfo, usize)> {
+    let mut lazy = torcular_syntax::LazyDocument::open_file_with_password(path, password).ok()?;
     let info = torcular_content::document_info(lazy.shell()).ok()?;
     let page = info
         .pages
@@ -349,18 +344,10 @@ fn info(path: &str, args: &[String]) -> ExitCode {
                 let file_len = std::fs::metadata(path)
                     .map(|metadata| metadata.len() as usize)
                     .unwrap_or(0);
-                if let Ok(document) =
-                    lazy.catalog_document(&[b"Metadata", b"PageLabels"])
-                {
+                if let Ok(document) = lazy.catalog_document(&[b"Metadata", b"PageLabels"]) {
                     let encrypted = document.was_encrypted() || document.is_encrypted();
                     return print_info(
-                        path,
-                        file_len,
-                        version,
-                        &document,
-                        encrypted,
-                        encrypted,
-                        None,
+                        path, file_len, version, &document, encrypted, encrypted, None,
                     );
                 }
             }
@@ -693,8 +680,7 @@ fn render_page_document(
         .unwrap_or_else(|| {
             let pixels = u64::from(viewport.pixel_width()) * u64::from(viewport.pixel_height());
             if pixels >= 512 * 512 {
-                std::thread::available_parallelism()
-                    .map_or(1, |threads| threads.get().min(4))
+                std::thread::available_parallelism().map_or(1, |threads| threads.get().min(4))
             } else {
                 1
             }
@@ -953,7 +939,9 @@ fn run_page_or_xfa_with_options(
             Ok(())
         }
         torcular_content::XfaPaintOutcome::Failed(message) => {
-            eprintln!("warning: {label}: XFA layout failed: {message}; using the page content stream");
+            eprintln!(
+                "warning: {label}: XFA layout failed: {message}; using the page content stream"
+            );
             interpreter.run_page(document, page.object_id)
         }
         torcular_content::XfaPaintOutcome::NotXfa => interpreter.run_page(document, page.object_id),
@@ -1041,7 +1029,10 @@ enum TextOrder {
 }
 
 fn parse_text_order(args: &[String]) -> Result<TextOrder, String> {
-    if args.iter().any(|arg| arg == "--reading-order" || arg == "--structure") {
+    if args
+        .iter()
+        .any(|arg| arg == "--reading-order" || arg == "--structure")
+    {
         return Ok(TextOrder::Structure);
     }
     let value = args
@@ -1177,7 +1168,10 @@ fn tables_cli(path: &str, args: &[String]) -> ExitCode {
                 for table in tables {
                     println!(
                         "page {number}: box {} lines {} rows {} sample {:?}",
-                        table.get("box").map(|box_| box_.to_string()).unwrap_or_default(),
+                        table
+                            .get("box")
+                            .map(|box_| box_.to_string())
+                            .unwrap_or_default(),
                         table.get("lines").and_then(|v| v.as_u64()).unwrap_or(0),
                         table.get("rows").and_then(|v| v.as_u64()).unwrap_or(0),
                         table.get("sample").and_then(|v| v.as_str()).unwrap_or(""),
@@ -1215,7 +1209,10 @@ fn load_cell_grid(path: &str) -> Result<Vec<Vec<torcular_layout::TableGrid>>, St
         return Ok(pages);
     };
     for entry in entries {
-        let page = entry.get("page").and_then(|page| page.as_u64()).unwrap_or(0) as usize;
+        let page = entry
+            .get("page")
+            .and_then(|page| page.as_u64())
+            .unwrap_or(0) as usize;
         if page == 0 {
             continue;
         }
@@ -1266,9 +1263,7 @@ fn auto_detect_cjk_font(lang: &str) -> Result<Vec<u8>, String> {
             // The first 12 bytes are the TTC header; then the table
             // directory offsets. We accept the whole TTC: our font parser
             // handles collections by reading the first face.
-            eprintln!(
-                "torcular translate-dual: using system font {path} for {lang}"
-            );
+            eprintln!("torcular translate-dual: using system font {path} for {lang}");
             return Ok(bytes);
         }
     }
@@ -1399,12 +1394,12 @@ fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
         ),
     };
     let (out_bytes, report) = match result {
-            Ok(result) => result,
-            Err(err) => {
-                eprintln!("torcular translate-dual: {input}: {err}");
-                return ExitCode::from(1);
-            }
-        };
+        Ok(result) => result,
+        Err(err) => {
+            eprintln!("torcular translate-dual: {input}: {err}");
+            return ExitCode::from(1);
+        }
+    };
     let out_bytes = if mono {
         match torcular_write::translate::strip_source_pages(&out_bytes) {
             Ok(mono) => mono,
@@ -1527,9 +1522,7 @@ impl TranslateMap {
         Ok(Self::Flat(flat))
     }
 
-    fn parse_v2(
-        object: &serde_json::Map<String, serde_json::Value>,
-    ) -> Result<Self, String> {
+    fn parse_v2(object: &serde_json::Map<String, serde_json::Value>) -> Result<Self, String> {
         if let Some(schema) = object.get("schema") {
             let schema = schema
                 .as_str()
@@ -1569,9 +1562,7 @@ impl TranslateMap {
                     .get("bbox")
                     .and_then(serde_json::Value::as_array)
                     .filter(|bbox| bbox.len() == 4)
-                    .ok_or_else(|| {
-                        format!("{label}.bbox: expected [left, bottom, right, top]")
-                    })?;
+                    .ok_or_else(|| format!("{label}.bbox: expected [left, bottom, right, top]"))?;
                 let mut box_ = [0.0f64; 4];
                 for (value, slot) in bbox.iter().zip(box_.iter_mut()) {
                     *slot = value
@@ -1607,9 +1598,7 @@ impl TranslateMap {
                     Some(value) => Some(
                         value
                             .as_str()
-                            .ok_or_else(|| {
-                                format!("{label}.continuation: expected a string")
-                            })?
+                            .ok_or_else(|| format!("{label}.continuation: expected a string"))?
                             .to_string(),
                     ),
                     None => None,
@@ -1720,9 +1709,7 @@ impl TranslateMap {
         let mut by_source = None;
         let key = normalize_whitespace(source);
         for (index, segment) in segments.iter().enumerate() {
-            if used.get(index).copied().unwrap_or(true)
-                || segment.target.trim().is_empty()
-            {
+            if used.get(index).copied().unwrap_or(true) || segment.target.trim().is_empty() {
                 continue;
             }
             if by_path.is_none() && segment.field_path.as_deref() == Some(path) {
@@ -1956,13 +1943,14 @@ fn plan_xfa_datasets(
     serde_json::Value,
 )> {
     let values = {
-        let form = torcular_xfa::XfaForm::from_document(document).ok().flatten()?;
+        let form = torcular_xfa::XfaForm::from_document(document)
+            .ok()
+            .flatten()?;
         form.dataset_packet()?;
         form.dataset_values()
     };
 
-    let mut targets: std::collections::BTreeMap<String, String> =
-        std::collections::BTreeMap::new();
+    let mut targets: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     let mut edits: Vec<torcular_xfa::DatasetEdit> = Vec::new();
     let mut unmatched_fields: Vec<serde_json::Value> = Vec::new();
     for value in values {
@@ -2251,15 +2239,14 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
         // comes from its content stream keeps the normal overlay path.
         let xfa_painted = !xfa_dataset_sources.is_empty()
             && torcular_content::page_is_xfa_fallback(&document, page.object_id);
-        let mut interpreter =
-            torcular_content::Interpreter::for_page_with_search_and_fonts(
-                &document,
-                page.object_id,
-                page.index,
-                page.page_box.clone(),
-                &search,
-                &mut font_cache,
-            );
+        let mut interpreter = torcular_content::Interpreter::for_page_with_search_and_fonts(
+            &document,
+            page.object_id,
+            page.index,
+            page.page_box.clone(),
+            &search,
+            &mut font_cache,
+        );
         interpreter.set_duplicate_flags(false);
         interpreter.set_line_text(false);
         interpreter.set_paint_glyphs(false);
@@ -2301,8 +2288,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 let mut unsupported_lines = 0usize;
                 let mut unsupported_source: Vec<String> = Vec::new();
                 for (index, line) in block.lines.iter().enumerate() {
-                    if xfa_painted
-                        && xfa_dataset_sources.contains(line_text(&layout, line).trim())
+                    if xfa_painted && xfa_dataset_sources.contains(line_text(&layout, line).trim())
                     {
                         continue;
                     }
@@ -2358,12 +2344,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 }
                 let block_source = sources.join(" ");
                 let (target, matched_segment) = if map.is_v2() {
-                    match map.match_unit(
-                        page.index,
-                        &block.bbox,
-                        &block_source,
-                        &used_segments,
-                    ) {
+                    match map.match_unit(page.index, &block.bbox, &block_source, &used_segments) {
                         Some(index) => {
                             used_segments[index] = true;
                             let segment = map.segment(index).expect("matched segment");
@@ -2494,9 +2475,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 for (index, other) in layout.blocks.iter().enumerate() {
                     for line in &other.lines {
                         if index == block_index
-                            && supported
-                                .iter()
-                                .any(|kept| std::ptr::eq(*kept, line))
+                            && supported.iter().any(|kept| std::ptr::eq(*kept, line))
                         {
                             continue;
                         }
@@ -2700,12 +2679,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                         continue;
                     }
                     let (target, matched_segment) = if map.is_v2() {
-                        match map.match_unit(
-                            page.index,
-                            &line.bbox,
-                            &source,
-                            &used_segments,
-                        ) {
+                        match map.match_unit(page.index, &line.bbox, &source, &used_segments) {
                             Some(index) => {
                                 used_segments[index] = true;
                                 let segment = map.segment(index).expect("matched segment");
@@ -2925,8 +2899,10 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 if !matches!(widget.field_type.as_deref(), Some("Tx")) {
                     match widget.field_type.as_deref() {
                         Some("Ch") => {
-                            let selections =
-                                torcular_write::annotation::choice_selections(&document, widget.widget);
+                            let selections = torcular_write::annotation::choice_selections(
+                                &document,
+                                widget.widget,
+                            );
                             if selections.is_empty() {
                                 widgets_skipped.push(skip("empty_value", None));
                                 continue;
@@ -2936,8 +2912,10 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                             // rows too, and a combo keeps the other choices in
                             // /Opt.  Match each row once by display, then by
                             // export, so /V can reuse the selected row's target.
-                            let options =
-                                torcular_write::annotation::choice_options(&document, widget.widget);
+                            let options = torcular_write::annotation::choice_options(
+                                &document,
+                                widget.widget,
+                            );
                             let mut option_targets: Vec<Option<String>> = vec![None; options.len()];
                             let mut matched = false;
                             for (slot, option) in option_targets.iter_mut().zip(&options) {
@@ -2993,20 +2971,19 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                                 }));
                                 continue;
                             }
-                            let option_edits: Vec<
-                                torcular_write::annotation::ChoiceOption,
-                            > = options
-                                .iter()
-                                .zip(&option_targets)
-                                .filter_map(|(option, target)| {
-                                    target.as_ref().map(|target| {
-                                        torcular_write::annotation::ChoiceOption {
-                                            index: option.index as usize,
-                                            display: target.clone(),
-                                        }
+                            let option_edits: Vec<torcular_write::annotation::ChoiceOption> =
+                                options
+                                    .iter()
+                                    .zip(&option_targets)
+                                    .filter_map(|(option, target)| {
+                                        target.as_ref().map(|target| {
+                                            torcular_write::annotation::ChoiceOption {
+                                                index: option.index as usize,
+                                                display: target.clone(),
+                                            }
+                                        })
                                     })
-                                })
-                                .collect();
+                                    .collect();
                             let options_translated = option_edits.len();
                             let edit = torcular_write::annotation::WidgetValueEdit {
                                 page: page.index,
@@ -3023,9 +3000,10 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                             ) {
                                 let mut value = skip(problem.reason, problem.detail.clone());
                                 if !problem.missing_glyphs.is_empty() {
-                                    value["missing_glyphs"] = serde_json::json!(
-                                        problem.missing_glyphs.iter().collect::<String>()
-                                    );
+                                    value["missing_glyphs"] = serde_json::json!(problem
+                                        .missing_glyphs
+                                        .iter()
+                                        .collect::<String>());
                                 }
                                 widgets_skipped.push(value);
                                 continue;
@@ -3094,9 +3072,10 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                             ) {
                                 let mut value = skip(problem.reason, problem.detail.clone());
                                 if !problem.missing_glyphs.is_empty() {
-                                    value["missing_glyphs"] = serde_json::json!(
-                                        problem.missing_glyphs.iter().collect::<String>()
-                                    );
+                                    value["missing_glyphs"] = serde_json::json!(problem
+                                        .missing_glyphs
+                                        .iter()
+                                        .collect::<String>());
                                 }
                                 widgets_skipped.push(value);
                                 continue;
@@ -3206,10 +3185,9 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
             // supplied face; without one the writer skips it, so report the
             // skip here rather than claiming a translation that cannot render.
             if annotation.subtype == "FreeText" {
-                if let Some(problem) = torcular_write::annotation::preflight_free_text(
-                    target,
-                    font_data.as_deref(),
-                ) {
+                if let Some(problem) =
+                    torcular_write::annotation::preflight_free_text(target, font_data.as_deref())
+                {
                     let mut value = serde_json::json!({
                         "page": page.index,
                         "subtype": annotation.subtype,
@@ -3612,8 +3590,7 @@ fn strip_stats_json(
     search: &torcular_content::substitute::FontSearch,
 ) -> Vec<serde_json::Value> {
     let pages = document.get_pages();
-    let numbers: std::collections::BTreeSet<u32> =
-        overlay.iter().map(|item| item.page).collect();
+    let numbers: std::collections::BTreeSet<u32> = overlay.iter().map(|item| item.page).collect();
     let mut out = Vec::new();
     for page in numbers {
         let Some(page_id) = pages.get(&page).copied() else {
@@ -3761,11 +3738,7 @@ fn is_cjk_punctuation(ch: char) -> bool {
 
 /// Why a line cannot be reflowed horizontally: vertical writing, an RTL run
 /// or a non-horizontal angle.  All three leave the source untouched.
-fn unsupported_layout_reason(
-    vertical: bool,
-    rtl: bool,
-    orientation: i32,
-) -> Option<&'static str> {
+fn unsupported_layout_reason(vertical: bool, rtl: bool, orientation: i32) -> Option<&'static str> {
     if vertical {
         Some("vertical")
     } else if rtl {
@@ -3915,7 +3888,10 @@ fn wrap_text(
             }
             tokens.push(ch.to_string());
         } else if NUMBER_SUFFIX.contains(&ch)
-            && word.chars().last().is_some_and(|last| last.is_ascii_digit())
+            && word
+                .chars()
+                .last()
+                .is_some_and(|last| last.is_ascii_digit())
         {
             word.push(ch);
         } else {
@@ -4157,10 +4133,7 @@ enum GrowDir {
 }
 
 fn rects_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
-    a[0] < b[2] - 1e-6
-        && b[0] < a[2] - 1e-6
-        && a[1] < b[3] - 1e-6
-        && b[1] < a[3] - 1e-6
+    a[0] < b[2] - 1e-6 && b[0] < a[2] - 1e-6 && a[1] < b[3] - 1e-6 && b[1] < a[3] - 1e-6
 }
 
 /// Grows the box one step in the given direction, never past the limit, the
@@ -4193,7 +4166,10 @@ fn grow_once(
     if next == *bounds {
         return false;
     }
-    if obstacles.iter().any(|obstacle| rects_overlap(next, *obstacle)) {
+    if obstacles
+        .iter()
+        .any(|obstacle| rects_overlap(next, *obstacle))
+    {
         return false;
     }
     *bounds = next;
@@ -4219,9 +4195,8 @@ fn plan_reflow(
     obstacles: &[[f64; 4]],
     sources: &[ReflowLineInput],
 ) -> ReflowPlan {
-    let width_of = |value: &str, size: f32| {
-        measure.width_or_standard(font_data, value, f64::from(size))
-    };
+    let width_of =
+        |value: &str, size: f32| measure.width_or_standard(font_data, value, f64::from(size));
     // What a line may cover: the block box plus any degenerate source line
     // box it does not already contain, clipped to the page.
     let mut bounds = block;
@@ -4419,7 +4394,16 @@ fn legacy_reflow_box(
         line_height = f64::from(size) * 1.2;
         lines = wrap_text(measure, font_data, target, size, width);
     }
-    reflow_draw_box(measure, font_data, &lines, size, line_height, origin_x, start_y).map(|rect| {
+    reflow_draw_box(
+        measure,
+        font_data,
+        &lines,
+        size,
+        line_height,
+        origin_x,
+        start_y,
+    )
+    .map(|rect| {
         [
             rect.left as f64 / 1_000_000.0,
             rect.bottom as f64 / 1_000_000.0,
@@ -4588,7 +4572,6 @@ fn write_pdf(
     ExitCode::SUCCESS
 }
 
-
 fn layout_regions_page(
     path: &str,
     page: &torcular_content::PageInfo,
@@ -4706,12 +4689,7 @@ fn layout_regions_page(
     }
 }
 
-fn layout_dump(
-    path: &str,
-    page_number: u32,
-    args: &[String],
-    mode: LayoutMode,
-) -> ExitCode {
+fn layout_dump(path: &str, page_number: u32, args: &[String], mode: LayoutMode) -> ExitCode {
     if !force_eager(args) {
         if let Some((document, page, _pages)) = lazy_page(path, page_number, password(args)) {
             return layout_dump_page(path, &page, &document, args, mode);
@@ -4857,6 +4835,151 @@ fn layout_dump_page(
     }
 }
 
+#[derive(Default)]
+struct TextPageParts {
+    records: Vec<serde_json::Value>,
+    chunk: Option<serde_json::Value>,
+    map_keys: Vec<String>,
+}
+
+fn text_page_parts(
+    document: &torcular_syntax::Document,
+    page: &torcular_content::PageInfo,
+    order: TextOrder,
+    search: &torcular_content::FontSearch,
+    font_cache: &mut torcular_content::FontCache,
+    args: &[String],
+    blocks: bool,
+) -> Result<TextPageParts, String> {
+    let page_layout = torcular_layout::LayoutPage::new(page.index, page.page_box.clone());
+    let mut interpreter = torcular_content::Interpreter::for_text_with_search_and_fonts_on_page(
+        document,
+        page.object_id,
+        page_layout,
+        search,
+        font_cache,
+    );
+    interpreter.set_duplicate_flags(false);
+    interpreter.set_line_text(false);
+    interpreter.set_paint_glyphs(false);
+    run_page_or_xfa_with_options(
+        &mut interpreter,
+        document,
+        page,
+        search,
+        "text",
+        true,
+        true,
+        wrap_fixed_default(args),
+    )
+    .map_err(|error| error.to_string())?;
+    if interpreter.glyph_count() == 0
+        && torcular_content::page_is_xfa_fallback(document, page.object_id)
+    {
+        drop(interpreter);
+        let fallback_layout = torcular_layout::LayoutPage::new(page.index, page.page_box.clone());
+        let mut fallback = torcular_content::Interpreter::for_text_with_search_and_fonts_on_page(
+            document,
+            page.object_id,
+            fallback_layout,
+            search,
+            font_cache,
+        );
+        fallback.set_duplicate_flags(false);
+        fallback.set_line_text(false);
+        fallback.set_paint_glyphs(false);
+        fallback
+            .run_page(document, page.object_id)
+            .map_err(|error| error.to_string())?;
+        interpreter = fallback;
+    }
+    let layout = if blocks {
+        interpreter.finish()
+    } else {
+        interpreter.finish_ungrouped()
+    };
+    let mut parts = TextPageParts::default();
+    if blocks {
+        for block in &layout.blocks {
+            let sources = block
+                .lines
+                .iter()
+                .map(|line| line_text(&layout, line))
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>();
+            if !sources.is_empty() {
+                parts.map_keys.push(sources.join(" "));
+            }
+        }
+        return Ok(parts);
+    }
+    let text_page = match order {
+        TextOrder::Pdfium => layout.build_pdfium_text_page(),
+        TextOrder::Pdfcraft => layout.build_pdfcraft_text_page(),
+        TextOrder::Item => layout.build_item_text_page(),
+        TextOrder::Structure => {
+            torcular_content::textpage::structure_text_page(document, page.object_id, &layout)?
+        }
+    };
+    if let Some(chunk) = args.iter().any(|arg| arg == "--chunks").then(|| {
+        let chunks = layout
+            .build_pdfjs_chunks()
+            .into_iter()
+            .map(|chunk| {
+                serde_json::json!({
+                    "str": chunk.text,
+                    "dir": match chunk.dir {
+                        torcular_layout::TextDirection::Ltr => "ltr",
+                        torcular_layout::TextDirection::Rtl => "rtl",
+                    },
+                    "width": points(chunk.width),
+                    "height": points(chunk.height),
+                    "transform": chunk.transform.iter().map(|value| points(*value)).collect::<Vec<_>>(),
+                    "fontName": chunk.font.as_ref(),
+                    "fontSize": points(chunk.font_size),
+                    "hasEOL": chunk.has_eol,
+                    "bbox": [
+                        points(chunk.bbox.left),
+                        points(chunk.bbox.bottom),
+                        points(chunk.bbox.right),
+                        points(chunk.bbox.top),
+                    ],
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({ "page": page.index, "chunks": chunks })
+    }) {
+        parts.chunk = Some(chunk);
+    }
+    for line in &text_page.lines {
+        let text = line.text.as_str();
+        if text.trim().is_empty() {
+            continue;
+        }
+        parts.map_keys.push(text.to_string());
+        parts.records.push(serde_json::json!({
+            "page": page.index,
+            "text": text,
+            "baseline": points(line.baseline),
+            "bbox": [
+                points(line.bbox.left),
+                points(line.bbox.bottom),
+                points(line.bbox.right),
+                points(line.bbox.top),
+            ],
+            "transform": line.transform.map(|matrix| matrix.iter().map(|value| points(*value)).collect::<Vec<_>>()),
+            "fontName": line.font.as_deref(),
+            "dir": line.dir.map(|dir| match dir {
+                torcular_layout::TextDirection::Ltr => "ltr",
+                torcular_layout::TextDirection::Rtl => "rtl",
+            }),
+            "fontSize": points(line.font_size),
+            "hasEOL": line.has_eol,
+        }));
+    }
+    Ok(parts)
+}
+
 fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCode {
     let json = args.iter().any(|arg| arg == "--json");
     let map = args.iter().any(|arg| arg == "--map");
@@ -4900,8 +5023,12 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
             torcular_syntax::LazyDocument::open_file_with_password(path, password(args))
         {
             if let Ok(info) = torcular_content::document_info(lazy.shell()) {
-                let pages: Vec<torcular_content::PageInfo> =
-                    info.pages.iter().filter(|page| selected(page)).cloned().collect();
+                let pages: Vec<torcular_content::PageInfo> = info
+                    .pages
+                    .iter()
+                    .filter(|page| selected(page))
+                    .cloned()
+                    .collect();
                 if pages.len() == 1 {
                     let document = if order == TextOrder::Structure {
                         lazy.page_document_with_structure(pages[0].object_id)
@@ -4921,11 +5048,63 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
                             args,
                         );
                     }
+                } else if pages.len() > 1 && (json || map || blocks || chunks) {
+                    let search = font_search(args);
+                    let mut records = Vec::new();
+                    let mut chunk_pages = Vec::new();
+                    let mut map_out = std::collections::BTreeMap::new();
+                    for page in &pages {
+                        let document = if order == TextOrder::Structure {
+                            lazy.page_document_with_structure(page.object_id)
+                        } else {
+                            lazy.page_document(page.object_id)
+                        };
+                        let Ok(document) = document else {
+                            eprintln!("warning: page {}: cannot load page document", page.index);
+                            continue;
+                        };
+                        let mut font_cache = torcular_content::FontCache::new();
+                        match text_page_parts(
+                            &document,
+                            page,
+                            order,
+                            &search,
+                            &mut font_cache,
+                            args,
+                            blocks,
+                        ) {
+                            Ok(parts) => {
+                                records.extend(parts.records);
+                                if let Some(chunk) = parts.chunk {
+                                    chunk_pages.push(chunk);
+                                }
+                                for key in parts.map_keys {
+                                    map_out.entry(key).or_insert_with(String::new);
+                                }
+                            }
+                            Err(error) => eprintln!("warning: page {}: {error}", page.index),
+                        }
+                        lazy.clear_page_caches();
+                    }
+                    let output = if chunks {
+                        print_json_pretty(&chunk_pages)
+                    } else if map {
+                        print_json_pretty(&map_out)
+                    } else {
+                        print_json_pretty(&records)
+                    };
+                    return match output {
+                        Ok(()) => ExitCode::SUCCESS,
+                        Err(error) => {
+                            eprintln!("torcular text: JSON: {error}");
+                            ExitCode::from(1)
+                        }
+                    };
                 } else if plain_output && pages.len() > 1 {
                     // Multi-page plain text is the memory-sensitive scan:
                     // load one page document at a time instead of the whole
-                    // file.  JSON/map/chunks still take the eager path because
-                    // they need one document-wide output object.
+                    // file; the JSON/map/chunks branch above does the same and
+                    // only keeps the per-page records.
                     let mut first = true;
                     for page in &pages {
                         let document = if order == TextOrder::Structure {
@@ -4934,10 +5113,7 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
                             lazy.page_document(page.object_id)
                         };
                         let Ok(document) = document else {
-                            eprintln!(
-                                "warning: page {}: cannot load page document",
-                                page.index
-                            );
+                            eprintln!("warning: page {}: cannot load page document", page.index);
                             continue;
                         };
                         if !first {
@@ -5069,14 +5245,13 @@ fn emit_text_pages(
                 layout
             },
         );
-        let mut interpreter =
-            torcular_content::Interpreter::for_text_with_search_and_fonts_on_page(
-                document,
-                page.object_id,
-                page_layout,
-                &search,
-                &mut font_cache,
-            );
+        let mut interpreter = torcular_content::Interpreter::for_text_with_search_and_fonts_on_page(
+            document,
+            page.object_id,
+            page_layout,
+            &search,
+            &mut font_cache,
+        );
         interpreter.set_duplicate_flags(false);
         interpreter.set_line_text(false);
         interpreter.set_paint_glyphs(false);
@@ -5192,46 +5367,46 @@ fn emit_text_pages(
             continue;
         }
         for line in &text_page.lines {
-                let text = line.text.as_str();
-                if text.trim().is_empty() {
-                    continue;
+            let text = line.text.as_str();
+            if text.trim().is_empty() {
+                continue;
+            }
+            if map {
+                map_out.entry(text.to_string()).or_insert_with(String::new);
+            } else if json {
+                records.push(serde_json::json!({
+                    "page": page.index,
+                    "text": text,
+                    "baseline": points(line.baseline),
+                    "bbox": [
+                        points(line.bbox.left),
+                        points(line.bbox.bottom),
+                        points(line.bbox.right),
+                        points(line.bbox.top),
+                    ],
+                    "transform": line.transform.map(|matrix| {
+                        matrix
+                            .iter()
+                            .map(|value| points(*value))
+                            .collect::<Vec<_>>()
+                    }),
+                    "fontName": line.font.as_deref(),
+                    "dir": line.dir.map(|dir| match dir {
+                        torcular_layout::TextDirection::Ltr => "ltr",
+                        torcular_layout::TextDirection::Rtl => "rtl",
+                    }),
+                    "fontSize": points(line.font_size),
+                    "hasEOL": line.has_eol,
+                }));
+            } else if plain_output {
+                for _ in 0..pending_blank_lines {
+                    let _ = writeln!(plain_out);
                 }
-                if map {
-                    map_out.entry(text.to_string()).or_insert_with(String::new);
-                } else if json {
-                    records.push(serde_json::json!({
-                        "page": page.index,
-                        "text": text,
-                        "baseline": points(line.baseline),
-                        "bbox": [
-                            points(line.bbox.left),
-                            points(line.bbox.bottom),
-                            points(line.bbox.right),
-                            points(line.bbox.top),
-                        ],
-                        "transform": line.transform.map(|matrix| {
-                            matrix
-                                .iter()
-                                .map(|value| points(*value))
-                                .collect::<Vec<_>>()
-                        }),
-                        "fontName": line.font.as_deref(),
-                        "dir": line.dir.map(|dir| match dir {
-                            torcular_layout::TextDirection::Ltr => "ltr",
-                            torcular_layout::TextDirection::Rtl => "rtl",
-                        }),
-                        "fontSize": points(line.font_size),
-                        "hasEOL": line.has_eol,
-                    }));
-                } else if plain_output {
-                    for _ in 0..pending_blank_lines {
-                        let _ = writeln!(plain_out);
-                    }
-                    pending_blank_lines = 0;
-                    let _ = writeln!(plain_out, "{text}");
-                } else {
-                    plain.push(text.to_string());
-                }
+                pending_blank_lines = 0;
+                let _ = writeln!(plain_out, "{text}");
+            } else {
+                plain.push(text.to_string());
+            }
         }
         if plain_output {
             pending_blank_lines += 1;
@@ -5289,14 +5464,13 @@ fn search_page(
     needle: &str,
 ) -> Result<Vec<serde_json::Value>, String> {
     let page_layout = torcular_layout::LayoutPage::new(page.index, page.page_box.clone());
-    let mut interpreter =
-        torcular_content::Interpreter::for_text_with_search_and_fonts_on_page(
-            document,
-            page.object_id,
-            page_layout,
-            search,
-            font_cache,
-        );
+    let mut interpreter = torcular_content::Interpreter::for_text_with_search_and_fonts_on_page(
+        document,
+        page.object_id,
+        page_layout,
+        search,
+        font_cache,
+    );
     interpreter.set_duplicate_flags(false);
     interpreter.set_line_text(false);
     interpreter.set_paint_glyphs(false);
@@ -5454,27 +5628,26 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
                 layout
             },
         );
-        let mut interpreter =
-            torcular_content::Interpreter::for_text_with_search_and_fonts_on_page(
-                &document,
-                page.object_id,
-                page_layout,
-                &search,
-                &mut font_cache,
-            );
+        let mut interpreter = torcular_content::Interpreter::for_text_with_search_and_fonts_on_page(
+            &document,
+            page.object_id,
+            page_layout,
+            &search,
+            &mut font_cache,
+        );
         interpreter.set_duplicate_flags(false);
         interpreter.set_line_text(false);
         interpreter.set_paint_glyphs(false);
         if let Err(err) = run_page_or_xfa_with_options(
-                &mut interpreter,
-                &document,
-                page,
-                &search,
-                "search",
-                true,
-                true,
-                false,
-            ) {
+            &mut interpreter,
+            &document,
+            page,
+            &search,
+            "search",
+            true,
+            true,
+            false,
+        ) {
             eprintln!("warning: page {}: {err}", page.index);
             continue;
         }
@@ -5881,8 +6054,7 @@ fn show_signatures(path: &str, args: &[String]) -> ExitCode {
             ))
         };
     let entry = |signature: &torcular_content::SignatureField| {
-        let covered =
-            torcular_content::byte_range_covers_document(&signature.byte_range, file_len);
+        let covered = torcular_content::byte_range_covers_document(&signature.byte_range, file_len);
         let verification = signature.verify_with_trust(&bytes, trust.as_ref());
         serde_json::json!({
             "name": signature.name,
@@ -5934,8 +6106,7 @@ fn show_signatures(path: &str, args: &[String]) -> ExitCode {
             println!("{}: unsigned", signature.name);
             continue;
         }
-        let covered =
-            torcular_content::byte_range_covers_document(&signature.byte_range, file_len);
+        let covered = torcular_content::byte_range_covers_document(&signature.byte_range, file_len);
         let verification = signature.verify_with_trust(&bytes, trust.as_ref());
         println!(
             "{}: signed sub_filter={} filter={} range={:?} covers_document={} verified={} status={} trusted={} signer={} reason={}",
@@ -6377,9 +6548,10 @@ fn region_summary(
             continue;
         }
         for overlap in &line.overlaps {
-            let entry = by_kind
-                .entry(overlap.kind.as_str())
-                .or_insert((0.0, 0.0, overlap.background));
+            let entry =
+                by_kind
+                    .entry(overlap.kind.as_str())
+                    .or_insert((0.0, 0.0, overlap.background));
             entry.0 = entry.0.max(overlap.ratio);
             entry.1 = entry.1.max(overlap.page_ratio);
             entry.2 = overlap.background;
@@ -6440,7 +6612,6 @@ fn region_page_json(regions: &torcular_content::PageRegions) -> serde_json::Valu
     })
 }
 
-
 /// The rectangles the surgical strip actually used, per page: the source line
 /// boxes of the translated units.  QA masks these out when diffing pixels.
 fn selection_json(
@@ -6466,7 +6637,6 @@ fn selection_json(
     serde_json::json!({ "pages": pages })
 }
 
-
 /// The strip rectangle for one source line.  A line box can be degenerate
 /// (a single glyph with no ink box, or a Type 3 run): the baseline and font
 /// size still say where the line is, so the box is grown to at least the em
@@ -6477,11 +6647,7 @@ fn line_selection_box(
 ) -> torcular_layout::Rect {
     let run = layout.line_runs(line).first();
     let size = run.map_or(0.0, |run| run.font_size as f64 / 1_000_000.0);
-    selection_box(
-        line.bbox,
-        line.baseline as f64 / 1_000_000.0,
-        size,
-    )
+    selection_box(line.bbox, line.baseline as f64 / 1_000_000.0, size)
 }
 
 /// Only a degenerate box needs help: an exact line box is already the tight
@@ -6852,7 +7018,17 @@ mod reflow_tests {
             source(100.0, 700.0, [100.0, 694.0, 145.0, 706.0], 12.0),
             source(100.0, 680.0, [100.0, 674.0, 145.0, 686.0], 12.0),
         ];
-        let plan = plan_reflow(Measure::OFF, None, "alpha beta", 12.0, block, page, block, &[], &sources);
+        let plan = plan_reflow(
+            Measure::OFF,
+            None,
+            "alpha beta",
+            12.0,
+            block,
+            page,
+            block,
+            &[],
+            &sources,
+        );
         assert_eq!(plan.lines.len(), 2, "{}", plan.size);
         assert!((plan.lines[0].baseline - 700.0).abs() < 1e-6);
         assert!((plan.lines[1].baseline - 680.0).abs() < 1e-6);
@@ -6886,7 +7062,17 @@ mod reflow_tests {
                 source(x, baseline, [l, b, r, t], 12.0)
             })
             .collect();
-        let plan = plan_reflow(Measure::OFF, None, "curve text here", 12.0, block, page, block, &[], &sources);
+        let plan = plan_reflow(
+            Measure::OFF,
+            None,
+            "curve text here",
+            12.0,
+            block,
+            page,
+            block,
+            &[],
+            &sources,
+        );
         for line in &plan.lines {
             assert!(line.baseline > 0.0, "negative y: {}", line.baseline);
         }
@@ -6898,7 +7084,17 @@ mod reflow_tests {
         let block = [100.0, 0.0, 300.0, 40.0];
         let page = [0.0, 0.0, 612.0, 792.0];
         let sources = vec![source(100.0, 2.0, [100.0, -4.0, 200.0, 8.0], 12.0)];
-        let plan = plan_reflow(Measure::OFF, None, "bottom", 12.0, block, page, block, &[], &sources);
+        let plan = plan_reflow(
+            Measure::OFF,
+            None,
+            "bottom",
+            12.0,
+            block,
+            page,
+            block,
+            &[],
+            &sources,
+        );
         let draw = plan.draw.expect("draw box");
         assert!(draw[1] >= 0.0, "draw box reaches the page bottom: {draw:?}");
         assert!(plan.lines[0].baseline > 0.0);
@@ -6942,7 +7138,17 @@ mod reflow_tests {
         let block = [100.0, 100.0, 104.0, 110.0];
         let page = [0.0, 0.0, 612.0, 792.0];
         let sources = vec![source(100.0, 103.0, [100.0, 100.0, 104.0, 106.0], 20.0)];
-        let plan = plan_reflow(Measure::OFF, None, "a very long translation", 20.0, block, page, block, &[], &sources);
+        let plan = plan_reflow(
+            Measure::OFF,
+            None,
+            "a very long translation",
+            20.0,
+            block,
+            page,
+            block,
+            &[],
+            &sources,
+        );
         assert!(plan.skipped.is_some(), "narrow block must not be drawn");
         assert!(plan.draw.is_none());
         assert!(plan.lines.is_empty());
@@ -6962,7 +7168,6 @@ mod reflow_tests {
             assert!(!is_cjk_opening(last), "line ends with {last:?}: {line}");
         }
     }
-
 
     #[test]
     fn a_closing_mark_is_never_orphaned_on_a_line() {
@@ -7007,7 +7212,10 @@ mod reflow_tests {
                 !first.is_ascii_alphabetic() || line.starts_with("100") || line.starts_with("20"),
                 "unit orphaned at line start: {line}"
             );
-            assert!(!line.ends_with("100"), "number orphaned at line end: {line}");
+            assert!(
+                !line.ends_with("100"),
+                "number orphaned at line end: {line}"
+            );
         }
     }
 
@@ -7126,7 +7334,10 @@ mod reflow_tests {
         assert_eq!(unsupported_layout_reason(true, false, 0), Some("vertical"));
         assert_eq!(unsupported_layout_reason(false, true, 0), Some("rtl"));
         assert_eq!(unsupported_layout_reason(false, false, 90), Some("rotated"));
-        assert_eq!(unsupported_layout_reason(false, false, 180), Some("rotated"));
+        assert_eq!(
+            unsupported_layout_reason(false, false, 180),
+            Some("rotated")
+        );
         assert_eq!(unsupported_layout_reason(false, false, 0), None);
     }
 }
@@ -7183,8 +7394,7 @@ mod map_tests {
         assert!(TranslateMap::parse(r#"{"schema":"other","pages":[]}"#).is_err());
         assert!(TranslateMap::parse(r#"{"pages":[{"page":0,"segments":[]}]}"#).is_err());
         assert!(
-            TranslateMap::parse(r#"{"pages":[{"page":1,"segments":[{"source":"x"}]}]}"#)
-                .is_err()
+            TranslateMap::parse(r#"{"pages":[{"page":1,"segments":[{"source":"x"}]}]}"#).is_err()
         );
         assert!(TranslateMap::parse(
             r#"{"pages":[{"page":1,"segments":[{"bbox":[0,0,1,1],"source":"x","target":"y","style":{"size":0}}]}]}"#
@@ -7194,11 +7404,9 @@ mod map_tests {
 
     #[test]
     fn duplicate_sources_match_their_own_bbox() {
-        let map = v2(
-            r#"{"pages":[{"page":1,"segments":[
+        let map = v2(r#"{"pages":[{"page":1,"segments":[
                 {"id":"top","bbox":[50,700,150,720],"source":"Same","target":"TOP"},
-                {"id":"bottom","bbox":[50,100,150,120],"source":"Same","target":"BOTTOM"}]}]}"#,
-        );
+                {"id":"bottom","bbox":[50,100,150,120],"source":"Same","target":"BOTTOM"}]}]}"#);
         let mut used = vec![false; map.segment_count()];
         let top = map
             .match_unit(1, &rect(52.0, 702.0, 148.0, 718.0), "Same", &used)
@@ -7252,12 +7460,10 @@ mod map_tests {
 
     #[test]
     fn unmatched_segments_are_reported() {
-        let map = v2(
-            r#"{"pages":[{"page":1,"segments":[
+        let map = v2(r#"{"pages":[{"page":1,"segments":[
                 {"id":"hit","bbox":[0,0,10,10],"source":"a","target":"A"},
                 {"id":"miss","bbox":[20,20,30,30],"source":"b","target":"B","continuation":"hit"},
-                {"id":"empty","bbox":[40,40,50,50],"source":"c","target":"  "}]}]}"#,
-        );
+                {"id":"empty","bbox":[40,40,50,50],"source":"c","target":"  "}]}]}"#);
         let unmatched = map.unmatched_json(&[true, false, false]);
         assert_eq!(unmatched.len(), 2);
         assert_eq!(unmatched[0]["id"], "miss");
@@ -7275,13 +7481,16 @@ mod map_tests {
         let map = TranslateMap::parse(r#"{"a":"A"}"#).expect("flat");
         let mut report = serde_json::json!({});
         add_map_report(&mut report, &map, &[]);
-        assert!(report.get("unmatched").is_none(), "v1 report stays unchanged");
+        assert!(
+            report.get("unmatched").is_none(),
+            "v1 report stays unchanged"
+        );
     }
 
     #[test]
     fn annotations_match_v1_exactly_or_with_normalised_whitespace() {
-        let map = TranslateMap::parse(r#"{"Hello":"Bonjour","two  spaces":"deux"}"#)
-            .expect("flat map");
+        let map =
+            TranslateMap::parse(r#"{"Hello":"Bonjour","two  spaces":"deux"}"#).expect("flat map");
         assert_eq!(
             match_annotation(&map, 1, None, "Hello", &mut []),
             Some("Bonjour")
@@ -7296,10 +7505,8 @@ mod map_tests {
 
     #[test]
     fn annotations_match_v2_by_rect_and_consume_the_segment() {
-        let map = v2(
-            r#"{"pages":[{"page":1,"segments":[
-                {"id":"note","bbox":[116,684,255,704],"source":"Hi","target":"Salut"}]}]}"#,
-        );
+        let map = v2(r#"{"pages":[{"page":1,"segments":[
+                {"id":"note","bbox":[116,684,255,704],"source":"Hi","target":"Salut"}]}]}"#);
         let mut used = vec![false];
         assert_eq!(
             match_annotation(&map, 1, Some([116.0, 684.0, 255.0, 704.0]), "Hi", &mut used),
@@ -7366,8 +7573,8 @@ mod map_tests {
 
     #[test]
     fn dataset_match_v1_keys_on_the_value() {
-        let map = TranslateMap::parse(r#"{"Oslo":"Bergen","wrapped  text":"deux"}"#)
-            .expect("flat map");
+        let map =
+            TranslateMap::parse(r#"{"Oslo":"Bergen","wrapped  text":"deux"}"#).expect("flat map");
         assert_eq!(
             map.match_dataset("form1.city", "Oslo", &mut []),
             Some("Bergen")
@@ -7381,11 +7588,9 @@ mod map_tests {
 
     #[test]
     fn dataset_match_v2_prefers_field_path_then_source() {
-        let map = v2(
-            r#"{"pages":[{"page":1,"segments":[
+        let map = v2(r#"{"pages":[{"page":1,"segments":[
                 {"bbox":[0,0,10,10],"source":"Oslo","target":"FromPath","field_path":"form1.city"},
-                {"bbox":[10,10,20,20],"source":"Oslo","target":"FromSource"}]}]}"#,
-        );
+                {"bbox":[10,10,20,20],"source":"Oslo","target":"FromSource"}]}]}"#);
         let mut used = vec![false; 2];
         assert_eq!(
             map.match_dataset("form1.city", "Oslo", &mut used),
@@ -7453,7 +7658,10 @@ mod map_tests {
         let form = torcular_xfa::XfaForm::from_document(&document)
             .unwrap()
             .unwrap();
-        assert!(form.packet("datasets").unwrap().contains("<city>Bergen</city>"));
+        assert!(form
+            .packet("datasets")
+            .unwrap()
+            .contains("<city>Bergen</city>"));
         assert!(form.packet("datasets").unwrap().contains("<zip>0150</zip>"));
         assert!(form.packet("template").unwrap().contains("<subform"));
     }

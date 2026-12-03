@@ -53,11 +53,7 @@ pub fn run(args: &[String]) -> u8 {
         .and_then(|value| value.parse().ok())
         .unwrap_or(0.5);
 
-    let labels = match labels_path
-        .as_deref()
-        .map(load_labels)
-        .transpose()
-    {
+    let labels = match labels_path.as_deref().map(load_labels).transpose() {
         Ok(labels) => labels.unwrap_or_else(default_labels),
         Err(error) => {
             eprintln!("layout-head: labels: {error}");
@@ -89,7 +85,10 @@ pub fn run(args: &[String]) -> u8 {
         }
     };
     let Some(page_info) = info.pages.iter().find(|page_info| page_info.index == page) else {
-        eprintln!("layout-head: page {page} not found (1..={})", info.pages.len());
+        eprintln!(
+            "layout-head: page {page} not found (1..={})",
+            info.pages.len()
+        );
         return 1;
     };
     let viewport = Viewport::from_page_box(&page_info.page_box, dpi);
@@ -237,7 +236,12 @@ pub fn run(args: &[String]) -> u8 {
     let mut count = total_elements / row_len;
     for (_, value) in outputs.iter().skip(1) {
         if let Ok((count_shape, data)) = value.try_extract_tensor::<i64>() {
-            if count_shape.iter().map(|&dim| dim as usize).product::<usize>() > 0 {
+            if count_shape
+                .iter()
+                .map(|&dim| dim as usize)
+                .product::<usize>()
+                > 0
+            {
                 count = data[0] as usize;
             }
             break;
@@ -298,7 +302,8 @@ pub fn run(args: &[String]) -> u8 {
     });
     match flag_value(args, "--out") {
         Some(path) => {
-            if let Err(error) = std::fs::write(&path, serde_json::to_vec_pretty(&payload).unwrap()) {
+            if let Err(error) = std::fs::write(&path, serde_json::to_vec_pretty(&payload).unwrap())
+            {
                 eprintln!("layout-head: write failed: {error}");
                 return 1;
             }
@@ -310,7 +315,13 @@ pub fn run(args: &[String]) -> u8 {
 }
 
 /// Bilinear resize of a packed BGR buffer (separable per channel).
-fn resize_bilinear(src: &[u8], width: usize, height: usize, target_w: usize, target_h: usize) -> Vec<u8> {
+fn resize_bilinear(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    target_w: usize,
+    target_h: usize,
+) -> Vec<u8> {
     let mut out = vec![0u8; target_w * target_h * 3];
     for y in 0..target_h {
         // Sample at pixel centres, matching INTER_LINEAR.
@@ -324,9 +335,7 @@ fn resize_bilinear(src: &[u8], width: usize, height: usize, target_w: usize, tar
             let x1 = (x0 + 1).min(width - 1);
             let wx = (source_x - x0 as f64).clamp(0.0, 1.0);
             for channel in 0..3 {
-                let sample = |xx: usize, yy: usize| {
-                    f64::from(src[(yy * width + xx) * 3 + channel])
-                };
+                let sample = |xx: usize, yy: usize| f64::from(src[(yy * width + xx) * 3 + channel]);
                 let top = sample(x0, y0) * (1.0 - wx) + sample(x1, y0) * wx;
                 let bottom = sample(x0, y1) * (1.0 - wx) + sample(x1, y1) * wx;
                 out[(y * target_w + x) * 3 + channel] =
@@ -341,11 +350,31 @@ fn resize_bilinear(src: &[u8], width: usize, height: usize, target_w: usize, tar
 /// `--labels` is not given.
 fn default_labels() -> Vec<String> {
     [
-        "abstract", "algorithm", "aside_text", "chart", "content", "display_formula",
-        "doc_title", "figure_title", "footer", "footer_image", "footnote",
-        "formula_number", "header", "header_image", "image", "inline_formula",
-        "number", "paragraph_title", "reference", "reference_content", "seal",
-        "table", "text", "vertical_text", "vision_footnote",
+        "abstract",
+        "algorithm",
+        "aside_text",
+        "chart",
+        "content",
+        "display_formula",
+        "doc_title",
+        "figure_title",
+        "footer",
+        "footer_image",
+        "footnote",
+        "formula_number",
+        "header",
+        "header_image",
+        "image",
+        "inline_formula",
+        "number",
+        "paragraph_title",
+        "reference",
+        "reference_content",
+        "seal",
+        "table",
+        "text",
+        "vertical_text",
+        "vision_footnote",
     ]
     .iter()
     .map(|label| label.to_string())
@@ -372,4 +401,3 @@ fn load_labels(path: &str) -> Result<Vec<String>, String> {
     }
     Ok(labels)
 }
-
