@@ -28,7 +28,7 @@ Usage:
                      [--json] [--xfdf-out FILE | --xfdf-in FILE --out PDF]
                      [--json]
   torcular signatures <file>            list signature fields and verify detached CMS
-                     [--json] [--trust-sha256 HASH]...
+                     [--json] [--trust-store FILE] [--trust-sha256 HASH]...
   torcular attachments <file>           list embedded files
                      [--json] [--save DIR]
   torcular structure <file>             dump the Tagged PDF structure tree
@@ -5675,13 +5675,29 @@ fn show_signatures(path: &str, args: &[String]) -> ExitCode {
     };
     let signatures = torcular_content::document_signatures(&document);
     let pinned = flag_values(args, "--trust-sha256");
-    let trust: Box<dyn torcular_content::SignatureTrustProvider> = if pinned.is_empty() {
-        Box::new(torcular_content::NoTrust)
-    } else {
-        Box::new(torcular_content::FingerprintTrust::new(
-            pinned.into_iter().map(str::to_string),
-        ))
-    };
+    let trust: Box<dyn torcular_content::SignatureTrustProvider> =
+        if let Some(path) = flag_value(args, "--trust-store") {
+            let pem = match std::fs::read_to_string(path) {
+                Ok(pem) => pem,
+                Err(error) => {
+                    eprintln!("torcular signatures: {path}: {error}");
+                    return ExitCode::from(1);
+                }
+            };
+            match torcular_content::ChainTrust::from_pem(&pem) {
+                Ok(store) => Box::new(store),
+                Err(error) => {
+                    eprintln!("torcular signatures: {path}: {error}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else if pinned.is_empty() {
+            Box::new(torcular_content::NoTrust)
+        } else {
+            Box::new(torcular_content::FingerprintTrust::new(
+                pinned.into_iter().map(str::to_string),
+            ))
+        };
     let entry = |signature: &torcular_content::SignatureField| {
         let covered =
             torcular_content::byte_range_covers_document(&signature.byte_range, file_len);
