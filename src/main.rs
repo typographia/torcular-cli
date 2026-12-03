@@ -5665,7 +5665,7 @@ fn show_signatures(path: &str, args: &[String]) -> ExitCode {
         }
     };
     let file_len = bytes.len() as u64;
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let file = torcular_syntax::PdfFile::from_bytes(bytes.clone());
     let document = match open_document(&file, args) {
         Ok(document) => document,
         Err(err) => {
@@ -5677,6 +5677,7 @@ fn show_signatures(path: &str, args: &[String]) -> ExitCode {
     let entry = |signature: &torcular_content::SignatureField| {
         let covered =
             torcular_content::byte_range_covers_document(&signature.byte_range, file_len);
+        let verification = signature.verify(&bytes);
         serde_json::json!({
             "name": signature.name,
             "signed": signature.signed,
@@ -5690,12 +5691,21 @@ fn show_signatures(path: &str, args: &[String]) -> ExitCode {
             "location": signature.location,
             "contact_info": signature.contact_info,
             "contents_len": signature.contents_len,
-            "verified": serde_json::Value::Null,
+            "verified": verification.verified,
+            "verification": {
+                "status": verification.status,
+                "error": verification.error,
+                "signer_subject": verification.signer_subject,
+                "signer_issuer": verification.signer_issuer,
+                "digest_algorithm": verification.digest_algorithm,
+                "signed_attributes": verification.signed_attributes,
+                "certificate_trusted": verification.certificate_trusted,
+            },
         })
     };
     if args.iter().any(|arg| arg == "--json") {
         let report = serde_json::json!({
-            "schema": "torcular.signatures.v1",
+            "schema": "torcular.signatures.v2",
             "file_len": file_len,
             "signatures": signatures.iter().map(entry).collect::<Vec<_>>(),
         });
@@ -5718,16 +5728,23 @@ fn show_signatures(path: &str, args: &[String]) -> ExitCode {
         }
         let covered =
             torcular_content::byte_range_covers_document(&signature.byte_range, file_len);
+        let verification = signature.verify(&bytes);
         println!(
-            "{}: signed sub_filter={} filter={} range={:?} covers_document={} signer={} reason={}",
+            "{}: signed sub_filter={} filter={} range={:?} covers_document={} verified={} status={} trusted={} signer={} reason={}",
             signature.name,
             signature.sub_filter.as_deref().unwrap_or("?"),
             signature.filter.as_deref().unwrap_or("?"),
             signature.byte_range,
             covered,
+            verification.verified,
+            verification.status,
+            verification.certificate_trusted,
             signature.signer_name.as_deref().unwrap_or(""),
             signature.reason.as_deref().unwrap_or(""),
         );
+        if let Some(error) = verification.error.as_deref() {
+            println!("  verification error: {error}");
+        }
     }
     ExitCode::SUCCESS
 }
