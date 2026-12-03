@@ -41,6 +41,7 @@ Usage:
                      [--json]
   torcular js <file>                    list field JavaScript actions
                      [--json] [--field NAME --run calculate|format|validate|keystroke]
+                     [--actions [--json]] [--run open]
                                         (--run needs the js-qjs cargo feature)
   torcular xfa <file>                   read static XFA packets and data
                      [--json] [--packet NAME]
@@ -6989,6 +6990,89 @@ fn show_js(path: &str, args: &[String]) -> ExitCode {
     };
     drop(file);
     let fields = torcular_content::document_form_fields(&document);
+
+    if args.iter().any(|arg| arg == "--actions") {
+        let actions = torcular_content::document_actions(&document);
+        if actions.is_empty() {
+            eprintln!("torcular js: {path}: no document or page actions");
+            return ExitCode::from(1);
+        }
+        if args.iter().any(|arg| arg == "--json") {
+            let pages = actions
+                .pages
+                .iter()
+                .map(|(number, page)| {
+                    (
+                        number.to_string(),
+                        serde_json::json!({ "open": page.open, "close": page.close }),
+                    )
+                })
+                .collect::<serde_json::Map<_, _>>();
+            let json = serde_json::json!({
+                "open": actions.open,
+                "events": actions.events,
+                "pages": pages,
+            });
+            return match print_json_pretty(&json) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("torcular js: JSON: {err}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+        if let Some(script) = &actions.open {
+            println!("open: {script}");
+        }
+        for (event, script) in &actions.events {
+            println!("{event}: {script}");
+        }
+        for (number, page) in &actions.pages {
+            if let Some(script) = &page.open {
+                println!("page {number} open: {script}");
+            }
+            if let Some(script) = &page.close {
+                println!("page {number} close: {script}");
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if flag_value(args, "--run") == Some("open") {
+        let Some(script) = torcular_content::document_actions(&document).open else {
+            eprintln!("torcular js: {path}: no /OpenAction JavaScript");
+            return ExitCode::from(1);
+        };
+        let event = torcular_js::FieldEvent::new("", torcular_js::JsValue::Null);
+        #[cfg(feature = "js-qjs")]
+        {
+            return match torcular_js::qjs::run_once(
+                torcular_js::ActionKind::Calculate,
+                &event,
+                &script,
+                &[],
+            ) {
+                Ok(result) => {
+                    if let Some(value) = result.value_string() {
+                        println!("open -> {value}");
+                    } else {
+                        println!("open -> ok");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("torcular js: open: {error}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+        #[cfg(not(feature = "js-qjs"))]
+        {
+            let _ = (event, script);
+            eprintln!("torcular js: built without js-qjs; use --actions to list scripts");
+            return ExitCode::from(1);
+        }
+    }
 
     if let Some(name) = flag_value(args, "--field") {
         let Some(action) = flag_value(args, "--run") else {
