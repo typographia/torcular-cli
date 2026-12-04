@@ -8,6 +8,8 @@ torcular — a pure-Rust PDF engine
 
 Usage:
   torcular info <file>                 show the header, size and page count (M0)
+  torcular display <file> [page]        dump the display IR (draw list) for debugging
+                     [--json | --hash | --stats] [--depth N]
   torcular layout dump <file> [page]    dump the layout IR as JSON (M1)
                      [--font-dir DIR] [--eager] [--items] [--xfa-no-wrap-fixed]
   torcular layout items <file> [page]   item-level layout for translation/OCR fusion
@@ -102,6 +104,13 @@ fn main() -> ExitCode {
             Some(path) => info(path, &args),
             None => {
                 eprintln!("torcular info: missing file");
+                ExitCode::from(2)
+            }
+        },
+        Some("display") => match args.get(1) {
+            Some(path) => show_display(path, &args),
+            None => {
+                eprintln!("torcular display: missing file");
                 ExitCode::from(2)
             }
         },
@@ -1017,6 +1026,99 @@ fn run_page_or_xfa(
 /// children.  The layout/text commands pass `true`; the renderer passes it
 /// only for a virtual XFA page N>1, so page 1 keeps its existing output.
 #[allow(clippy::too_many_arguments)]
+/// Writes a dump to stdout, ignoring a closed pipe: piping the dump into head
+/// is a normal debugging flow and must not panic.
+fn write_stdout(text: &str) {
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(text.as_bytes());
+    let _ = stdout.flush();
+}
+
+fn show_display(path: &str, args: &[String]) -> ExitCode {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("torcular display: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let document = match open_document(&file, args) {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("torcular display: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    drop(file);
+    let info = match torcular_content::document_info(&document) {
+        Ok(info) => info,
+        Err(err) => {
+            eprintln!("torcular display: {path}: page tree: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let page_number = args
+        .get(2)
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(1);
+    let Some(page) = info.pages.iter().find(|page| page.index == page_number).cloned() else {
+        eprintln!("torcular display: {path}: no page {page_number}");
+        return ExitCode::from(1);
+    };
+    let search = torcular_content::FontSearch::default();
+    let mut interpreter = torcular_content::Interpreter::for_page_with_search(
+        &document,
+        page.object_id,
+        page.index,
+        page.page_box.clone(),
+        &search,
+    );
+    if let Err(err) = run_page_or_xfa_with_options(
+        &mut interpreter,
+        &document,
+        &page,
+        &search,
+        path,
+        false,
+        true,
+        true,
+    ) {
+        eprintln!("torcular display: {path}: {err}");
+        return ExitCode::from(1);
+    }
+    let (_, list) = interpreter.finish_page();
+
+    if args.iter().any(|arg| arg == "--hash") {
+        println!("{:016x}", list.hash());
+        return ExitCode::SUCCESS;
+    }
+    if args.iter().any(|arg| arg == "--stats") {
+        for (kind, count) in list.stats() {
+            println!("{kind} {count}");
+        }
+        println!("bytes {}", list.estimated_bytes());
+        println!("hash {:016x}", list.hash());
+        return ExitCode::SUCCESS;
+    }
+    if args.iter().any(|arg| arg == "--json") {
+        match serde_json::to_string_pretty(&list.dump_json()) {
+            Ok(text) => write_stdout(&text),
+            Err(err) => {
+                eprintln!("torcular display: JSON: {err}");
+                return ExitCode::from(1);
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+    let depth = flag_value(args, "--depth")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(usize::MAX);
+    write_stdout(&list.dump_text(depth));
+    ExitCode::SUCCESS
+}
+
 fn run_page_or_xfa_with_options(
     interpreter: &mut torcular_content::Interpreter,
     document: &torcular_syntax::Document,
