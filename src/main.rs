@@ -5306,6 +5306,11 @@ fn text_page_parts(
     };
     let mut parts = TextPageParts::default();
     if blocks {
+        // Blocks feed the flat map; the same pass records the per-line
+        // geometry the v2 map needs (page, bbox, size, face).
+        // Item order carries the face and point size the writer needs to
+        // keep the source style; the block loop below still keys the flat map.
+        let text_page = layout.build_item_text_page();
         for block in &layout.blocks {
             let sources = block
                 .lines
@@ -5316,6 +5321,24 @@ fn text_page_parts(
             if !sources.is_empty() {
                 parts.map_keys.push(sources.join(" "));
             }
+        }
+        for line in &text_page.lines {
+            let text = line.text.as_str();
+            if text.trim().is_empty() {
+                continue;
+            }
+            parts.records.push(serde_json::json!({
+                "page": page.index,
+                "text": text,
+                "bbox": [
+                    points(line.bbox.left),
+                    points(line.bbox.bottom),
+                    points(line.bbox.right),
+                    points(line.bbox.top),
+                ],
+                "fontName": line.font.as_deref(),
+                "fontSize": points(line.font_size),
+            }));
         }
         return Ok(parts);
     }
@@ -5503,8 +5526,47 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
                         }
                         lazy.clear_page_caches();
                     }
+                    let v2 = map && blocks;
+                    let v2_json = v2.then(|| {
+                        let mut pages: Vec<serde_json::Value> = Vec::new();
+                        for record in &records {
+                            let page_no = record["page"].as_u64().unwrap_or(0);
+                            let source = record["text"].as_str().unwrap_or("");
+                            let bbox = record["bbox"].clone();
+                            let size = record["fontSize"].as_f64().unwrap_or(0.0);
+                            let font = record["fontName"].clone();
+                            if let Some(last) = pages.last_mut() {
+                                if last["page"].as_u64() == Some(page_no) {
+                                    last["segments"].as_array_mut().unwrap().push(
+                                        serde_json::json!({
+                                                                                        "bbox": bbox,
+                                            "source": source,
+                                            "target": "",
+                                            "style": { "size": size, "font": font },
+                                        }),
+                                    );
+                                    continue;
+                                }
+                            }
+                            pages.push(serde_json::json!({
+                                "page": page_no,
+                                "segments": [serde_json::json!({
+                                                                        "bbox": bbox,
+                                    "source": source,
+                                    "target": "",
+                                    "style": { "size": size, "font": font },
+                                })],
+                            }));
+                        }
+                        serde_json::json!({
+                            "schema": "torcular.translate-map.v2",
+                            "pages": pages,
+                        })
+                    });
                     let output = if chunks {
                         print_json_pretty(&chunk_pages)
+                    } else if v2 {
+                        print_json_pretty(&v2_json.unwrap_or_default())
                     } else if map {
                         print_json_pretty(&map_out)
                     } else {
@@ -5653,6 +5715,7 @@ fn emit_text_pages(
     let mut records = Vec::new();
     let mut chunk_pages = Vec::new();
     let mut map_out = std::collections::BTreeMap::new();
+    let mut map_pages: Vec<serde_json::Value> = Vec::new();
     let mut recycled_page: Option<torcular_layout::LayoutPage> = None;
     for page in info.pages.iter().filter(|page| {
         page_number.is_none_or(|number| page.index == number)
@@ -5722,16 +5785,37 @@ fn emit_text_pages(
             interpreter.finish_ungrouped()
         };
         if blocks {
-            for block in &layout.blocks {
-                let sources = block
-                    .lines
-                    .iter()
-                    .map(|line| line_text(&layout, line))
-                    .filter(|text| !text.is_empty())
-                    .collect::<Vec<_>>();
-                if !sources.is_empty() {
-                    map_out.entry(sources.join(" ")).or_insert_with(String::new);
+            // Item order carries the face and point size for the v2 style.
+            let text_page = layout.build_item_text_page();
+            let mut segments = Vec::new();
+            for line in &text_page.lines {
+                let text = line.text.as_str();
+                if text.trim().is_empty() {
+                    continue;
                 }
+                map_out.entry(text.to_string()).or_insert_with(String::new);
+                let size = if line.font_size > 0 {
+                    points(line.font_size)
+                } else {
+                    0.0
+                };
+                segments.push(serde_json::json!({
+                                        "bbox": [
+                        points(line.bbox.left),
+                        points(line.bbox.bottom),
+                        points(line.bbox.right),
+                        points(line.bbox.top),
+                    ],
+                    "source": text,
+                    "target": "",
+                    "style": { "size": size, "font": line.font },
+                }));
+            }
+            if !segments.is_empty() {
+                map_pages.push(serde_json::json!({
+                    "page": page.index,
+                    "segments": segments,
+                }));
             }
             recycled_page = Some(layout);
             continue;
@@ -5840,6 +5924,18 @@ fn emit_text_pages(
 
     if chunks {
         match print_json_pretty(&chunk_pages) {
+            Ok(()) => {}
+            Err(err) => {
+                eprintln!("torcular text: JSON: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else if map && blocks {
+        let v2 = serde_json::json!({
+            "schema": "torcular.translate-map.v2",
+            "pages": map_pages,
+        });
+        match print_json_pretty(&v2) {
             Ok(()) => {}
             Err(err) => {
                 eprintln!("torcular text: JSON: {err}");
