@@ -5486,6 +5486,18 @@ fn text_page_parts(
             }),
             "fontSize": points(line.font_size),
             "hasEOL": line.has_eol,
+            "charBoxes": line.char_boxes.iter().map(|box_| [
+                points(box_.left),
+                points(box_.bottom),
+                points(box_.right),
+                points(box_.top),
+            ]).collect::<Vec<_>>(),
+            "objectRects": line.object_rects.iter().map(|box_| [
+                points(box_.left),
+                points(box_.bottom),
+                points(box_.right),
+                points(box_.top),
+            ]).collect::<Vec<_>>(),
         }));
     }
     Ok(parts)
@@ -5985,6 +5997,18 @@ fn emit_text_pages(
                     }),
                     "fontSize": points(line.font_size),
                     "hasEOL": line.has_eol,
+                    "charBoxes": line.char_boxes.iter().map(|box_| [
+                        points(box_.left),
+                        points(box_.bottom),
+                        points(box_.right),
+                        points(box_.top),
+                    ]).collect::<Vec<_>>(),
+                    "objectRects": line.object_rects.iter().map(|box_| [
+                        points(box_.left),
+                        points(box_.bottom),
+                        points(box_.right),
+                        points(box_.top),
+                    ]).collect::<Vec<_>>(),
                 }));
             } else if plain_output {
                 for _ in 0..pending_blank_lines {
