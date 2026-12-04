@@ -1656,6 +1656,60 @@ fn load_cell_grid(path: &str) -> Result<Vec<Vec<torcular_layout::TableGrid>>, St
 
 /// Auto-detects a standalone CJK font from the system Noto collection.
 /// Returns the raw bytes of the first subfont matching the language code.
+/// Returns a single-face sfnt for a TTC, or the input unchanged for a plain
+/// TTF/OTF.  The writer parses one face, and the system CJK fonts ship as
+/// collections.
+fn first_ttc_face(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 12 || &data[..4] != b"ttcf" {
+        return Some(data.to_vec());
+    }
+    let be = |offset: usize| -> Option<u32> {
+        let bytes = data.get(offset..offset + 4)?;
+        Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    };
+    let count = be(8)? as usize;
+    if count == 0 {
+        return None;
+    }
+    let face = be(12)? as usize;
+    let version = be(face)?;
+    let tables = u16::from_be_bytes([*data.get(face + 4)?, *data.get(face + 5)?]) as usize;
+    let entry_selector = 15 - (tables as u16).leading_zeros() as u16;
+    let search_range = (1u16 << entry_selector) * 16;
+    let range_shift = tables as u16 * 16 - search_range;
+    let mut records = Vec::with_capacity(tables);
+    for index in 0..tables {
+        let base = face + 12 + index * 16;
+        let tag = data.get(base..base + 4)?.to_vec();
+        let checksum = be(base + 4)?;
+        let offset = be(base + 8)? as usize;
+        let length = be(base + 12)? as usize;
+        if data.len() < offset + length {
+            return None;
+        }
+        records.push((tag, checksum, &data[offset..offset + length]));
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&version.to_be_bytes());
+    out.extend_from_slice(&(tables as u16).to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_selector.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+    let mut offset = 12 + tables * 16;
+    let mut payload = Vec::new();
+    for (tag, checksum, body) in &records {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&checksum.to_be_bytes());
+        out.extend_from_slice(&(offset as u32).to_be_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        payload.extend_from_slice(body);
+        let pad = (4 - body.len() % 4) % 4;
+        payload.extend(std::iter::repeat(0u8).take(pad));
+        offset += body.len() + pad;
+    }
+    out.extend_from_slice(&payload);
+    Some(out)
+}
 fn auto_detect_cjk_font(lang: &str) -> Result<Vec<u8>, String> {
     let candidates = [
         "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
@@ -1665,12 +1719,12 @@ fn auto_detect_cjk_font(lang: &str) -> Result<Vec<u8>, String> {
     ];
     for path in candidates {
         if let Ok(bytes) = std::fs::read(path) {
-            // Read the TTC header to find the subfont count and offsets.
-            // The first 12 bytes are the TTC header; then the table
-            // directory offsets. We accept the whole TTC: our font parser
-            // handles collections by reading the first face.
-            eprintln!("torcular translate-dual: using system font {path} for {lang}");
-            return Ok(bytes);
+            // The writer parses a single face; these fonts ship as
+            // collections, so extract the first sfnt before handing it on.
+            if let Some(face) = first_ttc_face(&bytes) {
+                eprintln!("torcular translate-dual: using system font {path} for {lang}");
+                return Ok(face);
+            }
         }
     }
     Err(format!(
@@ -2513,7 +2567,35 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         },
-        None => None,
+        // No explicit face: pick one from the font map so CJK targets do not
+        // fall back to a Latin substitute.  `--font-map` names the table;
+        // omitting it keeps the writer's default substitution.
+        None => {
+            let target = flag_value(args, "--font-map").and_then(|path| {
+                std::fs::read_to_string(path).ok().and_then(|text| {
+                    serde_json::from_str::<serde_json::Value>(&text)
+                        .ok()
+                        .and_then(|value| {
+                            value["default"]["target"]
+                                .as_str()
+                                .map(str::to_string)
+                        })
+                })
+            });
+            match target {
+                Some(name) => match auto_detect_cjk_font("zh") {
+                    Ok(data) => {
+                        eprintln!("torcular translate: output face {name} (system font)");
+                        Some(data)
+                    }
+                    Err(err) => {
+                        eprintln!("torcular translate: {err}");
+                        None
+                    }
+                },
+                None => None,
+            }
+        }
     };
     // --shaped-measure shapes the measurement and, when the run is a plain
     // one-to-one mapping, carries the same kern into the painted TJ array so
