@@ -16,6 +16,8 @@ torcular-content = { path = "../torcular-content" }
 torcular-layout = { path = "../torcular-layout" }
 torcular-write = { path = "../torcular-write" }
 torcular-render = { path = "../torcular-render" }
+torcular-display = { path = "../torcular-display" }
+torcular-display-svg = { path = "../torcular-display-svg" }
 torcular-js = { path = "../torcular-js" }
 torcular-xfa = { path = "../torcular-xfa" }
 serde.workspace = true
@@ -40,6 +42,13 @@ image-formats = ["image-bmp", "image-gif", "image-tiff"]
 # loaded onnxruntime (ort load-dynamic — no static link, ~0 binding
 # delta; the libonnxruntime.so ships as a sidecar, not a dependency).
 layout-head = ["dep:ort", "dep:ndarray"]
+
+[dev-dependencies]
+# SVG export test: rasterise the exported SVG and compare it with the CPU
+# raster (resvg is already in the workspace lock through the GUI stack).
+resvg = "0.45"
+usvg = "0.45"
+png = "0.18"
 
 [lints]
 workspace = true

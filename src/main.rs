@@ -617,6 +617,68 @@ fn export_pages(path: &str, args: &[String]) -> ExitCode {
         eprintln!("torcular export: {directory}: {error}");
         return ExitCode::from(1);
     }
+    if args.iter().any(|arg| arg == "--svg") {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("torcular export: {path}: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        let file = torcular_syntax::PdfFile::from_bytes(bytes);
+        let document = match open_document(&file, args) {
+            Ok(document) => document,
+            Err(error) => {
+                eprintln!("torcular export: {path}: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        let mut failures = 0;
+        for page in &pages {
+            if let Some(filter) = &filter {
+                if !filter.contains(&page.index) {
+                    continue;
+                }
+            }
+            let list = match build_page_display_list(&document, page, path) {
+                Ok(list) => list,
+                Err(error) => {
+                    eprintln!("torcular export: page {}: {error}", page.index);
+                    failures += 1;
+                    continue;
+                }
+            };
+            let viewport = torcular_render::Viewport::from_page_box(&page.page_box, 72.0);
+            let transform = viewport.transform();
+            let svg = torcular_display_svg::to_svg(
+                &list,
+                viewport.pixel_width() as f32,
+                viewport.pixel_height() as f32,
+                [
+                    transform.sx,
+                    transform.ky,
+                    transform.kx,
+                    transform.sy,
+                    transform.tx,
+                    transform.ty,
+                ],
+            );
+            for warning in &svg.warnings {
+                eprintln!("torcular export: page {}: {warning}", page.index);
+            }
+            let output = std::path::Path::new(directory)
+                .join(format!("{prefix}-{}.svg", page.index));
+            if let Err(error) = std::fs::write(&output, svg.svg) {
+                eprintln!("torcular export: {}: {error}", output.display());
+                failures += 1;
+            }
+        }
+        return if failures > 0 {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
     let mut failures = 0;
     for page in pages {
         if let Some(filter) = &filter {
@@ -1033,6 +1095,36 @@ fn write_stdout(text: &str) {
     let mut stdout = std::io::stdout();
     let _ = stdout.write_all(text.as_bytes());
     let _ = stdout.flush();
+}
+
+fn build_page_display_list(
+    document: &torcular_syntax::Document,
+    page: &torcular_content::PageInfo,
+    label: &str,
+) -> Result<torcular_display::DisplayList, String> {
+    let search = torcular_content::FontSearch::default();
+    let mut interpreter = torcular_content::Interpreter::for_page_with_search(
+        document,
+        page.object_id,
+        page.index,
+        page.page_box.clone(),
+        &search,
+    );
+    // Outlines instead of FreeType bitmaps: the SVG exporter draws outlines,
+    // so both sides of the comparison must be generated the same way.
+    interpreter.set_paint_glyphs(false);
+    run_page_or_xfa_with_options(
+        &mut interpreter,
+        document,
+        page,
+        &search,
+        label,
+        false,
+        true,
+        true,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(interpreter.finish_page().1)
 }
 
 fn show_display(path: &str, args: &[String]) -> ExitCode {
