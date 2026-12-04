@@ -18,6 +18,8 @@ torcular-write = { path = "../torcular-write" }
 torcular-render = { path = "../torcular-render" }
 torcular-display = { path = "../torcular-display" }
 torcular-display-svg = { path = "../torcular-display-svg" }
+torcular-gpu = { path = "../torcular-gpu", optional = true }
+png = { version = "0.18", optional = true }
 torcular-js = { path = "../torcular-js" }
 torcular-xfa = { path = "../torcular-xfa" }
 serde.workspace = true
@@ -42,6 +44,8 @@ image-formats = ["image-bmp", "image-gif", "image-tiff"]
 # loaded onnxruntime (ort load-dynamic — no static link, ~0 binding
 # delta; the libonnxruntime.so ships as a sidecar, not a dependency).
 layout-head = ["dep:ort", "dep:ndarray"]
+# wgpu backend for export --backend gpu; pulls in the whole graphics stack.
+gpu = ["dep:torcular-gpu", "dep:png"]
 
 [dev-dependencies]
 # SVG export test: rasterise the exported SVG and compare it with the CPU

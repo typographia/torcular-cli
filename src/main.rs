@@ -679,6 +679,9 @@ fn export_pages(path: &str, args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         };
     }
+    if flag_value(args, "--backend") == Some("gpu") {
+        return export_gpu_pages(path, args, directory, &prefix, &pages, &filter, dpi);
+    }
     let mut failures = 0;
     for page in pages {
         if let Some(filter) = &filter {
@@ -698,6 +701,110 @@ fn export_pages(path: &str, args: &[String]) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+#[cfg(feature = "gpu")]
+fn export_gpu_pages(
+    path: &str,
+    args: &[String],
+    directory: &str,
+    prefix: &str,
+    pages: &[torcular_content::PageInfo],
+    filter: &Option<std::collections::BTreeSet<u32>>,
+    dpi: f32,
+) -> ExitCode {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("torcular export: {path}: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let document = match open_document(&file, args) {
+        Ok(document) => document,
+        Err(error) => {
+            eprintln!("torcular export: {path}: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let Some(gpu) = torcular_gpu::GpuRenderer::new() else {
+        eprintln!("torcular export: no wgpu adapter available for --backend gpu");
+        return ExitCode::from(1);
+    };
+    let mut failures = 0;
+    for page in pages {
+        if let Some(filter) = filter {
+            if !filter.contains(&page.index) {
+                continue;
+            }
+        }
+        let list = match build_page_display_list(&document, page, path) {
+            Ok(list) => list,
+            Err(error) => {
+                eprintln!("torcular export: page {}: {error}", page.index);
+                failures += 1;
+                continue;
+            }
+        };
+        let viewport = torcular_render::Viewport::from_page_box(&page.page_box, dpi);
+        let frame = gpu.render(
+            &list,
+            viewport.pixel_width(),
+            viewport.pixel_height(),
+            viewport.transform(),
+        );
+        for warning in &frame.warnings {
+            eprintln!("torcular export: page {}: {warning}", page.index);
+        }
+        // Premultiplied frame -> straight RGBA over white for the PNG.
+        let mut rgba = Vec::with_capacity(frame.rgba.len());
+        for pixel in frame.rgba.chunks_exact(4) {
+            let alpha = u32::from(pixel[3]);
+            let channel = |value: u8| {
+                (u32::from(value) + 255 * (255 - alpha) / 255).min(255) as u8
+            };
+            rgba.extend_from_slice(&[channel(pixel[0]), channel(pixel[1]), channel(pixel[2]), 255]);
+        }
+        let output = std::path::Path::new(directory).join(format!("{prefix}-{}.png", page.index));
+        let file = match std::fs::File::create(&output) {
+            Ok(file) => file,
+            Err(error) => {
+                eprintln!("torcular export: {}: {error}", output.display());
+                failures += 1;
+                continue;
+            }
+        };
+        let mut encoder = png::Encoder::new(file, frame.width, frame.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let written = encoder
+            .write_header()
+            .and_then(|mut writer| writer.write_image_data(&rgba));
+        if let Err(error) = written {
+            eprintln!("torcular export: {}: {error}", output.display());
+            failures += 1;
+        }
+    }
+    if failures > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+#[cfg(not(feature = "gpu"))]
+fn export_gpu_pages(
+    _path: &str,
+    _args: &[String],
+    _directory: &str,
+    _prefix: &str,
+    _pages: &[torcular_content::PageInfo],
+    _filter: &Option<std::collections::BTreeSet<u32>>,
+    _dpi: f32,
+) -> ExitCode {
+    eprintln!("torcular export: --backend gpu needs a build with the gpu feature");
+    ExitCode::from(2)
 }
 
 fn render_page(path: &str, page_number: u32, dpi: f32, output: &str, args: &[String]) -> ExitCode {
