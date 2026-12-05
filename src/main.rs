@@ -8442,7 +8442,7 @@ mod reflow_tests {
     #[test]
     fn shaped_measurement_is_opt_in() {
         let font: &[u8] =
-            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let shaped = torcular_write::shaping::measure_shaped_text_width(font, "To", 10.0)
             .expect("shaped To");
         let naive = torcular_write::measure_text_width(font, "To", 10.0).expect("naive To");
@@ -8464,7 +8464,7 @@ mod reflow_tests {
         // column between the two widths fits the shaped run but would split
         // the word under byte-at-a-time measurement.
         let font: &[u8] =
-            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let shaped = torcular_write::shaping::measure_shaped_text_width(font, "To", 10.0)
             .expect("shaped To");
         let naive = torcular_write::measure_text_width(font, "To", 10.0).expect("naive To");
@@ -8481,7 +8481,7 @@ mod reflow_tests {
     #[test]
     fn shaped_measurement_wraps_arabic_as_a_joined_run() {
         let font: &[u8] =
-            include_bytes!("../../torcular-content/data/fonts/test/noto-arabic-subset.ttf");
+            include_bytes!("../tests/assets/fonts/noto-arabic-subset.ttf");
         let shaped = torcular_write::shaping::measure_shaped_text_width(font, "السلام", 10.0)
             .expect("shaped arabic");
         let naive = torcular_write::measure_text_width(font, "السلام", 10.0).expect("naive arabic");
