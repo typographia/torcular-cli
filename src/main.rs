@@ -76,6 +76,7 @@ Usage:
                      pixel diff outside the translated boxes plus per-placement IoU
   torcular translate-dual <in> <out> --font FONT.ttf [--seed N]
                      [--scale-floor F] [--line-skip F] [--report FILE]
+                     [--stage pages|pairs|inspect|write] [--pairs FILE]
                      [--verify]
                                         whole-page dual translation (M4)
   torcular --help
@@ -272,7 +273,7 @@ fn main() -> ExitCode {
             (Some(input), Some(output)) => translate_dual_cli(input, output, &args),
             _ => {
                 eprintln!(
-                    "usage: torcular translate-dual <in> <out> --font FONT.ttf [--seed N] [--mock shift|zh|perturb] [--cell-grid grid.json] [--report FILE] [--mono] [--layout exact|native] [--mock shift|zh|perturb|llm] [--lang LANG]"
+                    "usage: torcular translate-dual <in> <out> [--font FONT.ttf] [--seed N] [--mock shift|zh|perturb] [--cell-grid grid.json] [--report FILE] [--mono] [--layout exact|native] [--mock shift|zh|perturb|llm] [--lang LANG] [--stage pages|pairs|inspect|write] [--pairs FILE]"
                 );
                 ExitCode::from(2)
             }
@@ -1732,27 +1733,109 @@ fn auto_detect_cjk_font(lang: &str) -> Result<Vec<u8>, String> {
     ))
 }
 
+/// Load the explicit paragraph→target file for the staged chain.  Accepts
+/// either {"pairs":[{"id":12,"source":"...","target":"..."}]} or a plain
+/// object {"12":"target"}.
+fn load_paragraph_pairs(
+    path: &str,
+) -> Result<Vec<torcular_layout::ParagraphPair>, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+    let mut pairs = Vec::new();
+    if let Some(array) = value.get("pairs").and_then(|value| value.as_array()) {
+        for item in array {
+            let id = item
+                .get("id")
+                .and_then(|value| value.as_u64())
+                .ok_or_else(|| "pair without an integer id".to_string())?
+                as u32;
+            let target = item
+                .get("target")
+                .and_then(|value| value.as_str())
+                .ok_or_else(|| format!("pair {id} has no target"))?
+                .to_string();
+            let source = item
+                .get("source")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_string();
+            pairs.push(torcular_layout::ParagraphPair { id, source, target });
+        }
+    } else if let Some(object) = value.as_object() {
+        for (key, target) in object {
+            let id: u32 = key
+                .parse()
+                .map_err(|_| format!("{key}: not a paragraph id"))?;
+            let target = target
+                .as_str()
+                .ok_or_else(|| format!("pair {id}: target is not a string"))?
+                .to_string();
+            pairs.push(torcular_layout::ParagraphPair {
+                id,
+                source: String::new(),
+                target,
+            });
+        }
+    } else {
+        return Err("expected an object or a pairs array".to_string());
+    }
+    Ok(pairs)
+}
+
 fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
-    let font_path = match flag_value(args, "--font") {
-        Some(path) => path,
+    let stage = match flag_value(args, "--stage").unwrap_or("write") {
+        "pages" => torcular_write::translate::TranslateStage::Pages,
+        "pairs" => torcular_write::translate::TranslateStage::Pairs,
+        "inspect" => torcular_write::translate::TranslateStage::Inspect,
+        "write" => torcular_write::translate::TranslateStage::Write,
+        other => {
+            eprintln!("torcular translate-dual: --stage {other}: expected pages|pairs|inspect|write");
+            return ExitCode::from(2);
+        }
+    };
+    let pairs = match flag_value(args, "--pairs") {
+        Some(path) => match load_paragraph_pairs(path) {
+            Ok(pairs) => Some(pairs),
+            Err(err) => {
+                eprintln!("torcular translate-dual: {path}: {err}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+    let staged = args.iter().any(|arg| arg == "--stage") || pairs.is_some();
+    // The pages/pairs stages open and inventory the clone pages; they never
+    // typeset, so an output face is not required until inspection/writing.
+    let font_required = !staged
+        || matches!(
+            stage,
+            torcular_write::translate::TranslateStage::Inspect
+                | torcular_write::translate::TranslateStage::Write
+        );
+    let font_path = flag_value(args, "--font");
+    let font_data: Option<Vec<u8>> = match &font_path {
+        Some(path) => match std::fs::read(path) {
+            Ok(data) => Some(data),
+            Err(err) => {
+                eprintln!("torcular translate-dual: {path}: {err}");
+                return ExitCode::from(1);
+            }
+        },
+        None if !font_required => None,
         None => {
             eprintln!("torcular translate-dual: --font FONT.ttf is required (output face)");
             return ExitCode::from(2);
         }
     };
-    let font_data = match std::fs::read(&font_path) {
-        Ok(data) => data,
-        Err(err) => {
-            eprintln!("torcular translate-dual: {font_path}: {err}");
-            return ExitCode::from(1);
-        }
-    };
+    let font_bytes: &[u8] = font_data.as_deref().unwrap_or(&[]);
 
     // Bold companion output font: a sibling of the requested regular face
     // with `Regular` replaced by `Bold` (NotoSerifCJKsc-Regular.otf ->
     // NotoSerifCJKsc-Bold.otf).  Optional — bold paragraphs fall back to
     // the regular face when absent.
-    let bold_font_data = std::fs::read(font_path.replace("Regular", "Bold")).ok();
+    let bold_font_data = font_path
+        .as_ref()
+        .and_then(|path| std::fs::read(path.replace("Regular", "Bold")).ok());
     let seed = flag_value(args, "--seed")
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0x5EED);
@@ -1834,24 +1917,34 @@ fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
     };
     let input_file = torcular_syntax::PdfFile::from_bytes(bytes);
     let started = std::time::Instant::now();
-    let result = match &cell_grids {
-        Some(grids) => torcular_write::translate::translate_dual_with_grid(
+    let result = if staged {
+        torcular_write::translate::translate_dual_staged(
             &input_file,
-            &font_data,
-            bold_font_data.as_deref(),
-            grids,
+            font_bytes,
             &options,
-            seed,
-            mock,
-        ),
-        None => torcular_write::translate::translate_dual_with_bold(
-            &input_file,
-            &font_data,
-            bold_font_data.as_deref(),
-            &options,
-            seed,
-            mock,
-        ),
+            stage,
+            pairs.as_deref(),
+        )
+    } else {
+        match &cell_grids {
+            Some(grids) => torcular_write::translate::translate_dual_with_grid(
+                &input_file,
+                font_bytes,
+                bold_font_data.as_deref(),
+                grids,
+                &options,
+                seed,
+                mock,
+            ),
+            None => torcular_write::translate::translate_dual_with_bold(
+                &input_file,
+                font_bytes,
+                bold_font_data.as_deref(),
+                &options,
+                seed,
+                mock,
+            ),
+        }
     };
     let (out_bytes, report) = match result {
         Ok(result) => result,
