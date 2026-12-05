@@ -273,7 +273,7 @@ fn main() -> ExitCode {
             (Some(input), Some(output)) => translate_dual_cli(input, output, &args),
             _ => {
                 eprintln!(
-                    "usage: torcular translate-dual <in> <out> [--font FONT.ttf] [--seed N] [--mock shift|zh|perturb] [--cell-grid grid.json] [--report FILE] [--mono] [--layout exact|native] [--mock shift|zh|perturb|llm] [--lang LANG] [--stage pages|pairs|inspect|write] [--pairs FILE]"
+                    "usage: torcular translate-dual <in> <out> [--font FONT.ttf] [--seed N] [--mock shift|zh|perturb] [--cell-grid grid.json] [--analysis layout.json] [--report FILE] [--mono] [--layout exact|native] [--mock shift|zh|perturb|llm] [--lang LANG] [--stage pages|pairs|inspect|write] [--pairs FILE]"
                 );
                 ExitCode::from(2)
             }
@@ -1915,6 +1915,21 @@ fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
         },
         None => None,
     };
+    let analysis = match flag_value(args, "--analysis") {
+        Some(path) => match std::fs::read(&path)
+            .map_err(|err| err.to_string())
+            .and_then(|bytes| {
+                serde_json::from_slice::<torcular_docmodel::LayoutAnalysis>(&bytes)
+                    .map_err(|err| err.to_string())
+            }) {
+            Ok(analysis) => Some(analysis),
+            Err(err) => {
+                eprintln!("torcular translate-dual: {path}: {err}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
     let input_file = torcular_syntax::PdfFile::from_bytes(bytes);
     let started = std::time::Instant::now();
     let result = if staged {
@@ -1925,26 +1940,26 @@ fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
             stage,
             pairs.as_deref(),
         )
+    } else if cell_grids.is_none() && analysis.is_none() {
+        torcular_write::translate::translate_dual_with_bold(
+            &input_file,
+            font_bytes,
+            bold_font_data.as_deref(),
+            &options,
+            seed,
+            mock,
+        )
     } else {
-        match &cell_grids {
-            Some(grids) => torcular_write::translate::translate_dual_with_grid(
-                &input_file,
-                font_bytes,
-                bold_font_data.as_deref(),
-                grids,
-                &options,
-                seed,
-                mock,
-            ),
-            None => torcular_write::translate::translate_dual_with_bold(
-                &input_file,
-                font_bytes,
-                bold_font_data.as_deref(),
-                &options,
-                seed,
-                mock,
-            ),
-        }
+        torcular_write::translate::translate_dual_with_layout(
+            &input_file,
+            font_bytes,
+            bold_font_data.as_deref(),
+            cell_grids.as_deref(),
+            analysis.as_ref(),
+            &options,
+            seed,
+            mock,
+        )
     };
     let (out_bytes, report) = match result {
         Ok(result) => result,
