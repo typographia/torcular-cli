@@ -1530,8 +1530,8 @@ fn tables_cli(path: &str, args: &[String]) -> ExitCode {
         }
         let layout = interpreter.finish();
         let height_pt = (page.page_box.crop.top - page.page_box.crop.bottom) as f64 / PT;
-        let (paragraphs, _, source_lines) =
-            torcular_docmodel::doc_ir::build_paragraphs_full(&layout, height_pt);
+        let (paragraphs, source_lines) =
+            torcular_docmodel::build_source_paragraphs(&layout, height_pt);
         let mut tables: Vec<serde_json::Value> = Vec::new();
         for (paragraph, lines) in paragraphs.iter().zip(&source_lines) {
             if !paragraph.line_anchored || lines.len() < 2 {
@@ -1547,12 +1547,7 @@ fn tables_cli(path: &str, args: &[String]) -> ExitCode {
                 ],
                 "lines": lines.len(),
                 "rows": lines.iter().filter(|line| line.segments.len() >= 2).count(),
-                "sample": paragraph
-                    .text
-                    .translatable_text()
-                    .chars()
-                    .take(48)
-                    .collect::<String>(),
+                "sample": paragraph.text.chars().take(48).collect::<String>(),
             }));
         }
         if !tables.is_empty() {
@@ -1593,7 +1588,7 @@ fn tables_cli(path: &str, args: &[String]) -> ExitCode {
 /// Loads a `torcular-cell-grid-v1` JSON (written by `tools/slanet-cells.py`):
 /// per page (1-based `page`), the detected tables and their cells.  All
 /// coordinates are PDF points (y-up); the engine works in micro-points.
-fn load_cell_grid(path: &str) -> Result<Vec<Vec<torcular_docmodel::doc_ir::TableGrid>>, String> {
+fn load_cell_grid(path: &str) -> Result<Vec<Vec<torcular_docmodel::TableGrid>>, String> {
     const PT: f64 = 1_000_000.0;
     let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
     let value: serde_json::Value =
@@ -1611,7 +1606,7 @@ fn load_cell_grid(path: &str) -> Result<Vec<Vec<torcular_docmodel::doc_ir::Table
             top: get(3)?,
         })
     };
-    let mut pages: Vec<Vec<torcular_docmodel::doc_ir::TableGrid>> = Vec::new();
+    let mut pages: Vec<Vec<torcular_docmodel::TableGrid>> = Vec::new();
     let Some(entries) = value.get("pages").and_then(|pages| pages.as_array()) else {
         return Ok(pages);
     };
@@ -1633,7 +1628,7 @@ fn load_cell_grid(path: &str) -> Result<Vec<Vec<torcular_docmodel::doc_ir::Table
                 if let Some(list) = table.get("cells").and_then(|cells| cells.as_array()) {
                     for cell in list {
                         if let Some(rect) = rect(cell) {
-                            cells.push(torcular_docmodel::doc_ir::CellBox {
+                            cells.push(torcular_docmodel::CellBox {
                                 left: rect.left,
                                 bottom: rect.bottom,
                                 right: rect.right,
@@ -1644,7 +1639,7 @@ fn load_cell_grid(path: &str) -> Result<Vec<Vec<torcular_docmodel::doc_ir::Table
                     }
                 }
                 if !cells.is_empty() {
-                    let mut grid = torcular_docmodel::doc_ir::TableGrid { region, cells };
+                    let mut grid = torcular_docmodel::TableGrid { region, cells };
                     // The structure model's JSON carries boxes, not grid
                     // positions: derive row/column from the geometry.
                     grid.index_cells();
@@ -1743,7 +1738,7 @@ fn auto_detect_cjk_font(lang: &str) -> Result<Vec<u8>, String> {
 /// object {"12":"target"}.
 fn load_paragraph_pairs(
     path: &str,
-) -> Result<Vec<torcular_docmodel::doc_ir::ParagraphPair>, String> {
+) -> Result<Vec<torcular_docmodel::TargetPair>, String> {
     let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
     let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
     let mut pairs = Vec::new();
@@ -1764,7 +1759,7 @@ fn load_paragraph_pairs(
                 .and_then(|value| value.as_str())
                 .unwrap_or_default()
                 .to_string();
-            pairs.push(torcular_docmodel::doc_ir::ParagraphPair { id, source, target });
+            pairs.push(torcular_docmodel::TargetPair { id, source, target });
         }
     } else if let Some(object) = value.as_object() {
         for (key, target) in object {
@@ -1775,7 +1770,7 @@ fn load_paragraph_pairs(
                 .as_str()
                 .ok_or_else(|| format!("pair {id}: target is not a string"))?
                 .to_string();
-            pairs.push(torcular_docmodel::doc_ir::ParagraphPair {
+            pairs.push(torcular_docmodel::TargetPair {
                 id,
                 source: String::new(),
                 target,
