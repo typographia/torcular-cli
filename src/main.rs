@@ -1644,7 +1644,11 @@ fn load_cell_grid(path: &str) -> Result<Vec<Vec<torcular_docmodel::doc_ir::Table
                     }
                 }
                 if !cells.is_empty() {
-                    grids.push(torcular_docmodel::doc_ir::TableGrid { region, cells });
+                    let mut grid = torcular_docmodel::doc_ir::TableGrid { region, cells };
+                    // The structure model's JSON carries boxes, not grid
+                    // positions: derive row/column from the geometry.
+                    grid.index_cells();
+                    grids.push(grid);
                 }
             }
         }
