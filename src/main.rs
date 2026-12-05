@@ -1638,6 +1638,7 @@ fn load_cell_grid(path: &str) -> Result<Vec<Vec<torcular_docmodel::doc_ir::Table
                                 bottom: rect.bottom,
                                 right: rect.right,
                                 top: rect.top,
+                                ..Default::default()
                             });
                         }
                     }
