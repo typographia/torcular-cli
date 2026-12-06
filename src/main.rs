@@ -1933,12 +1933,13 @@ fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
     let input_file = torcular_syntax::PdfFile::from_bytes(bytes);
     let started = std::time::Instant::now();
     let result = if staged {
-        torcular_write::translate::translate_dual_staged(
+        torcular_write::translate::translate_dual_staged_with_analysis(
             &input_file,
             font_bytes,
             &options,
             stage,
             pairs.as_deref(),
+            analysis.as_ref(),
         )
     } else if cell_grids.is_none() && analysis.is_none() {
         torcular_write::translate::translate_dual_with_bold(
