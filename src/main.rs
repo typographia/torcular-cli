@@ -60,6 +60,13 @@ Usage:
                      [--annotations screen|print|all]  annotation /F visibility mode
   torcular write <in> <out>             write a PDF (M3)
                      [--xfa-pages [--keep-xfa] [--xfa-no-wrap-fixed]]
+  torcular pages <in> --extract 1-3,7 --out OUT.pdf
+  torcular pages <in> --remove 4 --out OUT.pdf [--incremental]
+  torcular pages <in> --rotate 90 --pages 1-3 --out OUT.pdf [--incremental]
+  torcular pages <in> --move 7 --to 1 --out OUT.pdf [--incremental]
+  torcular pages --merge a.pdf b.pdf c.pdf --out OUT.pdf
+                                         page operations; specs are 1-based
+                                         (1-3,7); extract/merge write a new file
   torcular overlay <in> <out> --text T [--page N --x X --y Y --size S --font FONT.ttf]
                                         append a text overlay (M3/M4)
   torcular translate <in> <out> --map MAP.json [--font FONT.ttf]
@@ -86,7 +93,7 @@ Reading commands accept `--password PASSWORD` for encrypted PDFs.
 `--eager` (or `TORCULAR_EAGER=1`) loads the whole file instead when CPU time
 matters more than peak memory.
 `info`, `layout dump`, `text`, `search`, `forms`, `js`, `xfa`, `structure`,
-`render`, `write`, `overlay`, `translate` and `translate-dual` are wired.
+`render`, `write`, `pages`, `overlay`, `translate` and `translate-dual` are wired.
 ";
 
 #[cfg(feature = "layout-head")]
@@ -306,6 +313,7 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("pages") => pages_command(&args),
         Some("export") => match args.get(1) {
             Some(path) => export_pages(path, &args),
             None => {
@@ -6581,6 +6589,277 @@ fn parse_page_range(
         return Err("empty range".to_string());
     }
     Ok(Some(pages))
+}
+
+/// Expands a 1-based page spec (`1-3,7`) preserving first-seen order.
+fn parse_page_indices(value: &str) -> Result<Vec<u32>, String> {
+    let mut pages = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for part in value.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err("empty range".to_string());
+        }
+        let (start, end) = match part.split_once('-') {
+            Some((start, end)) => (
+                start
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid page {start:?}"))?,
+                end.trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid page {end:?}"))?,
+            ),
+            None => {
+                let page = part
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid page {part:?}"))?;
+                (page, page)
+            }
+        };
+        if start == 0 || end < start {
+            return Err(format!("invalid range {part:?}"));
+        }
+        for page in start..=end {
+            if seen.insert(page) {
+                pages.push(page);
+            }
+        }
+    }
+    if pages.is_empty() {
+        return Err("empty range".to_string());
+    }
+    Ok(pages)
+}
+
+fn pages_usage() -> ExitCode {
+    eprintln!("usage: torcular pages <in> --extract|--remove SPEC --out OUT.pdf");
+    eprintln!("       torcular pages <in> --rotate DEG --pages SPEC --out OUT.pdf");
+    eprintln!("       torcular pages <in> --move SPEC --to N --out OUT.pdf");
+    eprintln!("       torcular pages --merge a.pdf b.pdf [c.pdf ...] --out OUT.pdf");
+    ExitCode::from(2)
+}
+
+fn pages_write(output: &str, bytes: Vec<u8>) -> ExitCode {
+    match std::fs::write(output, bytes) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("torcular pages: {output}: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn pages_read(path: &str) -> Result<torcular_syntax::PdfFile, ExitCode> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(torcular_syntax::PdfFile::from_bytes(bytes)),
+        Err(error) => {
+            eprintln!("torcular pages: {path}: {error}");
+            Err(ExitCode::from(1))
+        }
+    }
+}
+
+fn pages_command(args: &[String]) -> ExitCode {
+    let extract = flag_value(args, "--extract");
+    let remove = flag_value(args, "--remove");
+    let rotate = flag_value(args, "--rotate");
+    let move_from = flag_value(args, "--move");
+    let merge_at = args.iter().position(|arg| arg == "--merge");
+    let operations = [extract.is_some(), remove.is_some(), rotate.is_some(), move_from.is_some(), merge_at.is_some()]
+        .into_iter()
+        .filter(|present| *present)
+        .count();
+    if operations != 1 {
+        eprintln!("torcular pages: exactly one of --extract, --remove, --rotate, --move or --merge is required");
+        return pages_usage();
+    }
+    let Some(output) = flag_value(args, "--out") else {
+        eprintln!("torcular pages: --out PDF is required");
+        return pages_usage();
+    };
+    let incremental = args.iter().any(|arg| arg == "--incremental");
+
+    if let Some(position) = merge_at {
+        if incremental {
+            eprintln!("torcular pages: --incremental is not supported with --merge");
+            return ExitCode::from(2);
+        }
+        let mut paths = Vec::new();
+        let mut index = position + 1;
+        while index < args.len() && !args[index].starts_with('-') {
+            paths.push(args[index].as_str());
+            index += 1;
+        }
+        if paths.is_empty() {
+            eprintln!("torcular pages: --merge needs at least one input file");
+            return pages_usage();
+        }
+        let mut documents = Vec::with_capacity(paths.len());
+        for path in paths {
+            let file = match pages_read(path) {
+                Ok(file) => file,
+                Err(code) => return code,
+            };
+            match open_document(&file, args) {
+                Ok(document) => documents.push(document),
+                Err(error) => {
+                    eprintln!("torcular pages: {path}: {error}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        return match torcular_write::pages::merge(&documents) {
+            Ok(bytes) => pages_write(output, bytes),
+            Err(error) => {
+                eprintln!("torcular pages: {error}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    let Some(input) = args.get(1).map(String::as_str).filter(|arg| !arg.starts_with('-')) else {
+        eprintln!("torcular pages: missing input file");
+        return pages_usage();
+    };
+
+    if let Some(spec) = extract {
+        if incremental {
+            eprintln!("torcular pages: --incremental is not supported with --extract");
+            return ExitCode::from(2);
+        }
+        let indices = match parse_page_indices(spec) {
+            Ok(indices) => indices,
+            Err(message) => {
+                eprintln!("torcular pages: --extract: {message}");
+                return ExitCode::from(2);
+            }
+        };
+        let file = match pages_read(input) {
+            Ok(file) => file,
+            Err(code) => return code,
+        };
+        let document = match open_document(&file, args) {
+            Ok(document) => document,
+            Err(error) => {
+                eprintln!("torcular pages: {input}: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        return match torcular_write::pages::extract_pages(&document, &indices) {
+            Ok(bytes) => pages_write(output, bytes),
+            Err(error) => {
+                eprintln!("torcular pages: {error}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    if let Some(spec) = remove {
+        let indices = match parse_page_indices(spec) {
+            Ok(indices) => indices,
+            Err(message) => {
+                eprintln!("torcular pages: --remove: {message}");
+                return ExitCode::from(2);
+            }
+        };
+        let file = match pages_read(input) {
+            Ok(file) => file,
+            Err(code) => return code,
+        };
+        let written = torcular_write::annotation::write_with_edit(&file, incremental, |document| {
+            torcular_write::pages::remove_pages(document, &indices)
+                .map_err(|error| error.to_string())
+        });
+        return match written {
+            Ok(bytes) => pages_write(output, bytes),
+            Err(error) => {
+                eprintln!("torcular pages: {error}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    if let Some(value) = rotate {
+        let degrees = match value.parse::<i32>() {
+            Ok(degrees) => degrees,
+            Err(_) => {
+                eprintln!("torcular pages: --rotate: invalid rotation {value:?}");
+                return ExitCode::from(2);
+            }
+        };
+        let Some(spec) = flag_value(args, "--pages") else {
+            eprintln!("torcular pages: --rotate needs --pages SPEC");
+            return pages_usage();
+        };
+        let indices = match parse_page_indices(spec) {
+            Ok(indices) => indices,
+            Err(message) => {
+                eprintln!("torcular pages: --pages: {message}");
+                return ExitCode::from(2);
+            }
+        };
+        let file = match pages_read(input) {
+            Ok(file) => file,
+            Err(code) => return code,
+        };
+        let written = torcular_write::annotation::write_with_edit(&file, incremental, |document| {
+            for page in &indices {
+                torcular_write::pages::rotate_page(document, *page, degrees)
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        });
+        return match written {
+            Ok(bytes) => pages_write(output, bytes),
+            Err(error) => {
+                eprintln!("torcular pages: {error}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    if let Some(spec) = move_from {
+        let Some(to) = flag_value(args, "--to") else {
+            eprintln!("torcular pages: --move needs --to N");
+            return pages_usage();
+        };
+        let to_index = match to.parse::<u32>() {
+            Ok(index) => index,
+            Err(_) => {
+                eprintln!("torcular pages: --to: invalid page {to:?}");
+                return ExitCode::from(2);
+            }
+        };
+        let indices = match parse_page_indices(spec) {
+            Ok(indices) => indices,
+            Err(message) => {
+                eprintln!("torcular pages: --move: {message}");
+                return ExitCode::from(2);
+            }
+        };
+        let file = match pages_read(input) {
+            Ok(file) => file,
+            Err(code) => return code,
+        };
+        let written = torcular_write::annotation::write_with_edit(&file, incremental, |document| {
+            torcular_write::pages::move_pages(
+                document,
+                torcular_write::pages::PageSelection::Indices(indices),
+                to_index,
+            )
+            .map_err(|error| error.to_string())
+        });
+        return match written {
+            Ok(bytes) => pages_write(output, bytes),
+            Err(error) => {
+                eprintln!("torcular pages: {error}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    pages_usage()
 }
 
 fn show_outlines(path: &str, args: &[String]) -> ExitCode {
