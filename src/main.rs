@@ -41,6 +41,14 @@ Usage:
                      [--trust-sha256 HASH]...
   torcular attachments <file>           list embedded files
                      [--json] [--save DIR]
+  torcular metadata <file>              show /Info merged with XMP
+                     [--json]
+                     --set Title=TEXT --set Author=TEXT ... --out PDF
+                     --set-xmp PACKET.xml --out PDF
+                     --sync-xmp --out PDF
+                                        set only the named /Info keys, replace
+                                        the XMP packet, or regenerate it from
+                                        /Info
   torcular structure <file>             dump the Tagged PDF structure tree
                      [--json] [--page N]
   torcular a11y <file>                  accessibility report over the structure tree
@@ -231,6 +239,7 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("metadata") => metadata_command(&args),
         Some("structure") => match args.get(1) {
             Some(path) => show_structure(path, &args),
             None => {
@@ -8152,6 +8161,151 @@ fn show_attachments(path: &str, args: &[String]) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+fn metadata_command(args: &[String]) -> ExitCode {
+    let Some(path) = args.get(1) else {
+        eprintln!(
+            "usage: torcular metadata <file> [--json]\n       \
+             torcular metadata <file> --set Key=Value ... --out out.pdf\n       \
+             torcular metadata <file> --set-xmp packet.xml --out out.pdf\n       \
+             torcular metadata <file> --sync-xmp --out out.pdf"
+        );
+        return ExitCode::from(2);
+    };
+    let sets = flag_values(args, "--set");
+    let set_xmp_path = flag_value(args, "--set-xmp");
+    let sync = args.iter().any(|arg| arg == "--sync-xmp");
+    let out = flag_value(args, "--out");
+    let json = args.iter().any(|arg| arg == "--json");
+    let writing = !sets.is_empty() || set_xmp_path.is_some() || sync;
+
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("torcular metadata: {path}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+
+    if !writing {
+        let document = match open_document(&file, args) {
+            Ok(document) => document,
+            Err(error) => {
+                eprintln!("torcular metadata: {path}: {error}");
+                return ExitCode::from(2);
+            }
+        };
+        let metadata = torcular_content::document_metadata(&document);
+        let xmp = torcular_content::xmp_packet(&document);
+        if json {
+            let record = serde_json::json!({
+                "title": metadata.title,
+                "author": metadata.author,
+                "subject": metadata.subject,
+                "keywords": metadata.keywords,
+                "creator": metadata.creator,
+                "producer": metadata.producer,
+                "creation_date": metadata.creation_date,
+                "modification_date": metadata.modification_date,
+                "custom": metadata.custom,
+                "xmp": xmp,
+            });
+            match serde_json::to_string_pretty(&record) {
+                Ok(text) => println!("{text}"),
+                Err(error) => {
+                    eprintln!("torcular metadata: JSON: {error}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else {
+            let mut lines: Vec<String> = Vec::new();
+            let fields = [
+                ("title", &metadata.title),
+                ("author", &metadata.author),
+                ("subject", &metadata.subject),
+                ("keywords", &metadata.keywords),
+                ("creator", &metadata.creator),
+                ("producer", &metadata.producer),
+                ("creation_date", &metadata.creation_date),
+                ("modification_date", &metadata.modification_date),
+            ];
+            for (name, value) in fields {
+                if let Some(value) = value {
+                    lines.push(format!("{name}: {value}"));
+                }
+            }
+            for (name, value) in &metadata.custom {
+                lines.push(format!("custom:{name}: {value}"));
+            }
+            if let Some(packet) = &xmp {
+                lines.push(format!("xmp: {} bytes", packet.len()));
+            }
+            for line in lines {
+                println!("{line}");
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let Some(out) = out else {
+        eprintln!("torcular metadata: --out PDF is required when writing");
+        return ExitCode::from(2);
+    };
+    let mut edits = torcular_write::metadata::InfoEdits::default();
+    for spec in &sets {
+        let Some((key, value)) = spec.split_once('=') else {
+            eprintln!("torcular metadata: --set expects Key=Value, got {spec:?}");
+            return ExitCode::from(2);
+        };
+        match key {
+            "Title" => edits.title = Some(value.to_string()),
+            "Author" => edits.author = Some(value.to_string()),
+            "Subject" => edits.subject = Some(value.to_string()),
+            "Keywords" => edits.keywords = Some(value.to_string()),
+            "Creator" => edits.creator = Some(value.to_string()),
+            "Producer" => edits.producer = Some(value.to_string()),
+            "CreationDate" => edits.creation_date = Some(value.to_string()),
+            "ModDate" | "ModificationDate" => edits.modification_date = Some(value.to_string()),
+            _ => {
+                edits.custom.insert(key.to_string(), value.to_string());
+            }
+        }
+    }
+    let xmp_text = match set_xmp_path {
+        Some(packet_path) => match std::fs::read_to_string(packet_path) {
+            Ok(text) => Some(text),
+            Err(error) => {
+                eprintln!("torcular metadata: {packet_path}: {error}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+    let written = torcular_write::metadata::write_with_metadata(&file, |document| {
+        torcular_write::metadata::set_document_info(document, &edits)?;
+        if let Some(packet) = &xmp_text {
+            torcular_write::metadata::set_xmp_packet(document, packet)?;
+        }
+        if sync {
+            torcular_write::metadata::sync_xmp_from_info(document)?;
+        }
+        Ok(())
+    });
+    match written {
+        Ok(bytes) => match std::fs::write(out, bytes) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("torcular metadata: {out}: {error}");
+                ExitCode::from(2)
+            }
+        },
+        Err(error) => {
+            eprintln!("torcular metadata: {error}");
+            ExitCode::from(2)
+        }
+    }
 }
 
 fn points(micro: i64) -> f64 {
