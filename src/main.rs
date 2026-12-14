@@ -176,7 +176,7 @@ fn main() -> ExitCode {
         Some("search") => match (args.get(1), args.get(2)) {
             (Some(path), Some(query)) => search_text(path, query, &args),
             _ => {
-                eprintln!("usage: torcular search <file> <query> [--json] [--pages N[-M],...]");
+                eprintln!("usage: torcular search <file> <query> [--json] [--pages N[-M],...] [--match-case] [--whole-word]");
                 ExitCode::from(2)
             }
         },
@@ -4271,20 +4271,6 @@ fn print_json_pretty<T: serde::Serialize>(value: &T) -> serde_json::Result<()> {
     Ok(())
 }
 
-fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if haystack.is_ascii() && needle.is_ascii() {
-        let needle = needle.as_bytes();
-        return haystack
-            .as_bytes()
-            .windows(needle.len())
-            .any(|window| window.eq_ignore_ascii_case(needle));
-    }
-    haystack.to_lowercase().contains(needle)
-}
-
 fn is_cjk(ch: char) -> bool {
     matches!(
         ch as u32,
@@ -6172,6 +6158,86 @@ fn emit_text_pages(
     ExitCode::SUCCESS
 }
 
+/// One record per matching line (the historical shape) plus a `matches` array
+/// of character-level hits in JSON mode.
+fn search_records(
+    text_page: &torcular_layout::TextPage,
+    page_index: u32,
+    query: &str,
+    policy: &torcular_layout::search::SearchPolicy,
+    json: bool,
+) -> Vec<serde_json::Value> {
+    let mut records = Vec::new();
+    if query.is_empty() {
+        for line in text_page.lines.iter().filter(|line| !line.text.trim().is_empty()) {
+            records.push(if json {
+                serde_json::json!({
+                    "page": page_index,
+                    "text": line.text,
+                    "baseline": points(line.baseline),
+                    "bbox": [
+                        points(line.bbox.left),
+                        points(line.bbox.bottom),
+                        points(line.bbox.right),
+                        points(line.bbox.top),
+                    ],
+                    "matches": [],
+                })
+            } else {
+                serde_json::json!({ "page": page_index, "text": line.text })
+            });
+        }
+        return records;
+    }
+    let hits =
+        torcular_layout::search::search_text_page(text_page, page_index, query, policy);
+    let mut index = 0usize;
+    while index < hits.len() {
+        let line_index = hits[index].line as usize;
+        let mut end = index + 1;
+        while end < hits.len() && hits[end].line as usize == line_index {
+            end += 1;
+        }
+        let line = &text_page.lines[line_index];
+        if !line.text.trim().is_empty() {
+            records.push(if json {
+                let matches: Vec<serde_json::Value> = hits[index..end]
+                    .iter()
+                    .map(|hit| {
+                        serde_json::json!({
+                            "start": hit.match_start,
+                            "length": hit.match_length,
+                            "charIndices": hit.char_indices,
+                            "rect": [
+                                points(hit.rect.left),
+                                points(hit.rect.bottom),
+                                points(hit.rect.right),
+                                points(hit.rect.top),
+                            ],
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "page": page_index,
+                    "text": line.text,
+                    "baseline": points(line.baseline),
+                    "bbox": [
+                        points(line.bbox.left),
+                        points(line.bbox.bottom),
+                        points(line.bbox.right),
+                        points(line.bbox.top),
+                    ],
+                    "matches": matches,
+                })
+            } else {
+                serde_json::json!({ "page": page_index, "text": line.text })
+            });
+        }
+        index = end;
+    }
+    records
+}
+
 fn search_page(
     document: &torcular_syntax::Document,
     page: &torcular_content::PageInfo,
@@ -6179,6 +6245,8 @@ fn search_page(
     search: &torcular_content::FontSearch,
     font_cache: &mut torcular_content::FontCache,
     needle: &str,
+    policy: &torcular_layout::search::SearchPolicy,
+    json: bool,
 ) -> Result<Vec<serde_json::Value>, String> {
     let page_layout = torcular_layout::LayoutPage::new(page.index, page.page_box.clone());
     let mut interpreter = torcular_content::Interpreter::for_text_with_search_and_fonts_on_page(
@@ -6212,23 +6280,7 @@ fn search_page(
         }
     };
     let mut records = Vec::new();
-    for line in &text_page.lines {
-        let text = line.text.as_str();
-        if text.trim().is_empty() || !contains_case_insensitive(text, needle) {
-            continue;
-        }
-        records.push(serde_json::json!({
-            "page": page.index,
-            "text": text,
-            "baseline": points(line.baseline),
-            "bbox": [
-                points(line.bbox.left),
-                points(line.bbox.bottom),
-                points(line.bbox.right),
-                points(line.bbox.top),
-            ],
-        }));
-    }
+    records.extend(search_records(&text_page, page.index, needle, policy, json));
     Ok(records)
 }
 
@@ -6248,7 +6300,13 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let needle = query.to_lowercase();
+    let policy = torcular_layout::search::SearchPolicy {
+        match_case: args.iter().any(|arg| arg == "--match-case"),
+        whole_word: args.iter().any(|arg| arg == "--whole-word"),
+        page_range: None,
+        max_hits: None,
+    };
+    let needle = query;
     let search = font_search(args);
     if !force_eager(args) {
         if let Ok(mut lazy) =
@@ -6277,7 +6335,16 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
                         continue;
                     };
                     let mut font_cache = torcular_content::FontCache::new();
-                    match search_page(&document, page, order, &search, &mut font_cache, &needle) {
+                    match search_page(
+                        &document,
+                        page,
+                        order,
+                        &search,
+                        &mut font_cache,
+                        needle,
+                        &policy,
+                        json,
+                    ) {
                         Ok(mut hits) => records.append(&mut hits),
                         Err(error) => eprintln!("warning: page {}: {error}", page.index),
                     }
@@ -6388,28 +6455,9 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
                 }
             }
         };
-        for line in &text_page.lines {
-            let text = line.text.as_str();
-            if text.trim().is_empty() || !contains_case_insensitive(text, &needle) {
-                continue;
-            }
-            found = true;
-            if json {
-                records.push(serde_json::json!({
-                    "page": page.index,
-                    "text": text,
-                    "baseline": points(line.baseline),
-                    "bbox": [
-                        points(line.bbox.left),
-                        points(line.bbox.bottom),
-                        points(line.bbox.right),
-                        points(line.bbox.top),
-                    ],
-                }));
-            } else {
-                println!("{}: {text}", page.index);
-            }
-        }
+        let page_records = search_records(&text_page, page.index, needle, &policy, json);
+        found |= !page_records.is_empty();
+        records.extend(page_records);
         recycled_page = Some(layout);
     }
     if json {
@@ -6419,6 +6467,12 @@ fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode {
                 eprintln!("torcular search: JSON: {err}");
                 return ExitCode::from(1);
             }
+        }
+    } else {
+        for record in &records {
+            let page = record["page"].as_u64().unwrap_or(0);
+            let text = record["text"].as_str().unwrap_or_default();
+            println!("{page}: {text}");
         }
     }
     if found {
