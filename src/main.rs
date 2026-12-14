@@ -63,6 +63,9 @@ Usage:
                      [--json] [--packet NAME]
   torcular export <file> --out DIR [--dpi 144] [--pages N[-M],...] [--prefix NAME]
                                         export pages as PNG files
+  torcular images <file> --out DIR [--pages N[-M],...] [--format png|raw]
+                                        extract image XObjects as PNG (RGBA8) or
+                                        raw stream payloads
   torcular render <file> [page] --out page.png [--dpi 144]  rasterise a page (M2)
                      [--font-dir DIR] [--eager] [--fast-png] [--xfa-no-wrap-fixed]
                      [--parallel N]     native horizontal-band scheduling (default: auto, <=4)
@@ -330,6 +333,15 @@ fn main() -> ExitCode {
             None => {
                 eprintln!(
                     "usage: torcular export <file> --out DIR [--dpi 144] [--pages N[-M],...] [--prefix NAME]"
+                );
+                ExitCode::from(2)
+            }
+        },
+        Some("images") => match args.get(1) {
+            Some(path) => extract_images(path, &args),
+            None => {
+                eprintln!(
+                    "usage: torcular images <file> --out DIR [--pages N[-M],...] [--format png|raw]"
                 );
                 ExitCode::from(2)
             }
@@ -720,6 +732,142 @@ fn export_pages(path: &str, args: &[String]) -> ExitCode {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+fn extract_images(path: &str, args: &[String]) -> ExitCode {
+    let Some(directory) = flag_value(args, "--out") else {
+        eprintln!("torcular images: --out DIR is required");
+        return ExitCode::from(2);
+    };
+    let format = flag_value(args, "--format").unwrap_or("png");
+    if !matches!(format, "png" | "raw") {
+        eprintln!("torcular images: --format must be png or raw");
+        return ExitCode::from(2);
+    }
+    let filter = match parse_page_range(flag_value(args, "--pages")) {
+        Ok(filter) => filter,
+        Err(message) => {
+            eprintln!("torcular images: --pages: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("torcular images: {path}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let file = torcular_syntax::PdfFile::from_bytes(bytes);
+    let document = match open_document(&file, args) {
+        Ok(document) => document,
+        Err(error) => {
+            eprintln!("torcular images: {path}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let info = match torcular_content::document_info(&document) {
+        Ok(info) => info,
+        Err(error) => {
+            eprintln!("torcular images: {path}: page tree: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(error) = std::fs::create_dir_all(directory) {
+        eprintln!("torcular images: {directory}: {error}");
+        return ExitCode::from(2);
+    }
+    let prefix = std::path::Path::new(path)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "image".to_string());
+    for page in &info.pages {
+        if let Some(filter) = &filter {
+            if !filter.contains(&page.index) {
+                continue;
+            }
+        }
+        let images = match torcular_content::page_images(&document, page.index) {
+            Ok(images) => images,
+            Err(error) => {
+                eprintln!("torcular images: page {}: {error}", page.index);
+                return ExitCode::from(2);
+            }
+        };
+        for (index, image) in images.iter().enumerate() {
+            let extension = if format == "raw" {
+                raw_image_extension(image.filter.as_deref())
+            } else {
+                "png"
+            };
+            let name = sanitize_image_name(&image.name);
+            let output = std::path::Path::new(directory).join(format!(
+                "{prefix}-{}-{}-{name}.{extension}",
+                page.index,
+                index + 1
+            ));
+            if format == "raw" {
+                if let Err(error) = std::fs::write(&output, &image.raw_bytes) {
+                    eprintln!("torcular images: {}: {error}", output.display());
+                    return ExitCode::from(2);
+                }
+            } else {
+                let Some(pixels) = &image.pixel_data else {
+                    let reason = image
+                        .decode_error
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "not decodable".to_string());
+                    eprintln!(
+                        "torcular images: page {} {}: {reason}",
+                        page.index, image.name
+                    );
+                    continue;
+                };
+                let png = match torcular_render::encode_png(image.width, image.height, pixels) {
+                    Ok(png) => png,
+                    Err(error) => {
+                        eprintln!("torcular images: page {} {}: {error}", page.index, image.name);
+                        return ExitCode::from(2);
+                    }
+                };
+                if let Err(error) = std::fs::write(&output, png) {
+                    eprintln!("torcular images: {}: {error}", output.display());
+                    return ExitCode::from(2);
+                }
+            }
+            println!("{}", output.display());
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn raw_image_extension(filter: Option<&str>) -> &'static str {
+    match filter {
+        Some("DCTDecode") => "jpg",
+        Some("JPXDecode") => "jpx",
+        Some("JBIG2Decode") => "jbig2",
+        Some("CCITTFaxDecode") => "tif",
+        _ => "bin",
+    }
+}
+
+fn sanitize_image_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "image".to_string()
+    } else {
+        cleaned
     }
 }
 
