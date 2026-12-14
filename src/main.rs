@@ -28,8 +28,10 @@ Usage:
   torcular links <file>                 list link annotations
                      [--json]
   torcular annotate <file> --json SPEC --out PDF
-                     [--incremental]   create Ink/Caret/Stamp/Highlight annotations
-                                       (textstamp draws a /Helvetica label)
+                    [--incremental]   create Ink/Caret/Stamp/Highlight/Text/
+                                      Underline/StrikeOut/Squiggly/Square/Circle/
+                                      Line/Polygon/PolyLine annotations and edit
+                                      existing ones (SPEC `edits` array, --edit)
   torcular forms <file>                 list AcroForm fields and their /AA scripts
                      [--json] [--xfdf-out FILE | --xfdf-in FILE --out PDF]
                      [--rv-appearance --out PDF]
@@ -7240,9 +7242,10 @@ fn apply_annotation_spec(
     let entries = spec
         .get("annotations")
         .and_then(|value| value.as_array())
-        .or_else(|| spec.as_array())
-        .ok_or("spec needs an annotations array")?;
-    for entry in entries {
+        .or_else(|| spec.as_array().filter(|_| spec.get("edits").is_none()))
+        .cloned()
+        .unwrap_or_default();
+    for entry in &entries {
         let kind = entry
             .get("type")
             .and_then(|value| value.as_str())
@@ -7383,7 +7386,174 @@ fn apply_annotation_spec(
                 };
                 torcular_write::annotation::create_highlight_annotation(document, &spec)?;
             }
+            "text" | "note" | "underline" | "strikeout" | "squiggly" | "square" | "circle"
+            | "line" | "polygon" | "polyline" => {
+                let subtype = match kind {
+                    "text" | "note" => torcular_write::annot_model::AnnotSubtype::Text,
+                    "underline" => torcular_write::annot_model::AnnotSubtype::Underline,
+                    "strikeout" => torcular_write::annot_model::AnnotSubtype::StrikeOut,
+                    "squiggly" => torcular_write::annot_model::AnnotSubtype::Squiggly,
+                    "square" => torcular_write::annot_model::AnnotSubtype::Square,
+                    "circle" => torcular_write::annot_model::AnnotSubtype::Circle,
+                    "line" => torcular_write::annot_model::AnnotSubtype::Line,
+                    "polygon" => torcular_write::annot_model::AnnotSubtype::Polygon,
+                    _ => torcular_write::annot_model::AnnotSubtype::PolyLine,
+                };
+                let rect = rect.ok_or("annotation needs a rect")?;
+                let rects = entry
+                    .get("rects")
+                    .and_then(|value| value.as_array())
+                    .map(|array| {
+                        array
+                            .iter()
+                            .map(json_rect)
+                            .collect::<Result<Vec<_>, String>>()
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+                let points = entry
+                    .get("points")
+                    .or_else(|| entry.get("vertices"))
+                    .and_then(|value| value.as_array())
+                    .map(|array| {
+                        array
+                            .iter()
+                            .map(|point| {
+                                let point = point.as_array().ok_or("point must be an array")?;
+                                if point.len() != 2 {
+                                    return Err("point needs x and y".to_string());
+                                }
+                                Ok([
+                                    point[0].as_f64().unwrap_or(0.0) as f32,
+                                    point[1].as_f64().unwrap_or(0.0) as f32,
+                                ])
+                            })
+                            .collect::<Result<Vec<_>, String>>()
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+                let line = entry.get("line").and_then(|value| {
+                    value
+                        .as_array()
+                        .filter(|array| array.len() == 4)
+                        .map(|array| {
+                            let mut line = [0.0f32; 4];
+                            for (slot, item) in line.iter_mut().zip(array) {
+                                *slot = item.as_f64().unwrap_or(0.0) as f32;
+                            }
+                            line
+                        })
+                });
+                let line = line.or_else(|| {
+                    (points.len() >= 2).then(|| {
+                        [
+                            points[0][0], points[0][1], points[1][0], points[1][1],
+                        ]
+                    })
+                });
+                let line_endings = entry.get("lineEndings").and_then(|value| {
+                    let array = value.as_array()?;
+                    (array.len() == 2).then(|| {
+                        [
+                            array[0].as_str().unwrap_or("None").to_string(),
+                            array[1].as_str().unwrap_or("None").to_string(),
+                        ]
+                    })
+                });
+                let spec = torcular_write::annot_model::NewAnnotation {
+                    page,
+                    subtype,
+                    rect,
+                    rects,
+                    vertices: points,
+                    strokes: Vec::new(),
+                    line,
+                    line_endings,
+                    colour: json_colour(entry.get("color")),
+                    opacity: entry
+                        .get("opacity")
+                        .and_then(|value| value.as_f64())
+                        .unwrap_or(1.0) as f32,
+                    border_width: entry
+                        .get("width")
+                        .and_then(|value| value.as_f64())
+                        .unwrap_or(1.0) as f32,
+                    border_style: entry
+                        .get("style")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string),
+                    flags: entry
+                        .get("flags")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(4) as u32,
+                    contents: entry
+                        .get("contents")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string),
+                    author: entry
+                        .get("author")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string),
+                    uri: entry
+                        .get("uri")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string),
+                    name: entry
+                        .get("name")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string),
+                };
+                torcular_write::annot_model::create_annotation(document, &spec)
+                    .map_err(|error| error.to_string())?;
+            }
             other => return Err(format!("unknown annotation type {other}")),
+        }
+    }
+    // `--edit` applies AnnotEdit to existing annotations.  The schema is
+    // additive: an `edits` array addresses each annotation by object id.
+    if let Some(edits) = spec.get("edits").and_then(|value| value.as_array()) {
+        for entry in edits {
+            let id = entry
+                .get("id")
+                .and_then(|value| value.as_array())
+                .ok_or("edit needs an id [object, generation]")?;
+            if id.len() != 2 {
+                return Err("edit id needs object and generation".to_string());
+            }
+            let annot_id = (
+                id[0].as_u64().ok_or("id object must be a number")? as u32,
+                id[1].as_u64().ok_or("id generation must be a number")? as u16,
+            );
+            let edit = torcular_write::annot_model::AnnotEdit {
+                colour: entry.get("color").map(|value| json_colour(Some(value))),
+                opacity: entry
+                    .get("opacity")
+                    .and_then(|value| value.as_f64())
+                    .map(|value| value as f32),
+                border_width: entry
+                    .get("width")
+                    .and_then(|value| value.as_f64())
+                    .map(|value| value as f32),
+                border_style: entry
+                    .get("style")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string),
+                flags: entry
+                    .get("flags")
+                    .and_then(|value| value.as_u64())
+                    .map(|value| value as u32),
+                contents: entry
+                    .get("contents")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string),
+                rect: entry.get("rect").map(json_rect).transpose()?,
+                regenerate_appearance: entry
+                    .get("regenerateAppearance")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false),
+            };
+            torcular_write::annot_model::update_annotation(document, annot_id, edit)
+                .map_err(|error| error.to_string())?;
         }
     }
     Ok(())
