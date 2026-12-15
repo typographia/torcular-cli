@@ -428,6 +428,23 @@ fn open_document(
         .map_err(|error| error.to_string())
 }
 
+/// The facade's open options, so a command that writes through `torcular-engine`
+/// still honours `--password`.
+fn engine_options(args: &[String]) -> torcular_engine::OpenOptions {
+    torcular_engine::OpenOptions {
+        password: password(args).map(str::to_owned),
+    }
+}
+
+/// `Full` unless the caller asked for `--incremental`.
+fn save_mode(incremental: bool) -> torcular_engine::SaveMode {
+    if incremental {
+        torcular_engine::SaveMode::Incremental
+    } else {
+        torcular_engine::SaveMode::Full
+    }
+}
+
 /// Resolves one page through the on-demand reader.  Returns the page plus a
 /// document containing the shell and that page's transitive object closure.
 fn lazy_page(
@@ -6905,7 +6922,7 @@ fn pages_command(args: &[String]) -> ExitCode {
                 Ok(file) => file,
                 Err(code) => return code,
             };
-            match open_document(&file, args) {
+            match torcular_engine::Document::open_with(file.bytes.clone(), &engine_options(args)) {
                 Ok(document) => documents.push(document),
                 Err(error) => {
                     eprintln!("torcular pages: {path}: {error}");
@@ -6913,7 +6930,7 @@ fn pages_command(args: &[String]) -> ExitCode {
                 }
             }
         }
-        return match torcular_write::pages::merge(&documents) {
+        return match torcular_engine::Document::merge(&documents) {
             Ok(bytes) => pages_write(output, bytes),
             Err(error) => {
                 eprintln!("torcular pages: {error}");
@@ -6943,14 +6960,14 @@ fn pages_command(args: &[String]) -> ExitCode {
             Ok(file) => file,
             Err(code) => return code,
         };
-        let document = match open_document(&file, args) {
+        let document = match torcular_engine::Document::open_with(file.bytes.clone(), &engine_options(args)) {
             Ok(document) => document,
             Err(error) => {
                 eprintln!("torcular pages: {input}: {error}");
                 return ExitCode::from(1);
             }
         };
-        return match torcular_write::pages::extract_pages(&document, &indices) {
+        return match document.extract_pages(&indices) {
             Ok(bytes) => pages_write(output, bytes),
             Err(error) => {
                 eprintln!("torcular pages: {error}");
@@ -6971,10 +6988,14 @@ fn pages_command(args: &[String]) -> ExitCode {
             Ok(file) => file,
             Err(code) => return code,
         };
-        let written = torcular_write::annotation::write_with_edit(&file, incremental, |document| {
-            torcular_write::pages::remove_pages(document, &indices)
-                .map_err(|error| error.to_string())
-        });
+        let document = match torcular_engine::Document::open_with(file.bytes.clone(), &engine_options(args)) {
+            Ok(document) => document,
+            Err(error) => {
+                eprintln!("torcular pages: {input}: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        let written = document.remove_pages(&indices, save_mode(incremental));
         return match written {
             Ok(bytes) => pages_write(output, bytes),
             Err(error) => {
@@ -7007,13 +7028,14 @@ fn pages_command(args: &[String]) -> ExitCode {
             Ok(file) => file,
             Err(code) => return code,
         };
-        let written = torcular_write::annotation::write_with_edit(&file, incremental, |document| {
-            for page in &indices {
-                torcular_write::pages::rotate_page(document, *page, degrees)
-                    .map_err(|error| error.to_string())?;
+        let document = match torcular_engine::Document::open_with(file.bytes.clone(), &engine_options(args)) {
+            Ok(document) => document,
+            Err(error) => {
+                eprintln!("torcular pages: {input}: {error}");
+                return ExitCode::from(1);
             }
-            Ok(())
-        });
+        };
+        let written = document.rotate_pages(&indices, degrees, save_mode(incremental));
         return match written {
             Ok(bytes) => pages_write(output, bytes),
             Err(error) => {
@@ -7046,14 +7068,14 @@ fn pages_command(args: &[String]) -> ExitCode {
             Ok(file) => file,
             Err(code) => return code,
         };
-        let written = torcular_write::annotation::write_with_edit(&file, incremental, |document| {
-            torcular_write::pages::move_pages(
-                document,
-                torcular_write::pages::PageSelection::Indices(indices),
-                to_index,
-            )
-            .map_err(|error| error.to_string())
-        });
+        let document = match torcular_engine::Document::open_with(file.bytes.clone(), &engine_options(args)) {
+            Ok(document) => document,
+            Err(error) => {
+                eprintln!("torcular pages: {input}: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        let written = document.move_pages(&indices, to_index, save_mode(incremental));
         return match written {
             Ok(bytes) => pages_write(output, bytes),
             Err(error) => {
