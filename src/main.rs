@@ -7695,16 +7695,20 @@ fn show_manifest(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let file = torcular_syntax::PdfFile::from_bytes(bytes.clone());
-    let document = match open_document(&file, args) {
+    let document = match torcular_engine::Document::open_with(bytes, &engine_options(args)) {
         Ok(document) => document,
         Err(err) => {
             eprintln!("torcular manifest: {path}: {err}");
             return ExitCode::from(1);
         }
     };
-    drop(file);
-    let manifest = torcular_content::document_manifest(&document, &bytes);
+    let manifest = match document.manifest() {
+        Ok(manifest) => manifest,
+        Err(err) => {
+            eprintln!("torcular manifest: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
     if args.iter().any(|arg| arg == "--json") {
         let pages = manifest
             .pages
@@ -8146,16 +8150,21 @@ fn show_a11y(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match open_document(&file, args) {
+    let document = match torcular_engine::Document::open_with(bytes, &engine_options(args)) {
         Ok(document) => document,
         Err(err) => {
             eprintln!("torcular a11y: {path}: {err}");
             return ExitCode::from(1);
         }
     };
-    drop(file);
-    let Some(report) = torcular_content::a11y::accessibility_report(&document) else {
+    let report = match document.a11y() {
+        Ok(report) => report,
+        Err(err) => {
+            eprintln!("torcular a11y: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let Some(report) = report else {
         eprintln!("torcular a11y: {path}: document has no /StructTreeRoot");
         return ExitCode::from(1);
     };
