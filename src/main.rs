@@ -7090,16 +7090,14 @@ fn show_outlines(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match open_document(&file, args) {
+    let document = match torcular_engine::Document::open_with(bytes, &engine_options(args)) {
         Ok(document) => document,
         Err(err) => {
             eprintln!("torcular outline: {path}: {err}");
             return ExitCode::from(1);
         }
     };
-    drop(file);
-    match torcular_content::document_outlines(&document) {
+    match document.outline() {
         Ok(outlines) => print_outlines(path, &outlines, args),
         Err(err) => {
             eprintln!("torcular outline: {path}: {err}");
@@ -7167,16 +7165,20 @@ fn show_links(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match open_document(&file, args) {
+    let document = match torcular_engine::Document::open_with(bytes, &engine_options(args)) {
         Ok(document) => document,
         Err(err) => {
             eprintln!("torcular links: {path}: {err}");
             return ExitCode::from(1);
         }
     };
-    drop(file);
-    let links = torcular_content::document_links(&document);
+    let links = match document.links() {
+        Ok(links) => links,
+        Err(err) => {
+            eprintln!("torcular links: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
     if args.iter().any(|arg| arg == "--json") {
         let records = links
             .iter()
@@ -8237,28 +8239,24 @@ fn show_structure(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match open_document(&file, args) {
+    let document = match torcular_engine::Document::open_with(bytes, &engine_options(args)) {
         Ok(document) => document,
         Err(err) => {
             eprintln!("torcular structure: {path}: {err}");
             return ExitCode::from(1);
         }
     };
-    drop(file);
-    let Some(tree) = torcular_content::structure::document_structure(&document) else {
+    let Some(tree) = (match document.structure() {
+        Ok(tree) => tree,
+        Err(err) => {
+            eprintln!("torcular structure: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    }) else {
         eprintln!("torcular structure: {path}: document has no /StructTreeRoot");
         return ExitCode::from(1);
     };
     let page_filter = flag_value(args, "--page").and_then(|value| value.parse::<u32>().ok());
-    let page_id = page_filter.and_then(|page| {
-        torcular_content::document_info(&document)
-            .ok()?
-            .pages
-            .into_iter()
-            .find(|candidate| candidate.index == page)
-            .map(|candidate| candidate.object_id)
-    });
     let as_json = args.iter().any(|arg| arg == "--json");
     let _ = page_filter;
 
@@ -8372,7 +8370,6 @@ fn show_structure(path: &str, args: &[String]) -> ExitCode {
             }
         }
     }
-    let _ = page_id;
     ExitCode::SUCCESS
 }
 
@@ -8384,16 +8381,20 @@ fn show_attachments(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match open_document(&file, args) {
+    let document = match torcular_engine::Document::open_with(bytes, &engine_options(args)) {
         Ok(document) => document,
         Err(err) => {
             eprintln!("torcular attachments: {path}: {err}");
             return ExitCode::from(1);
         }
     };
-    drop(file);
-    let attachments = torcular_content::document_attachments(&document);
+    let attachments = match document.attachments() {
+        Ok(attachments) => attachments,
+        Err(err) => {
+            eprintln!("torcular attachments: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
     if let Some(dir) = flag_value(args, "--save") {
         let dir = std::path::Path::new(dir);
         if let Err(err) = std::fs::create_dir_all(dir) {
@@ -8401,13 +8402,7 @@ fn show_attachments(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
         for attachment in &attachments {
-            let Some(stream_id) = attachment.stream else {
-                continue;
-            };
-            let Ok(stream) = document.get_object(stream_id).and_then(Object::as_stream) else {
-                continue;
-            };
-            let Ok(data) = stream.get_plain_content() else {
+            let Ok(Some(data)) = document.attachment_payload(attachment) else {
                 continue;
             };
             let name = attachment.name.replace(['/', '\\'], "_");
