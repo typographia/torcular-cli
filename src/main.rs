@@ -81,6 +81,11 @@ Usage:
                      [--annotations screen|print|all]  annotation /F visibility mode
   torcular write <in> <out>             write a PDF (M3)
                      [--xfa-pages [--keep-xfa] [--xfa-no-wrap-fixed]]
+  torcular redact <in> --out OUT.pdf [--annotations]
+                     [--region PAGE:LEFT,BOTTOM,RIGHT,TOP ...] [--fill R,G,B] [--json]
+                                        apply redactions: remove text and image
+                                        objects under the boxes, drop intersecting
+                                        annotations, paint an opaque fill
   torcular pages <in> --extract 1-3,7 --out OUT.pdf
   torcular pages <in> --remove 4 --out OUT.pdf [--incremental]
   torcular pages <in> --rotate 90 --pages 1-3 --out OUT.pdf [--incremental]
@@ -277,6 +282,7 @@ fn main() -> ExitCode {
             }
         },
         Some("metadata") => metadata_command(&args),
+        Some("redact") => redact_command(&args),
         Some("structure") => match args.get(1) {
             Some(path) => show_structure(path, &args),
             None => {
@@ -8430,6 +8436,121 @@ fn show_attachments(path: &str, args: &[String]) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+fn redact_command(args: &[String]) -> ExitCode {
+    let Some(path) = args.get(1) else {
+        eprintln!(
+            "usage: torcular redact <in> --out OUT.pdf [--annotations] \
+             [--region PAGE:LEFT,BOTTOM,RIGHT,TOP ...] [--fill R,G,B] [--json]"
+        );
+        return ExitCode::from(2);
+    };
+    let Some(output_path) = flag_value(args, "--out") else {
+        eprintln!("torcular redact: --out PDF is required");
+        return ExitCode::from(2);
+    };
+    let from_annotations = args.iter().any(|arg| arg == "--annotations");
+    let region_specs = flag_values(args, "--region");
+    if !from_annotations && region_specs.is_empty() {
+        eprintln!("torcular redact: pass --annotations or at least one --region");
+        return ExitCode::from(2);
+    }
+
+    let mut plan = torcular_write::redact::RedactionPlan {
+        from_annotations,
+        ..torcular_write::redact::RedactionPlan::default()
+    };
+    if let Some(fill) = flag_value(args, "--fill") {
+        let parts: Vec<&str> = fill.split(',').collect();
+        if parts.len() != 3 {
+            eprintln!("torcular redact: --fill expects R,G,B");
+            return ExitCode::from(2);
+        }
+        let mut rgb = [0.0f64; 3];
+        for (index, part) in parts.iter().enumerate() {
+            match part.trim().parse::<f64>() {
+                Ok(value) => rgb[index] = value,
+                Err(_) => {
+                    eprintln!("torcular redact: bad --fill component {part:?}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        plan.fill = rgb;
+    }
+    for spec in region_specs {
+        match parse_redaction_region(spec) {
+            Some(region) => plan.regions.push(region),
+            None => {
+                eprintln!(
+                    "torcular redact: bad --region {spec:?} (want PAGE:LEFT,BOTTOM,RIGHT,TOP)"
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("torcular redact: {path}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let (output, report) = match torcular_write::redact::apply_redactions(&bytes, &plan) {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("torcular redact: {path}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(error) = std::fs::write(output_path, &output) {
+        eprintln!("torcular redact: {output_path}: {error}");
+        return ExitCode::from(2);
+    }
+    if args.iter().any(|arg| arg == "--json") {
+        let record = serde_json::json!({
+            "pages_touched": report.pages_touched,
+            "operations_removed": report.operations_removed,
+            "annotations_removed": report.annotations_removed,
+            "objects_removed": report.objects_removed,
+            "saved_incrementally": report.saved_incrementally,
+        });
+        match serde_json::to_string_pretty(&record) {
+            Ok(text) => println!("{text}"),
+            Err(error) => {
+                eprintln!("torcular redact: JSON: {error}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        println!(
+            "pages: {}  operations: {}  annotations: {}  objects: {}  save: {}",
+            report.pages_touched,
+            report.operations_removed,
+            report.annotations_removed,
+            report.objects_removed,
+            if report.saved_incrementally { "incremental" } else { "full" }
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn parse_redaction_region(spec: &str) -> Option<torcular_write::redact::RedactionRegion> {
+    let (page, box_) = spec.split_once(':')?;
+    let page = page.trim().parse::<u32>().ok()?;
+    let values: Vec<f64> = box_
+        .split(',')
+        .map(|part| part.trim().parse::<f64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if values.len() != 4 {
+        return None;
+    }
+    Some(torcular_write::redact::RedactionRegion {
+        page,
+        rect: [values[0], values[1], values[2], values[3]],
+    })
 }
 
 fn metadata_command(args: &[String]) -> ExitCode {
