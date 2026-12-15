@@ -792,19 +792,10 @@ pub(crate) fn show_display(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match open_document(&file, args) {
+    let document = match torcular_engine::Document::open_with(bytes, &engine_options(args)) {
         Ok(document) => document,
         Err(err) => {
             eprintln!("torcular display: {path}: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    drop(file);
-    let info = match torcular_content::document_info(&document) {
-        Ok(info) => info,
-        Err(err) => {
-            eprintln!("torcular display: {path}: page tree: {err}");
             return ExitCode::from(1);
         }
     };
@@ -812,32 +803,32 @@ pub(crate) fn show_display(path: &str, args: &[String]) -> ExitCode {
         .get(2)
         .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(1);
-    let Some(page) = info.pages.iter().find(|page| page.index == page_number).cloned() else {
+    if !document.pages().iter().any(|page| page.index == page_number) {
         eprintln!("torcular display: {path}: no page {page_number}");
         return ExitCode::from(1);
-    };
-    let search = torcular_content::FontSearch::default();
-    let mut interpreter = torcular_content::Interpreter::for_page_with_search(
-        &document,
-        page.object_id,
-        page.index,
-        page.page_box.clone(),
-        &search,
-    );
-    if let Err(err) = run_page_or_xfa_with_options(
-        &mut interpreter,
-        &document,
-        &page,
-        &search,
-        path,
-        false,
-        true,
-        true,
-    ) {
-        eprintln!("torcular display: {path}: {err}");
-        return ExitCode::from(1);
     }
-    let (_, list) = interpreter.finish_page();
+    let fonts = torcular_content::FontSearch::default();
+    let options = torcular_engine::DisplayOptions {
+        fonts: &fonts,
+        paint_glyphs: true,
+        annotations: torcular_content::AnnotationVisibility::default(),
+        include_page_area_furniture: true,
+        wrap_fixed: true,
+        bind_datasets: false,
+        paint_annotations: false,
+    };
+    let list = match document.page_display_list(page_number, &options) {
+        Ok(report) => {
+            for warning in report.xfa_warnings {
+                eprintln!("warning: {path}: XFA: {warning}");
+            }
+            report.display_list
+        }
+        Err(err) => {
+            eprintln!("torcular display: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
 
     if args.iter().any(|arg| arg == "--hash") {
         println!("{:016x}", list.hash());
