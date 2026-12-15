@@ -41,9 +41,11 @@ image-bmp = ["torcular-content/image-bmp", "torcular-write/image-bmp"]
 image-gif = ["torcular-content/image-gif", "torcular-write/image-gif"]
 image-tiff = ["torcular-content/image-tiff", "torcular-write/image-tiff"]
 image-formats = ["image-bmp", "image-gif", "image-tiff"]
-# S2b layout head: PP-DocLayoutV3 ONNX inference through a dynamically
-# loaded onnxruntime (ort load-dynamic — no static link, ~0 binding
-# delta; the libonnxruntime.so ships as a sidecar, not a dependency).
+# Layout head: PP-DocLayoutV4 ONNX inference through a dynamically loaded
+# onnxruntime (ort load-dynamic — no static link, ~0 binding delta; the
+# libonnxruntime.so ships as a sidecar, not a dependency).  The typed
+# execution-provider modules are compiled in so `--ep` can offer CUDA,
+# DirectML, OpenVINO and XNNPACK when the loaded runtime exposes them.
 layout-head = ["dep:ort", "dep:ndarray"]
 # wgpu backend for export --backend gpu; pulls in the whole graphics stack.
 gpu = ["dep:torcular-gpu", "dep:png"]
@@ -62,7 +64,14 @@ all = { level = "warn", priority = -1 }
 [dependencies.ort]
 version = "2.0.0-rc.15"
 default-features = false
-features = ["load-dynamic", "ndarray"]
+features = [
+    "load-dynamic",
+    "ndarray",
+    "cuda",
+    "directml",
+    "openvino",
+    "xnnpack",
+]
 optional = true
 
 [dependencies.ndarray]

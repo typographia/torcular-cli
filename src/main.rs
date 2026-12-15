@@ -16,6 +16,11 @@ Usage:
                      (schema torcular.layout-items.v4)
   torcular layout regions <file> [page] text lines plus preserved graphic regions
                      (schema torcular.layout-regions.v1)
+  torcular layout detect <file> [page]  PP-DocLayoutV4 ONNX layout detection (alias: layout-head)
+                     --model M.onnx [--labels LABELS] [--dpi 150] [--score 0.5]
+                     [--ep cpu|directml|cuda|openvino|xnnpack|vulkan]
+                     [--dylib LIB] [--threads N] [--out regions.json]
+                     [--draw out.svg|out.png] [--pages N[-M],...]
   torcular text <file> [page]           extract line text (M1)
                      [--json | --map [--blocks] | --chunks] [--font-dir DIR] [--pages N[-M],...]
                      [--order pdfium|structure|pdfcraft] [--eager] [--xfa-no-wrap-fixed]
@@ -109,6 +114,17 @@ matters more than peak memory.
 `render`, `write`, `pages`, `overlay`, `translate` and `translate-dual` are wired.
 ";
 
+#[cfg(any(feature = "layout-head", test))]
+mod layout_args;
+#[cfg(any(feature = "layout-head", test))]
+mod layout_decoder;
+#[cfg(any(feature = "layout-head", test))]
+mod layout_draw;
+#[cfg(any(feature = "layout-head", test))]
+mod layout_labels;
+#[cfg(any(feature = "layout-head", test))]
+mod layout_svg;
+
 #[cfg(feature = "layout-head")]
 mod layout_head;
 
@@ -175,8 +191,22 @@ fn main() -> ExitCode {
                     ExitCode::from(2)
                 }
             },
+            Some("detect") => {
+                #[cfg(feature = "layout-head")]
+                {
+                    ExitCode::from(layout_head::run(&args[2..]))
+                }
+                #[cfg(not(feature = "layout-head"))]
+                {
+                    eprintln!("torcular layout detect: this build has no `layout-head` feature");
+                    ExitCode::from(2)
+                }
+            },
             _ => {
-                eprintln!("usage: torcular layout dump|items|regions <file> [page]");
+                eprintln!(
+                    "usage: torcular layout dump|items|regions <file> [page] | \
+                     torcular layout detect <file> [page] --model M.onnx"
+                );
                 ExitCode::from(2)
             }
         },
@@ -290,6 +320,11 @@ fn main() -> ExitCode {
         },
         #[cfg(feature = "layout-head")]
         Some("layout-head") => std::process::ExitCode::from(layout_head::run(&args[1..])),
+        #[cfg(not(feature = "layout-head"))]
+        Some("layout-head") => {
+            eprintln!("torcular layout-head: this build has no `layout-head` feature");
+            ExitCode::from(2)
+        }
         Some("translate-dual") => match (args.get(1), args.get(2)) {
             (Some(input), Some(output)) => translate_dual_cli(input, output, &args),
             _ => {
