@@ -503,15 +503,20 @@ pub(crate) fn show_signatures(path: &str, args: &[String]) -> ExitCode {
         }
     };
     let file_len = bytes.len() as u64;
-    let file = torcular_syntax::PdfFile::from_bytes(bytes.clone());
-    let document = match open_document(&file, args) {
+    let document = match torcular_engine::Document::open_with(bytes.clone(), &engine_options(args)) {
         Ok(document) => document,
         Err(err) => {
             eprintln!("torcular signatures: {path}: {err}");
             return ExitCode::from(1);
         }
     };
-    let signatures = torcular_content::document_signatures(&document);
+    let signatures = match document.signatures() {
+        Ok(signatures) => signatures,
+        Err(err) => {
+            eprintln!("torcular signatures: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
     let pinned = flag_values(args, "--trust-sha256");
     let trust: Box<dyn torcular_content::SignatureTrustProvider> =
         if let Some(path) = flag_value(args, "--trust-store") {
@@ -638,15 +643,20 @@ pub(crate) fn show_forms(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match open_document(&file, args) {
+    let document = match torcular_engine::Document::open_with(bytes, &engine_options(args)) {
         Ok(document) => document,
         Err(err) => {
             eprintln!("torcular forms: {path}: {err}");
             return ExitCode::from(1);
         }
     };
-    let fields = torcular_content::document_form_fields(&document);
+    let fields = match document.form_fields() {
+        Ok(fields) => fields,
+        Err(err) => {
+            eprintln!("torcular forms: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
 
     if args.iter().any(|arg| arg == "--rv-appearance") {
         let Some(output) = flag_value(args, "--out") else {
@@ -654,10 +664,7 @@ pub(crate) fn show_forms(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         };
         let incremental = args.iter().any(|arg| arg == "--incremental");
-        let written = torcular_write::annotation::write_with_edit(&file, incremental, |document| {
-            torcular_write::annotation::refresh_rich_text_appearances(document).map(|_| ())
-        });
-        return match written {
+        return match document.refresh_form_appearances(incremental) {
             Ok(bytes) => match std::fs::write(output, bytes) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
@@ -673,7 +680,13 @@ pub(crate) fn show_forms(path: &str, args: &[String]) -> ExitCode {
     }
 
     if let Some(output) = flag_value(args, "--xfdf-out") {
-        let xml = torcular_write::xfdf::export(&fields);
+        let xml = match document.export_xfdf() {
+            Ok(xml) => xml,
+            Err(error) => {
+                eprintln!("torcular forms: {path}: {error}");
+                return ExitCode::from(1);
+            }
+        };
         if output == "-" {
             print!("{xml}");
         } else if let Err(error) = std::fs::write(output, xml) {
@@ -695,54 +708,32 @@ pub(crate) fn show_forms(path: &str, args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        let values = match torcular_write::xfdf::parse(&xml) {
-            Ok(values) => values,
-            Err(error) => {
-                eprintln!("torcular forms: {input}: {error}");
-                return ExitCode::from(1);
-            }
-        };
-        if values.is_empty() {
-            eprintln!("torcular forms: {input}: no field values");
-            return ExitCode::from(1);
-        }
         let flatten = args.iter().any(|arg| arg == "--flatten");
         let incremental = args.iter().any(|arg| arg == "--incremental");
-        let filled = match torcular_write::formfill::write_with_filled_form(
-            &file,
-            &values,
-            flatten,
-            incremental,
-        ) {
-            Ok(bytes) => bytes,
+        let (filled, applied) = match document.import_xfdf(&xml, flatten, incremental) {
+            Ok(filled) => filled,
             Err(error) => {
                 eprintln!("torcular forms: {error}");
                 return ExitCode::from(1);
             }
         };
-        match std::fs::write(output, filled) {
+        let written = match std::fs::write(output, filled) {
             Ok(()) => {
-                println!("wrote {output} ({} field(s))", values.len());
+                println!("wrote {output} ({applied} field(s))");
                 ExitCode::from(0)
             }
             Err(error) => {
                 eprintln!("torcular forms: {output}: {error}");
                 ExitCode::from(1)
             }
-        }
-    } else {
-        drop(file);
-        forms_listing(&document, &fields, args)
+        };
+        return written;
     }
+
+    forms_listing(&fields, args)
 }
 
-
-pub(crate) fn forms_listing(
-    document: &torcular_syntax::Document,
-    fields: &[torcular_content::forms::FormField],
-    args: &[String],
-) -> ExitCode {
-    let _ = document;
+pub(crate) fn forms_listing(fields: &[torcular_content::forms::FormField], args: &[String]) -> ExitCode {
     if args.iter().any(|arg| arg == "--json") {
         let records = fields
             .iter()
