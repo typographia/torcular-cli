@@ -42,8 +42,11 @@ Usage:
                      [--rv-appearance --out PDF]
                      [--json]
   torcular signatures <file>            list signature fields and verify detached CMS
-                     [--json] [--trust-store FILE] [--ocsp DER]...
-                     [--trust-sha256 HASH]...
+                    [--json] [--trust-store FILE] [--ocsp DER]...
+                    [--trust-sha256 HASH]...
+  torcular signatures <file> --sign KEY.pem [--cert CERT.pem] --out PDF
+                    [--reason R] [--location L] [--field NAME]
+                                       create a PAdES-Basic signature incrementally
   torcular attachments <file>           list embedded files
                      [--json] [--save DIR]
   torcular metadata <file>              show /Info merged with XMP
@@ -259,9 +262,10 @@ fn main() -> ExitCode {
             }
         },
         Some("signatures") => match args.get(1) {
+            Some(path) if args.iter().any(|arg| arg == "--sign") => sign_pdf(path, &args),
             Some(path) => show_signatures(path, &args),
             None => {
-                eprintln!("usage: torcular signatures <file> [--json]");
+                eprintln!("usage: torcular signatures <file> [--json] [--sign KEY.pem --cert CERT.pem --out PDF]");
                 ExitCode::from(2)
             }
         },
@@ -7251,6 +7255,88 @@ fn show_links(path: &str, args: &[String]) -> ExitCode {
                 points(link.rect.top),
             );
         }
+    }
+    ExitCode::SUCCESS
+}
+
+fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
+    let Some(key_path) = flag_value(args, "--sign") else {
+        eprintln!("torcular signatures: --sign KEY.pem is required");
+        return ExitCode::from(2);
+    };
+    let Some(output_path) = flag_value(args, "--out") else {
+        eprintln!("torcular signatures: --out PDF is required when signing");
+        return ExitCode::from(2);
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("torcular signatures: {path}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let key_pem = match std::fs::read_to_string(key_path) {
+        Ok(pem) => pem,
+        Err(error) => {
+            eprintln!("torcular signatures: {key_path}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let key = match torcular_write::sign::SigningKey::from_pkcs8_pem(&key_pem) {
+        Ok(key) => key,
+        Err(error) => {
+            eprintln!("torcular signatures: {key_path}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let cert_pem = match flag_value(args, "--cert") {
+        Some(cert_path) => match std::fs::read_to_string(cert_path) {
+            Ok(pem) => Some(pem),
+            Err(error) => {
+                eprintln!("torcular signatures: {cert_path}: {error}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+    let options = torcular_write::sign::SignOptions {
+        reason: flag_value(args, "--reason").map(str::to_string),
+        location: flag_value(args, "--location").map(str::to_string),
+        contact: None,
+        field: flag_value(args, "--field").map(str::to_string),
+        rect: None,
+        name: None,
+        cert_pem,
+    };
+    let signed = match torcular_write::sign::sign(&bytes, &key, &options) {
+        Ok(signed) => signed,
+        Err(error) => {
+            eprintln!("torcular signatures: {path}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(error) = std::fs::write(output_path, &signed) {
+        eprintln!("torcular signatures: {output_path}: {error}");
+        return ExitCode::from(2);
+    }
+    let document = match torcular_syntax::PdfFile::from_bytes(signed.clone()).document() {
+        Ok(document) => document,
+        Err(error) => {
+            eprintln!("torcular signatures: {output_path}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let signatures = torcular_content::document_signatures(&document);
+    for signature in &signatures {
+        if !signature.signed {
+            continue;
+        }
+        let contents = signature.contents.len();
+        let verification = signature.verify(&signed);
+        println!("field: {}", signature.name);
+        println!("byte_range: {:?}", signature.byte_range);
+        println!("cms_length: {contents}");
+        println!("verified: {}", verification.verified);
     }
     ExitCode::SUCCESS
 }
