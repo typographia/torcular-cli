@@ -8498,7 +8498,14 @@ fn redact_command(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let (output, report) = match torcular_write::redact::apply_redactions(&bytes, &plan) {
+    let document = match torcular_engine::Document::open(bytes) {
+        Ok(document) => document,
+        Err(error) => {
+            eprintln!("torcular redact: {path}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let (output, report) = match document.redact(&plan) {
         Ok(result) => result,
         Err(error) => {
             eprintln!("torcular redact: {path}: {error}");
@@ -8673,15 +8680,17 @@ fn metadata_command(args: &[String]) -> ExitCode {
         },
         None => None,
     };
-    let written = torcular_write::metadata::write_with_metadata(&file, |document| {
-        torcular_write::metadata::set_document_info(document, &edits)?;
-        if let Some(packet) = &xmp_text {
-            torcular_write::metadata::set_xmp_packet(document, packet)?;
+    let document = match torcular_engine::Document::open(file.bytes.clone()) {
+        Ok(document) => document,
+        Err(error) => {
+            eprintln!("torcular metadata: {path}: {error}");
+            return ExitCode::from(2);
         }
-        if sync {
-            torcular_write::metadata::sync_xmp_from_info(document)?;
-        }
-        Ok(())
+    };
+    let written = document.apply_metadata(&torcular_engine::MetadataEdit {
+        info: &edits,
+        xmp: xmp_text.as_deref(),
+        sync_xmp: sync,
     });
     match written {
         Ok(bytes) => match std::fs::write(out, bytes) {
