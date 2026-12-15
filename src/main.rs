@@ -822,20 +822,14 @@ fn extract_images(path: &str, args: &[String]) -> ExitCode {
         }
     };
     let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match open_document(&file, args) {
+    let document = match torcular_engine::Document::open_with(file.bytes.clone(), &engine_options(args)) {
         Ok(document) => document,
         Err(error) => {
             eprintln!("torcular images: {path}: {error}");
             return ExitCode::from(2);
         }
     };
-    let info = match torcular_content::document_info(&document) {
-        Ok(info) => info,
-        Err(error) => {
-            eprintln!("torcular images: {path}: page tree: {error}");
-            return ExitCode::from(2);
-        }
-    };
+    let page_count = document.page_count() as u32;
     if let Err(error) = std::fs::create_dir_all(directory) {
         eprintln!("torcular images: {directory}: {error}");
         return ExitCode::from(2);
@@ -844,16 +838,16 @@ fn extract_images(path: &str, args: &[String]) -> ExitCode {
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_else(|| "image".to_string());
-    for page in &info.pages {
+    for page_index in 1..=page_count {
         if let Some(filter) = &filter {
-            if !filter.contains(&page.index) {
+            if !filter.contains(&page_index) {
                 continue;
             }
         }
-        let images = match torcular_content::page_images(&document, page.index, &torcular_render::CpuImageRasterizer) {
+        let images = match document.page_images(page_index, &torcular_render::CpuImageRasterizer) {
             Ok(images) => images,
             Err(error) => {
-                eprintln!("torcular images: page {}: {error}", page.index);
+                eprintln!("torcular images: page {page_index}: {error}");
                 return ExitCode::from(2);
             }
         };
@@ -866,7 +860,7 @@ fn extract_images(path: &str, args: &[String]) -> ExitCode {
             let name = sanitize_image_name(&image.name);
             let output = std::path::Path::new(directory).join(format!(
                 "{prefix}-{}-{}-{name}.{extension}",
-                page.index,
+                page_index,
                 index + 1
             ));
             if format == "raw" {
@@ -883,14 +877,14 @@ fn extract_images(path: &str, args: &[String]) -> ExitCode {
                         .unwrap_or_else(|| "not decodable".to_string());
                     eprintln!(
                         "torcular images: page {} {}: {reason}",
-                        page.index, image.name
+                        page_index, image.name
                     );
                     continue;
                 };
                 let png = match torcular_render::encode_png(image.width, image.height, pixels) {
                     Ok(png) => png,
                     Err(error) => {
-                        eprintln!("torcular images: page {} {}: {error}", page.index, image.name);
+                        eprintln!("torcular images: page {} {}: {error}", page_index, image.name);
                         return ExitCode::from(2);
                     }
                 };
