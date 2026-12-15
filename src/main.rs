@@ -788,7 +788,7 @@ fn extract_images(path: &str, args: &[String]) -> ExitCode {
                 continue;
             }
         }
-        let images = match torcular_content::page_images(&document, page.index) {
+        let images = match torcular_content::page_images(&document, page.index, &torcular_render::CpuImageRasterizer) {
             Ok(images) => images,
             Err(error) => {
                 eprintln!("torcular images: page {}: {error}", page.index);

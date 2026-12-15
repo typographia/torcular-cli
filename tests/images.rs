@@ -112,3 +112,28 @@ fn raw_format_keeps_the_stored_payload_extension() {
         PathBuf::from(&raw)
     );
 }
+
+/// The codec moved out of `torcular-content` (which must not depend on the
+/// rasteriser), so pixel-exact decoding is asserted here, at the layer that
+/// owns the codec.
+#[test]
+fn the_cpu_rasterizer_decodes_the_extracted_pixels() {
+    let dir = std::env::temp_dir().join(format!("torcular-images-codec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create output dir");
+    let fixture = dir.join("image.pdf");
+    image_pdf(&fixture);
+
+    let document = Document::load(&fixture).expect("load fixture");
+    let images = torcular_content::page_images(&document, 1, &torcular_render::CpuImageRasterizer)
+        .expect("walk images");
+    assert_eq!(images.len(), 1);
+    let pixels = images[0].pixel_data.as_deref().expect("decoded pixels");
+    assert_eq!(
+        pixels,
+        [
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255, 0, 255, 255, 255,
+            255, 0, 255, 255
+        ]
+    );
+}
