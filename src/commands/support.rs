@@ -10,14 +10,6 @@ pub(crate) fn password(args: &[String]) -> Option<&str> {
 }
 
 
-pub(crate) fn open_document(
-    file: &torcular_syntax::PdfFile,
-    args: &[String],
-) -> Result<torcular_syntax::Document, String> {
-    file.document_with_password(password(args))
-        .map_err(|error| error.to_string())
-}
-
 
 /// The facade's open options, so a command that writes through `torcular-engine`
 /// still honours `--password`.
@@ -38,32 +30,6 @@ pub(crate) fn save_mode(incremental: bool) -> torcular_engine::SaveMode {
     }
 }
 
-
-/// Resolves one page through the on-demand reader.  Returns the page plus a
-/// document containing the shell and that page's transitive object closure.
-pub(crate) fn lazy_page(
-    path: &str,
-    page_number: u32,
-    password: Option<&str>,
-) -> Option<(torcular_syntax::Document, torcular_content::PageInfo, usize)> {
-    let mut lazy = torcular_syntax::LazyDocument::open_file_with_password(path, password).ok()?;
-    let info = torcular_content::document_info(lazy.shell()).ok()?;
-    let page = info
-        .pages
-        .iter()
-        .find(|page| page.index == page_number)?
-        .clone();
-    let document = lazy.page_document(page.object_id).ok()?;
-    Some((document, page, info.pages.len()))
-}
-
-
-pub(crate) fn ensure_editable(file: &torcular_syntax::PdfFile) -> Result<(), String> {
-    if file.was_encrypted().map_err(|error| error.to_string())? {
-        return Err("encrypted PDFs are read-only in this build; decrypt them first".to_string());
-    }
-    Ok(())
-}
 
 
 /// `--eager` (or `TORCULAR_EAGER=1`) forces the whole-file loader for

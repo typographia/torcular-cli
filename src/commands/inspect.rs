@@ -6,43 +6,43 @@ use std::process::ExitCode;
 use crate::*;
 
 pub(crate) fn info(path: &str, args: &[String]) -> ExitCode {
-    // Reuse the wasm adapter's shell/on-demand path: read the catalog, page
-    // tree and page dictionaries, then materialise only the metadata,
-    // page-label and outline objects that `info` prints.  Encrypted or
-    // malformed files fall through to the eager loader below.
+    // Lazy first: the shell plus the catalog's metadata/page-label objects is
+    // all `info` prints.  Encrypted or malformed files fall through to the
+    // eager loader below.
     if !force_eager(args) {
-        if let Ok(mut lazy) =
-            torcular_syntax::LazyDocument::open_file_with_password(path, password(args))
+        if let Ok(document) =
+            torcular_engine::Document::open_path_lazy(path, &engine_options(args))
         {
-            if let Some(version) = torcular_syntax::PdfVersion::parse(&lazy.shell().version) {
+            if let Some(version) = torcular_syntax::PdfVersion::parse(document.version()) {
                 let file_len = std::fs::metadata(path)
                     .map(|metadata| metadata.len() as usize)
                     .unwrap_or(0);
-                if let Ok(document) = lazy.catalog_document(&[b"Metadata", b"PageLabels"]) {
-                    let encrypted = document.was_encrypted() || document.is_encrypted();
+                if let Ok(view) = document.catalog_document(&[b"Metadata", b"PageLabels"]) {
+                    let encrypted = view.was_encrypted() || view.is_encrypted();
                     return print_info(
-                        path, file_len, version, &document, encrypted, encrypted, None,
+                        path, file_len, version, &view, encrypted, encrypted, None,
                     );
                 }
             }
         }
     }
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    let document = match torcular_engine::Document::open_path_with(path, &engine_options(args)) {
+        Ok(document) => document,
         Err(err) => {
             eprintln!("torcular info: {path}: {err}");
             return ExitCode::from(1);
         }
     };
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let file_len = file.len();
-    let Some(version) = file.version else {
+    let file_len = match document.bytes() {
+        Ok(bytes) => bytes.len(),
+        Err(_) => 0,
+    };
+    let Some(version) = torcular_syntax::PdfVersion::parse(document.version()) else {
         eprintln!("torcular info: {path}: no %PDF- header");
         return ExitCode::from(1);
     };
-
-    let mut document = match file.document() {
-        Ok(document) => document,
+    let view = match document.graph() {
+        Ok(view) => view,
         Err(err) => {
             eprintln!("torcular info: {path}: parse failed: {err}");
             return ExitCode::from(1);
@@ -50,34 +50,18 @@ pub(crate) fn info(path: &str, args: &[String]) -> ExitCode {
     };
     // lopdf decrypts an empty user password during load, so `is_encrypted`
     // may already be false while `was_encrypted` records the file's origin.
-    let originally_encrypted = document.was_encrypted() || document.is_encrypted();
-    let mut decrypted = document.was_encrypted() && !document.is_encrypted();
-    let mut password_error = None;
-    if document.is_encrypted() {
-        if let Some(password) = password(args) {
-            match file.document_with_password(Some(password)) {
-                Ok(opened) => {
-                    document = opened;
-                    decrypted = true;
-                }
-                Err(err) => password_error = Some(err.to_string()),
-            }
-        }
-    }
-    // The document owns its parsed objects; keep the source buffer only until
-    // the password re-open has finished, then return it to the OS.
-    drop(file);
+    let originally_encrypted = view.was_encrypted() || view.is_encrypted();
+    let decrypted = view.was_encrypted() && !view.is_encrypted();
     print_info(
         path,
         file_len,
         version,
-        &document,
+        &view,
         originally_encrypted,
         decrypted,
-        password_error,
+        None,
     )
 }
-
 
 pub(crate) fn print_info(
     path: &str,

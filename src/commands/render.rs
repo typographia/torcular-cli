@@ -37,14 +37,8 @@ pub(crate) fn export_pages(path: &str, args: &[String]) -> ExitCode {
                 .map(|stem| stem.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|| "page".to_string());
-    let pages = match torcular_syntax::LazyDocument::open_file_with_password(path, password(args)) {
-        Ok(lazy) => match torcular_content::document_info(lazy.shell()) {
-            Ok(info) => info.pages,
-            Err(error) => {
-                eprintln!("torcular export: {path}: page tree: {error}");
-                return ExitCode::from(1);
-            }
-        },
+    let pages = match torcular_engine::Document::open_path_lazy(path, &engine_options(args)) {
+        Ok(document) => document.pages().to_vec(),
         Err(error) => {
             eprintln!("torcular export: {path}: {error}");
             return ExitCode::from(1);
@@ -55,21 +49,14 @@ pub(crate) fn export_pages(path: &str, args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
     if args.iter().any(|arg| arg == "--svg") {
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                eprintln!("torcular export: {path}: {error}");
-                return ExitCode::from(1);
-            }
-        };
-        let file = torcular_syntax::PdfFile::from_bytes(bytes);
-        let document = match open_document(&file, args) {
+        let document = match torcular_engine::Document::open_path_with(path, &engine_options(args)) {
             Ok(document) => document,
             Err(error) => {
                 eprintln!("torcular export: {path}: {error}");
                 return ExitCode::from(1);
             }
         };
+        let fonts = torcular_content::FontSearch::default();
         let mut failures = 0;
         for page in &pages {
             if let Some(filter) = &filter {
@@ -77,8 +64,17 @@ pub(crate) fn export_pages(path: &str, args: &[String]) -> ExitCode {
                     continue;
                 }
             }
-            let list = match build_page_display_list(&document, page, path) {
-                Ok(list) => list,
+            let options = torcular_engine::DisplayOptions {
+                fonts: &fonts,
+                paint_glyphs: false,
+                annotations: torcular_content::AnnotationVisibility::default(),
+                include_page_area_furniture: true,
+                wrap_fixed: true,
+                bind_datasets: false,
+                paint_annotations: false,
+            };
+            let list = match document.page_display_list(page.index, &options) {
+                Ok(report) => report.display_list,
                 Err(error) => {
                     eprintln!("torcular export: page {}: {error}", page.index);
                     failures += 1;
@@ -158,15 +154,7 @@ pub(crate) fn extract_images(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            eprintln!("torcular images: {path}: {error}");
-            return ExitCode::from(2);
-        }
-    };
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match torcular_engine::Document::open_with(file.bytes.clone(), &engine_options(args)) {
+    let document = match torcular_engine::Document::open_path_with(path, &engine_options(args)) {
         Ok(document) => document,
         Err(error) => {
             eprintln!("torcular images: {path}: {error}");
@@ -265,21 +253,14 @@ pub(crate) fn export_gpu_pages(
     filter: &Option<std::collections::BTreeSet<u32>>,
     dpi: f32,
 ) -> ExitCode {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            eprintln!("torcular export: {path}: {error}");
-            return ExitCode::from(1);
-        }
-    };
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match open_document(&file, args) {
+    let document = match torcular_engine::Document::open_path_with(path, &engine_options(args)) {
         Ok(document) => document,
         Err(error) => {
             eprintln!("torcular export: {path}: {error}");
             return ExitCode::from(1);
         }
     };
+    let fonts = torcular_content::FontSearch::default();
     let Some(gpu) = torcular_gpu::GpuRenderer::new() else {
         eprintln!("torcular export: no wgpu adapter available for --backend gpu");
         return ExitCode::from(1);
@@ -291,8 +272,17 @@ pub(crate) fn export_gpu_pages(
                 continue;
             }
         }
-        let list = match build_page_display_list(&document, page, path) {
-            Ok(list) => list,
+        let options = torcular_engine::DisplayOptions {
+            fonts: &fonts,
+            paint_glyphs: false,
+            annotations: torcular_content::AnnotationVisibility::default(),
+            include_page_area_furniture: true,
+            wrap_fixed: true,
+            bind_datasets: false,
+            paint_annotations: false,
+        };
+        let list = match document.page_display_list(page.index, &options) {
+            Ok(report) => report.display_list,
             Err(error) => {
                 eprintln!("torcular export: page {}: {error}", page.index);
                 failures += 1;
@@ -503,44 +493,33 @@ pub(crate) fn render_page_document(
 /// annotation pass and XFA fallback) but keeps the pixels in memory so QA can
 /// compare the source with the written output.
 pub(crate) fn render_page_image(
-    document: &torcular_syntax::Document,
+    document: &torcular_engine::Document,
     page: &torcular_content::PageInfo,
     dpi: f32,
     search: &torcular_content::FontSearch,
     bind_datasets: bool,
 ) -> Result<qa::Image, String> {
-    let mut interpreter = torcular_content::Interpreter::for_page_with_search(
-        document,
-        page.object_id,
-        page.index,
-        page.page_box.clone(),
-        search,
-    );
-    interpreter.set_paint_glyphs(false);
-    interpreter.set_annotation_visibility(torcular_content::AnnotationVisibility::Screen);
-    run_page_or_xfa(
-        &mut interpreter,
-        document,
-        page,
-        search,
-        "translate qa",
+    let options = torcular_engine::DisplayOptions {
+        fonts: search,
+        paint_glyphs: false,
+        annotations: torcular_content::AnnotationVisibility::Screen,
+        include_page_area_furniture: false,
+        wrap_fixed: false,
         bind_datasets,
-    )
-    .map_err(|err| err.to_string())?;
-    if let Err(err) = interpreter.run_annotations(document, page.object_id, search) {
-        eprintln!("warning: annotation appearances: {err}");
-    }
-    let (_layout, display_list) = interpreter.finish_page();
+        paint_annotations: true,
+    };
+    let report = document
+        .page_display_list(page.index, &options)
+        .map_err(|err| err.to_string())?;
     let viewport = torcular_render::Viewport::from_page_box(&page.page_box, dpi);
-    let pixmap =
-        torcular_render::render(&display_list, &viewport).map_err(|err| err.to_string())?;
+    let pixmap = torcular_render::render(&report.display_list, &viewport)
+        .map_err(|err| err.to_string())?;
     Ok(qa::Image::from_rgba(
         pixmap.width(),
         pixmap.height(),
         pixmap.data().to_vec(),
     ))
 }
-
 
 pub(crate) struct QaOutcome {
     pub(crate) report: serde_json::Value,
@@ -553,20 +532,14 @@ pub(crate) struct QaOutcome {
 /// mask-aware diff.  Pages that cannot be measured are listed under
 /// `qa.skipped` instead of failing silently.
 pub(crate) fn run_qa(
-    source_document: &torcular_syntax::Document,
-    source_info: &torcular_content::DocumentInfo,
-    output_bytes: &[u8],
+    source: &torcular_engine::Document,
+    output: &torcular_engine::Document,
     placements: &[qa::PlacementInput],
     selection: &std::collections::BTreeMap<u32, Vec<torcular_layout::Rect>>,
     config: &qa::QaConfig,
     search: &torcular_content::FontSearch,
     bind_datasets: bool,
 ) -> Result<QaOutcome, String> {
-    let file = torcular_syntax::PdfFile::from_bytes(output_bytes.to_vec());
-    let output_document = file.document().map_err(|err| err.to_string())?;
-    drop(file);
-    let output_info =
-        torcular_content::document_info(&output_document).map_err(|err| err.to_string())?;
     let mut by_page: std::collections::BTreeMap<u32, Vec<qa::PlacementInput>> =
         std::collections::BTreeMap::new();
     for placement in placements {
@@ -578,8 +551,8 @@ pub(crate) fn run_qa(
     let mut pages = Vec::new();
     let mut skipped = Vec::new();
     for (page_number, page_placements) in &by_page {
-        let Some(source_page) = source_info
-            .pages
+        let Some(source_page) = source
+            .pages()
             .iter()
             .find(|page| page.index == *page_number)
         else {
@@ -589,8 +562,8 @@ pub(crate) fn run_qa(
             });
             continue;
         };
-        let Some(output_page) = output_info
-            .pages
+        let Some(output_page) = output
+            .pages()
             .iter()
             .find(|page| page.index == *page_number)
         else {
@@ -600,8 +573,8 @@ pub(crate) fn run_qa(
             });
             continue;
         };
-        let source = match render_page_image(
-            source_document,
+        let source_image = match render_page_image(
+            source,
             source_page,
             config.dpi,
             search,
@@ -616,8 +589,8 @@ pub(crate) fn run_qa(
                 continue;
             }
         };
-        let output = match render_page_image(
-            &output_document,
+        let output_image = match render_page_image(
+            output,
             output_page,
             config.dpi,
             search,
@@ -639,7 +612,7 @@ pub(crate) fn run_qa(
             placements: page_placements,
             mask_pad_pt: config.mask_pad_pt,
         };
-        match qa::analyze_page(&input, &source, &output) {
+        match qa::analyze_page(&input, &source_image, &output_image) {
             Ok(page) => pages.push(page),
             Err(reason) => skipped.push(qa::SkippedPage {
                 page: *page_number,
@@ -678,37 +651,6 @@ pub(crate) fn run_page_or_xfa(
         false,
         false,
     )
-}
-
-
-pub(crate) fn build_page_display_list(
-    document: &torcular_syntax::Document,
-    page: &torcular_content::PageInfo,
-    label: &str,
-) -> Result<torcular_display::DisplayList, String> {
-    let search = torcular_content::FontSearch::default();
-    let mut interpreter = torcular_content::Interpreter::for_page_with_search(
-        document,
-        page.object_id,
-        page.index,
-        page.page_box.clone(),
-        &search,
-    );
-    // Outlines instead of FreeType bitmaps: the SVG exporter draws outlines,
-    // so both sides of the comparison must be generated the same way.
-    interpreter.set_paint_glyphs(false);
-    run_page_or_xfa_with_options(
-        &mut interpreter,
-        document,
-        page,
-        &search,
-        label,
-        false,
-        true,
-        true,
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(interpreter.finish_page().1)
 }
 
 

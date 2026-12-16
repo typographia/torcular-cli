@@ -7,10 +7,10 @@ use crate::*;
 
 pub(crate) fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
     let stage = match flag_value(args, "--stage").unwrap_or("write") {
-        "pages" => torcular_write::translate::TranslateStage::Pages,
-        "pairs" => torcular_write::translate::TranslateStage::Pairs,
-        "inspect" => torcular_write::translate::TranslateStage::Inspect,
-        "write" => torcular_write::translate::TranslateStage::Write,
+        "pages" => torcular_engine::TranslateStage::Pages,
+        "pairs" => torcular_engine::TranslateStage::Pairs,
+        "inspect" => torcular_engine::TranslateStage::Inspect,
+        "write" => torcular_engine::TranslateStage::Write,
         other => {
             eprintln!("torcular translate-dual: --stage {other}: expected pages|pairs|inspect|write");
             return ExitCode::from(2);
@@ -32,8 +32,8 @@ pub(crate) fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> 
     let font_required = !staged
         || matches!(
             stage,
-            torcular_write::translate::TranslateStage::Inspect
-                | torcular_write::translate::TranslateStage::Write
+            torcular_engine::TranslateStage::Inspect
+                | torcular_engine::TranslateStage::Write
         );
     let font_path = flag_value(args, "--font");
     let font_data: Option<Vec<u8>> = match &font_path {
@@ -71,33 +71,26 @@ pub(crate) fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> 
         .unwrap_or(1.5)
         .clamp(1.0, 3.0);
     let layout = match flag_value(args, "--layout").unwrap_or("exact") {
-        "native" => torcular_write::translate::LayoutStrategy::Native,
-        _ => torcular_write::translate::LayoutStrategy::Exact,
+        "native" => torcular_engine::LayoutStrategy::Native,
+        _ => torcular_engine::LayoutStrategy::Exact,
     };
-    let options = torcular_write::translate::TypesetOptions {
+    let options = torcular_engine::TypesetOptions {
         line_skip,
         scale_floor,
         usable_height: 0.92,
         layout,
     };
     let mock = match flag_value(args, "--mock").unwrap_or("shift") {
-        "perturb" => torcular_write::translate::TranslateMock::Perturb,
-        "zh" => torcular_write::translate::TranslateMock::Zh,
-        "llm" => torcular_write::translate::TranslateMock::Llm,
-        _ => torcular_write::translate::TranslateMock::Shift,
+        "perturb" => torcular_engine::TranslateMock::Perturb,
+        "zh" => torcular_engine::TranslateMock::Zh,
+        "llm" => torcular_engine::TranslateMock::Llm,
+        _ => torcular_engine::TranslateMock::Shift,
     };
     // Target language for LLM mode (defaults to Chinese).
     if let Some(lang) = flag_value(args, "--lang") {
         std::env::set_var("TARGET_LANG", &lang);
     }
 
-    let bytes = match std::fs::read(input) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            eprintln!("torcular translate-dual: {input}: {err}");
-            return ExitCode::from(1);
-        }
-    };
     // Optional table cell grid (SLANet-plus output): table paragraphs on a
     // covered page are split into one paragraph per cell and re-flowed
     // inside their cell box.
@@ -138,38 +131,25 @@ pub(crate) fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> 
         },
         None => None,
     };
-    let input_file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let started = std::time::Instant::now();
-    let result = if staged {
-        torcular_write::translate::translate_dual_staged(
-            &input_file,
-            font_bytes,
-            &options,
-            stage,
-            pairs.as_deref(),
-        )
-    } else {
-        match &cell_grids {
-            Some(grids) => torcular_write::translate::translate_dual_with_grid(
-                &input_file,
-                font_bytes,
-                bold_font_data.as_deref(),
-                grids,
-                &options,
-                seed,
-                mock,
-            ),
-            None => torcular_write::translate::translate_dual_with_bold(
-                &input_file,
-                font_bytes,
-                bold_font_data.as_deref(),
-                &options,
-                seed,
-                mock,
-            ),
+    let document = match torcular_engine::Document::open_path_with(input, &engine_options(args)) {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("torcular translate-dual: {input}: {err}");
+            return ExitCode::from(1);
         }
     };
-    let (out_bytes, report) = match result {
+    let started = std::time::Instant::now();
+    let request = torcular_engine::DualTranslateRequest {
+        font_data: font_bytes,
+        bold_font_data: bold_font_data.as_deref(),
+        options: &options,
+        seed,
+        mock,
+        stage: if staged { Some(stage) } else { None },
+        pairs: pairs.as_deref(),
+        grids: cell_grids.as_deref(),
+    };
+    let (out_bytes, report) = match document.translate_dual(&request) {
         Ok(result) => result,
         Err(err) => {
             eprintln!("torcular translate-dual: {input}: {err}");
@@ -177,7 +157,7 @@ pub(crate) fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> 
         }
     };
     let out_bytes = if mono {
-        match torcular_write::translate::strip_source_pages(&out_bytes) {
+        match torcular_engine::strip_source_pages(&out_bytes) {
             Ok(mono) => mono,
             Err(err) => {
                 eprintln!("torcular translate-dual: mono strip failed: {err}");
@@ -193,7 +173,7 @@ pub(crate) fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> 
     }
 
     if args.iter().any(|arg| arg == "--verify") {
-        match torcular_write::translate::verify_dual(&out_bytes, &report) {
+        match torcular_engine::verify_dual(&out_bytes, &report) {
             Ok(verification) => {
                 println!(
                     "verify: {} pages (expected {}), {} checks, {} missing, {} leaked -> {}",
@@ -766,33 +746,25 @@ pub(crate) fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitC
         }
     };
     let mut used_segments = vec![false; map.segment_count()];
-    let bytes = match std::fs::read(input) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            eprintln!("torcular translate: {input}: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    if !args.iter().any(|arg| arg == "--dry-run") {
-        if let Err(message) = ensure_editable(&file) {
-            eprintln!("torcular translate: {message}");
-            return ExitCode::from(1);
-        }
-    }
-    let mut document = match open_document(&file, args) {
+    let engine_document =
+        match torcular_engine::Document::open_path_with(input, &engine_options(args)) {
+            Ok(document) => document,
+            Err(err) => {
+                eprintln!("torcular translate: {input}: {err}");
+                return ExitCode::from(1);
+            }
+        };
+    let mut document = match engine_document.graph() {
         Ok(document) => document,
         Err(err) => {
             eprintln!("torcular translate: {input}: {err}");
             return ExitCode::from(1);
         }
     };
-    let info = match torcular_content::document_info(&document) {
-        Ok(info) => info,
-        Err(err) => {
-            eprintln!("torcular translate: {input}: {err}");
-            return ExitCode::from(1);
-        }
+    let info = torcular_content::DocumentInfo {
+        version: engine_document.version().to_string(),
+        pages: engine_document.pages().to_vec(),
+        diagnostics: Vec::new(),
     };
 
     let font_data = match flag_value(args, "--font") {
@@ -2044,118 +2016,76 @@ pub(crate) fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitC
     }
 
     let mode = if incremental {
-        torcular_write::WriteMode::Incremental
+        torcular_engine::SaveMode::Incremental
     } else {
-        torcular_write::WriteMode::Full
+        torcular_engine::SaveMode::Full
     };
-    // Datasets live in the XFA packet streams, which the overlay writer never
-    // touches; rewrite them first and feed the result to the overlay pass.
-    let rewritten;
-    let write_file = if xfa_dataset_edits.is_empty() {
-        &file
-    } else {
-        let bytes = match torcular_write::xfa_datasets::write_with_dataset_edits(
-            &file,
-            &xfa_dataset_edits,
-            mode,
-        ) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                eprintln!("torcular translate: XFA datasets: {err}");
-                return ExitCode::from(1);
-            }
-        };
-        rewritten = torcular_syntax::PdfFile::from_bytes(bytes);
-        &rewritten
+    let request = torcular_engine::TextApplyRequest {
+        mode,
+        dataset_edits: &xfa_dataset_edits,
+        widget_edits: &widget_value_edits,
+        replacements: &replacements,
+        overlay: &overlay,
+        selection: &selection,
+        search: &search,
+        font_data: font_data.as_deref(),
+        annotation_edits: &annotation_edits,
+        in_place,
+        surgical,
     };
-    // Choice and check/radio widgets are rewritten in their own pass: the
-    // /Ch appearance regeneration needs the raw widget dictionary, and a
-    // button only changes /V and /AS.  Empty edits take the exact same path,
-    // so documents without them stay byte-identical.
-    let rewritten_widgets;
-    let write_file = if widget_value_edits.is_empty() {
-        write_file
-    } else {
-        let bytes = match torcular_write::annotation::write_with_widget_values(
-            write_file,
-            &widget_value_edits,
-            &search,
-            mode,
-        ) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                eprintln!("torcular translate: widget values: {err}");
-                return ExitCode::from(1);
-            }
-        };
-        rewritten_widgets = torcular_syntax::PdfFile::from_bytes(bytes);
-        &rewritten_widgets
-    };
-    let mut strip_report: Vec<serde_json::Value> = Vec::new();
-    let result = if in_place {
-        torcular_write::PdfWriter::replace_text_in_place_with_options_and_annotations(
-            write_file,
-            &replacements,
-            &search,
-            font_data.as_deref(),
-            mode,
-            &annotation_edits,
-        )
-    } else if surgical {
-        torcular_write::PdfWriter::append_text_overlay_surgical_selected_and_annotations(
-            write_file,
-            &overlay,
-            Some(&selection),
-            &search,
-            font_data.as_deref(),
-            mode,
-            &annotation_edits,
-        )
-        .map(|out| {
-            strip_report = out
-                .pages
-                .iter()
-                .map(|entry| strip_stats_value(entry.page, &entry.stats))
-                .collect();
-            out.bytes
-        })
-    } else {
-        torcular_write::PdfWriter::append_text_overlay_with_options_and_annotations(
-            write_file,
-            &overlay,
-            font_data.as_deref(),
-            mode,
-            &annotation_edits,
-        )
-    };
-    let written = match result {
-        Ok(written) => written,
+    let report = match engine_document.apply_text_pass(&request) {
+        Ok(report) => report,
         Err(err) => {
             eprintln!("torcular translate: {input}: {err}");
             return ExitCode::from(1);
         }
     };
-    if let Err(err) = std::fs::write(output, &written) {
+    let written = report.bytes;
+    let strip_report: Vec<serde_json::Value> = if surgical {
+        report
+            .strip_pages
+            .iter()
+            .map(|entry| strip_stats_value(entry.page, &entry.stats))
+            .collect()
+    } else {
+        Vec::new()
+    };    if let Err(err) = std::fs::write(output, &written) {
         eprintln!("torcular translate: {output}: {err}");
         return ExitCode::from(1);
     }
     let qa_outcome = match &qa_config {
-        Some(config) => match run_qa(
-            &document,
-            &info,
-            &written,
-            &qa_placements,
-            &qa_mask,
-            config,
-            &search,
-            xfa_datasets,
-        ) {
-            Ok(outcome) => Some(outcome),
-            Err(err) => {
-                eprintln!("torcular translate: qa: {err}");
-                return ExitCode::from(1);
+        Some(config) => {
+            let qa_source =
+                match torcular_engine::Document::open_path_with(input, &engine_options(args)) {
+                    Ok(document) => document,
+                    Err(err) => {
+                        eprintln!("torcular translate: {input}: {err}");
+                        return ExitCode::from(1);
+                    }
+                };
+            let qa_output = match torcular_engine::Document::open(written.clone()) {
+                Ok(document) => document,
+                Err(err) => {
+                    eprintln!("torcular translate: qa: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            match run_qa(
+                &qa_source,
+                &qa_output,
+                &qa_placements,
+                &qa_mask,
+                config,
+                &search,
+                xfa_datasets,
+            ) {
+                Ok(outcome) => Some(outcome),
+                Err(err) => {
+                    eprintln!("torcular translate: qa: {err}");
+                    return ExitCode::from(1);
+                }
             }
-        },
+        }
         None => None,
     };
     if surgical {
@@ -2287,7 +2217,7 @@ pub(crate) fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitC
 
 pub(crate) fn strip_stats_value(
     page: u32,
-    stats: &torcular_write::translate::ClonePageStats,
+    stats: &torcular_engine::ClonePageStats,
 ) -> serde_json::Value {
     serde_json::json!({
         "page": page,
@@ -2323,10 +2253,10 @@ pub(crate) fn strip_stats_json(
             continue;
         };
         let stripped = match selection.get(&page) {
-            Some(boxes) => torcular_write::translate::strip_text_spans_in_place(
+            Some(boxes) => torcular_engine::strip_text_spans_in_place(
                 document, page_id, boxes, search,
             ),
-            None => torcular_write::translate::strip_text_in_place(document, page_id),
+            None => torcular_engine::strip_text_in_place(document, page_id),
         };
         if let Ok(stats) = stripped {
             out.push(strip_stats_value(page, &stats));
