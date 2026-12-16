@@ -1357,23 +1357,14 @@ pub(crate) fn selection_box(
 
 /// Reads static XFA packets and dataset values (R7 read-only slice).
 pub(crate) fn show_xfa(path: &str, args: &[String]) -> ExitCode {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            eprintln!("torcular xfa: {path}: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match open_document(&file, args) {
+    let document = match torcular_engine::Document::open_path_with(path, &engine_options(args)) {
         Ok(document) => document,
         Err(err) => {
             eprintln!("torcular xfa: {path}: {err}");
             return ExitCode::from(1);
         }
     };
-    drop(file);
-    let form = match torcular_xfa::XfaForm::from_document(&document) {
+    let form = match document.xfa_form() {
         Ok(Some(form)) => form,
         Ok(None) => {
             eprintln!("torcular xfa: {path}: document has no /XFA");
@@ -1458,27 +1449,29 @@ pub(crate) fn show_xfa(path: &str, args: &[String]) -> ExitCode {
 
 /// Lists `/AA` field scripts, and optionally runs one through a provider.
 pub(crate) fn show_js(path: &str, args: &[String]) -> ExitCode {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            eprintln!("torcular js: {path}: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match open_document(&file, args) {
+    let document = match torcular_engine::Document::open_path_with(path, &engine_options(args)) {
         Ok(document) => document,
         Err(err) => {
             eprintln!("torcular js: {path}: {err}");
             return ExitCode::from(1);
         }
     };
-    drop(file);
-    let fields = torcular_content::document_form_fields(&document);
+    let fields = match document.form_fields() {
+        Ok(fields) => fields,
+        Err(err) => {
+            eprintln!("torcular js: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
 
     if args.iter().any(|arg| arg == "--actions") {
-        let actions = torcular_content::document_actions(&document);
-        if actions.is_empty() {
+        let actions = match document.actions() {
+            Ok(actions) => actions,
+            Err(err) => {
+                eprintln!("torcular js: {path}: {err}");
+                return ExitCode::from(1);
+            }
+        };        if actions.is_empty() {
             eprintln!("torcular js: {path}: no document or page actions");
             return ExitCode::from(1);
         }
@@ -1524,7 +1517,7 @@ pub(crate) fn show_js(path: &str, args: &[String]) -> ExitCode {
     }
 
     if flag_value(args, "--run") == Some("open") {
-        let Some(script) = torcular_content::document_actions(&document).open else {
+        let Some(script) = document.actions().ok().and_then(|actions| actions.open) else {
             eprintln!("torcular js: {path}: no /OpenAction JavaScript");
             return ExitCode::from(1);
         };
