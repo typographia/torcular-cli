@@ -363,18 +363,19 @@ pub(crate) fn export_gpu_pages(
 
 pub(crate) fn render_page(path: &str, page_number: u32, dpi: f32, output: &str, args: &[String]) -> ExitCode {
     let wrap_fixed = wrap_fixed_default(args);
-    // One page means the on-demand closure is exactly what a render needs:
-    // the page, its content stream, resources and annotation appearances.
+    // One page means the on-demand reader is exactly what a render needs: the
+    // page, its content stream, resources and annotation appearances.
     if !force_eager(args) {
-        if let Some((document, page, _pages)) = lazy_page(path, page_number, password(args)) {
+        if let Ok(document) = torcular_engine::Document::open_path_lazy(path, &engine_options(args)) {
+            let virtual_page = !document.pages().iter().any(|page| page.index == page_number);
             return render_page_document(
                 path,
                 dpi,
                 output,
                 &document,
-                &page,
+                page_number,
                 args,
-                XfaRenderOptions::for_page(false, wrap_fixed),
+                XfaRenderOptions::for_page(virtual_page, wrap_fixed),
             );
         }
     }
@@ -386,55 +387,24 @@ pub(crate) fn render_page(path: &str, page_number: u32, dpi: f32, output: &str, 
             return ExitCode::from(1);
         }
     };
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match open_document(&file, args) {
+    let document = match torcular_engine::Document::open_with(bytes, &engine_options(args)) {
         Ok(document) => document,
         Err(err) => {
             eprintln!("torcular render: {path}: {err}");
             return ExitCode::from(1);
         }
     };
-    drop(file);
-    let info = match torcular_content::document_info(&document) {
-        Ok(info) => info,
-        Err(err) => {
-            eprintln!("torcular render: {path}: page tree: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    let Some(page) = info.pages.iter().find(|page| page.index == page_number) else {
-        // A dynamic XFA document resolves to several logical pages while its
-        // PDF page tree still has the one placeholder page.  Render those
-        // later logical pages through the placeholder without touching the
-        // page tree; page 1 keeps the pre-multi-page output.
-        let Some(page) = xfa_virtual_page(&document, &info, page_number) else {
-            let last = xfa_page_count(&document, &info)
-                .unwrap_or(info.pages.len() as u32)
-                .max(1);
-            eprintln!("torcular render: {path}: page {page_number} not found (1..={last})");
-            return ExitCode::from(1);
-        };
-        return render_page_document(
-            path,
-            dpi,
-            output,
-            &document,
-            &page,
-            args,
-            XfaRenderOptions::for_page(true, wrap_fixed),
-        );
-    };
+    let virtual_page = !document.pages().iter().any(|page| page.index == page_number);
     render_page_document(
         path,
         dpi,
         output,
         &document,
-        page,
+        page_number,
         args,
-        XfaRenderOptions::for_page(false, wrap_fixed),
+        XfaRenderOptions::for_page(virtual_page, wrap_fixed),
     )
 }
-
 
 /// Furniture and annotation policy for one rendered page.
 ///
@@ -466,20 +436,12 @@ pub(crate) fn render_page_document(
     path: &str,
     dpi: f32,
     output: &str,
-    document: &torcular_syntax::Document,
-    page: &torcular_content::PageInfo,
+    document: &torcular_engine::Document,
+    page_number: u32,
     args: &[String],
     xfa: XfaRenderOptions,
 ) -> ExitCode {
-    let search = font_search(args);
-    let mut interpreter = torcular_content::Interpreter::for_page_with_search(
-        document,
-        page.object_id,
-        page.index,
-        page.page_box.clone(),
-        &search,
-    );
-    interpreter.set_paint_glyphs(false);
+    let fonts = font_search(args);
     let visibility = match annotation_visibility(args) {
         Ok(visibility) => visibility,
         Err(err) => {
@@ -487,89 +449,55 @@ pub(crate) fn render_page_document(
             return ExitCode::from(2);
         }
     };
-    interpreter.set_annotation_visibility(visibility);
-    if let Err(err) = run_page_or_xfa_with_options(
-        &mut interpreter,
-        document,
-        page,
-        &search,
-        path,
-        true,
-        xfa.include_page_area_furniture,
-        xfa.wrap_fixed,
-    ) {
-        eprintln!("torcular render: {path}: {err}");
-        return ExitCode::from(1);
-    }
-    // A virtual XFA page borrows the placeholder page's object and has no
-    // annotations of its own; the placeholder's run once on page 1.
-    if xfa.paint_annotations {
-        if let Err(err) = interpreter.run_annotations(document, page.object_id, &search) {
-            eprintln!("warning: annotation appearances: {err}");
-        }
-    }
-    for diagnostic in interpreter.diagnostics() {
-        eprintln!("warning: {diagnostic}");
-    }
-    let (_layout, display_list) = interpreter.finish_page();
-    let viewport = torcular_render::Viewport::from_page_box(&page.page_box, dpi);
     let parallel = flag_value(args, "--parallel")
         .map(str::to_string)
         .or_else(|| std::env::var("TORCULAR_RENDER_PARALLEL").ok())
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or_else(|| {
-            let pixels = u64::from(viewport.pixel_width()) * u64::from(viewport.pixel_height());
-            if pixels >= 512 * 512 {
-                std::thread::available_parallelism().map_or(1, |threads| threads.get().min(4))
-            } else {
-                1
-            }
-        });
-    let pixmap = if parallel > 1 {
-        torcular_render::render_parallel(&display_list, &viewport, parallel)
-    } else {
-        torcular_render::render(&display_list, &viewport)
+        .and_then(|value| value.parse::<usize>().ok());
+    let fast_png = args.iter().any(|arg| arg == "--fast-png")
+        || std::env::var_os("TORCULAR_FAST_PNG").is_some();
+    let type_map = flag_value(args, "--type-map").map(str::to_string);
+    let display = torcular_engine::DisplayOptions {
+        fonts: &fonts,
+        paint_glyphs: false,
+        annotations: visibility,
+        include_page_area_furniture: xfa.include_page_area_furniture,
+        wrap_fixed: xfa.wrap_fixed,
+        bind_datasets: true,
+        paint_annotations: xfa.paint_annotations,
     };
-    let pixmap = match pixmap {
-        Ok(pixmap) => pixmap,
+    let render = torcular_engine::RenderOptions {
+        dpi,
+        parallel,
+        fast_png,
+        type_map: type_map.is_some(),
+    };
+    let report = match document.render_page_png(page_number, &fonts, &display, &render) {
+        Ok(report) => report,
         Err(err) => {
-            eprintln!("torcular render: {err}");
+            eprintln!("torcular render: {path}: {err}");
             return ExitCode::from(1);
         }
     };
-    let fast_png = args.iter().any(|arg| arg == "--fast-png")
-        || std::env::var_os("TORCULAR_FAST_PNG").is_some();
-    if let Err(err) =
-        torcular_render::write_png_with_speed(&pixmap, std::path::Path::new(output), fast_png)
-    {
-        eprintln!("torcular render: {err}");
+    for warning in &report.xfa_warnings {
+        eprintln!("warning: {path}: XFA: {warning}");
+    }
+    for diagnostic in &report.diagnostics {
+        eprintln!("warning: {diagnostic}");
+    }
+    if let Err(err) = std::fs::write(output, &report.png) {
+        eprintln!("torcular render: {output}: {err}");
         return ExitCode::from(1);
     }
-    if let Some(path) = flag_value(args, "--type-map") {
-        let map = match torcular_render::type_map(&display_list, &viewport) {
-            Ok(map) => map,
-            Err(err) => {
-                eprintln!("torcular render: {err}");
-                return ExitCode::from(1);
-            }
-        };
-        if let Err(err) =
-            torcular_render::write_png_with_speed(&map, std::path::Path::new(path), fast_png)
-        {
-            eprintln!("torcular render: {err}");
+    if let (Some(map), Some(map_path)) = (&report.type_map_png, &type_map) {
+        if let Err(err) = std::fs::write(map_path, map) {
+            eprintln!("torcular render: {map_path}: {err}");
             return ExitCode::from(1);
         }
     }
     eprintln!("note: embedded TrueType/CFF/Type1/Type3 outlines are drawn where available; unsupported glyphs fall back to layout boxes");
-    println!(
-        "wrote {output} ({}x{} px, {} ops)",
-        pixmap.width(),
-        pixmap.height(),
-        display_list.ops.len()
-    );
+    println!("wrote {output} ({}x{} px, {} ops)", report.width, report.height, report.ops);
     ExitCode::SUCCESS
 }
-
 
 /// Renders one page exactly like `torcular render` (same interpreter setup,
 /// annotation pass and XFA fallback) but keeps the pixels in memory so QA can
