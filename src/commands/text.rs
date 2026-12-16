@@ -1394,29 +1394,9 @@ pub(crate) fn search_page(
     policy: &torcular_layout::search::SearchPolicy,
     json: bool,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let page_layout = torcular_layout::LayoutPage::new(page.index, page.page_box.clone());
-    let mut interpreter = torcular_content::Interpreter::for_text_with_search_and_fonts_on_page(
-        document,
-        page.object_id,
-        page_layout,
-        search,
-        font_cache,
-    );
-    interpreter.set_duplicate_flags(false);
-    interpreter.set_line_text(false);
-    interpreter.set_paint_glyphs(false);
-    run_page_or_xfa_with_options(
-        &mut interpreter,
-        document,
-        page,
-        search,
-        "search",
-        true,
-        true,
-        false,
-    )
-    .map_err(|error| error.to_string())?;
-    let layout = interpreter.finish_ungrouped();
+    let layout =
+        torcular_engine::text_page_layout_for(page, document, false, true, false, search, font_cache)
+            .map_err(|error| error.to_string())?;
     let text_page = match order {
         TextOrder::Pdfium => layout.build_pdfium_text_page(),
         TextOrder::Pdfcraft => layout.build_pdfcraft_text_page(),
