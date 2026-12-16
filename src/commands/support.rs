@@ -236,30 +236,6 @@ pub(crate) fn parse_page_indices(value: &str) -> Result<Vec<u32>, String> {
 }
 
 
-pub(crate) fn json_rect(value: &serde_json::Value) -> Result<[f32; 4], String> {
-    let array = value.as_array().ok_or("rect must be an array")?;
-    if array.len() != 4 {
-        return Err("rect must have four numbers".to_string());
-    }
-    let mut rect = [0.0f32; 4];
-    for (slot, item) in rect.iter_mut().zip(array) {
-        *slot = item.as_f64().ok_or("rect values must be numbers")? as f32;
-    }
-    Ok(rect)
-}
-
-
-pub(crate) fn json_colour(value: Option<&serde_json::Value>) -> [f32; 3] {
-    let mut colour = [0.0f32; 3];
-    if let Some(array) = value.and_then(|value| value.as_array()) {
-        for (slot, item) in colour.iter_mut().zip(array) {
-            *slot = item.as_f64().unwrap_or(0.0) as f32;
-        }
-    }
-    colour
-}
-
-
 pub(crate) fn points(micro: i64) -> f64 {
     micro as f64 / 1_000_000.0
 }
