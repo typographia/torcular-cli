@@ -371,18 +371,10 @@ pub(crate) fn load_paragraph_pairs(
 pub(crate) fn layout_regions_page(
     path: &str,
     page: &torcular_content::PageInfo,
-    document: &torcular_syntax::Document,
+    document: &torcular_engine::Document,
     args: &[String],
 ) -> ExitCode {
     let search = font_search(args);
-    let mut interpreter = torcular_content::Interpreter::for_page_with_search(
-        document,
-        page.object_id,
-        page.index,
-        page.page_box.clone(),
-        &search,
-    );
-    interpreter.set_paint_glyphs(false);
     let visibility = match annotation_visibility(args) {
         Ok(visibility) => visibility,
         Err(err) => {
@@ -390,27 +382,27 @@ pub(crate) fn layout_regions_page(
             return ExitCode::from(2);
         }
     };
-    interpreter.set_annotation_visibility(visibility);
-    if let Err(err) = run_page_or_xfa_with_options(
-        &mut interpreter,
-        document,
-        page,
-        &search,
-        path,
-        true,
-        true,
-        wrap_fixed_default(args),
-    ) {
-        eprintln!("torcular layout regions: {path}: {err}");
-        return ExitCode::from(1);
-    }
-    if let Err(err) = interpreter.run_annotations(document, page.object_id, &search) {
-        eprintln!("warning: annotation appearances: {err}");
-    }
-    for diagnostic in interpreter.diagnostics() {
+    let options = torcular_engine::DisplayOptions {
+        fonts: &search,
+        paint_glyphs: false,
+        annotations: visibility,
+        include_page_area_furniture: true,
+        wrap_fixed: wrap_fixed_default(args),
+        bind_datasets: true,
+        paint_annotations: true,
+    };
+    let report = match document.page_display_list(page.index, &options) {
+        Ok(report) => report,
+        Err(err) => {
+            eprintln!("torcular layout regions: {path}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let interpreter_diagnostics = report.diagnostics;
+    for diagnostic in interpreter_diagnostics {
         eprintln!("warning: {diagnostic}");
     }
-    let (layout, display_list) = interpreter.finish_page();
+    let (layout, display_list) = (report.layout, report.display_list);
     let regions = torcular_content::page_regions(&layout, &display_list, page);
 
     let text_json: Vec<_> = regions
@@ -487,55 +479,43 @@ pub(crate) fn layout_regions_page(
 
 
 pub(crate) fn layout_dump(path: &str, page_number: u32, args: &[String], mode: LayoutMode) -> ExitCode {
-    if !force_eager(args) {
-        if let Some((document, page, _pages)) = lazy_page(path, page_number, password(args)) {
-            return layout_dump_page(path, &page, &document, args, mode);
-        }
-    }
-
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            eprintln!("torcular layout dump: {path}: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match open_document(&file, args) {
-        Ok(document) => document,
-        Err(err) => {
-            eprintln!("torcular layout dump: {path}: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    drop(file);
-    let info = match torcular_content::document_info(&document) {
-        Ok(info) => info,
-        Err(err) => {
-            eprintln!("torcular layout dump: {path}: page tree: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    let page = match info.pages.iter().find(|page| page.index == page_number) {
-        Some(page) => page.clone(),
-        None => match xfa_virtual_page(&document, &info, page_number) {
-            Some(page) => page,
-            None => {
-                // A recovered document with no usable page tree has no
-                // comparable geometry; emit an empty layout like pdfium's
-                // empty text page instead of refusing (pdfium-dump exits 0
-                // with no glyphs).
-                if info.pages.is_empty() {
-                    println!("{{ \"glyphs\": [] }}");
-                    return ExitCode::SUCCESS;
+    let document = if !force_eager(args) {
+        match torcular_engine::Document::open_path_lazy(path, &engine_options(args)) {
+            Ok(document) => document,
+            Err(_) => match torcular_engine::Document::open_path_with(path, &engine_options(args)) {
+                Ok(document) => document,
+                Err(err) => {
+                    eprintln!("torcular layout dump: {path}: {err}");
+                    return ExitCode::from(1);
                 }
-                eprintln!(
-                    "torcular layout dump: {path}: page {page_number} not found (1..={})",
-                    info.pages.len()
-                );
+            },
+        }
+    } else {
+        match torcular_engine::Document::open_path_with(path, &engine_options(args)) {
+            Ok(document) => document,
+            Err(err) => {
+                eprintln!("torcular layout dump: {path}: {err}");
                 return ExitCode::from(1);
             }
-        },
+        }
+    };
+    let page = match document.page_info(page_number) {
+        Ok(page) => page,
+        Err(_) => {
+            // A recovered document with no usable page tree has no
+            // comparable geometry; emit an empty layout like pdfium's
+            // empty text page instead of refusing (pdfium-dump exits 0
+            // with no glyphs).
+            if document.page_count() == 0 {
+                println!("{{ \"glyphs\": [] }}");
+                return ExitCode::SUCCESS;
+            }
+            eprintln!(
+                "torcular layout dump: {path}: page {page_number} not found (1..={})",
+                document.page_count()
+            );
+            return ExitCode::from(1);
+        }
     };
     layout_dump_page(path, &page, &document, args, mode)
 }
@@ -544,7 +524,7 @@ pub(crate) fn layout_dump(path: &str, page_number: u32, args: &[String], mode: L
 pub(crate) fn layout_dump_page(
     path: &str,
     page: &torcular_content::PageInfo,
-    document: &torcular_syntax::Document,
+    document: &torcular_engine::Document,
     args: &[String],
     mode: LayoutMode,
 ) -> ExitCode {
@@ -552,49 +532,24 @@ pub(crate) fn layout_dump_page(
         return layout_regions_page(path, page, document, args);
     }
     let search = font_search(args);
-    let mut interpreter = torcular_content::Interpreter::for_text_with_search(
-        document,
-        page.object_id,
+    let mut font_cache = torcular_content::FontCache::new();
+    let (layout, diagnostics) = match document.text_page_layout_with_diagnostics(
         page.index,
-        page.page_box.clone(),
-        &search,
-    );
-    if let Err(err) = run_page_or_xfa_with_options(
-        &mut interpreter,
-        document,
-        page,
-        &search,
-        path,
         true,
         true,
         wrap_fixed_default(args),
+        &search,
+        &mut font_cache,
     ) {
-        eprintln!("torcular layout dump: {path}: {err}");
-        return ExitCode::from(1);
-    }
-    if interpreter.glyph_count() == 0
-        && torcular_content::page_is_xfa_fallback(document, page.object_id)
-    {
-        // A script-only/broken dynamic XFA template lays out no glyphs; keep
-        // the placeholder page's text for layout-dump consumers (T2).
-        drop(interpreter);
-        let mut fallback = torcular_content::Interpreter::for_text_with_search(
-            document,
-            page.object_id,
-            page.index,
-            page.page_box.clone(),
-            &search,
-        );
-        if let Err(err) = fallback.run_page(document, page.object_id) {
+        Ok(result) => result,
+        Err(err) => {
             eprintln!("torcular layout dump: {path}: {err}");
             return ExitCode::from(1);
         }
-        interpreter = fallback;
-    }
-    for diagnostic in interpreter.diagnostics() {
+    };
+    for diagnostic in diagnostics {
         eprintln!("warning: {diagnostic}");
     }
-    let layout = interpreter.finish();
     let result = match mode {
         LayoutMode::Items => {
             let media = &page.page_box.media;
