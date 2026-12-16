@@ -482,13 +482,6 @@ pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let key = match torcular_write::sign::SigningKey::from_pkcs8_pem(&key_pem) {
-        Ok(key) => key,
-        Err(error) => {
-            eprintln!("torcular signatures: {key_path}: {error}");
-            return ExitCode::from(2);
-        }
-    };
     let cert_pem = match flag_value(args, "--cert") {
         Some(cert_path) => match std::fs::read_to_string(cert_path) {
             Ok(pem) => Some(pem),
@@ -499,16 +492,24 @@ pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
         },
         None => None,
     };
-    let options = torcular_write::sign::SignOptions {
+    let request = torcular_engine::SignRequest {
+        key_pkcs8_pem: key_pem,
+        cert_pem,
         reason: flag_value(args, "--reason").map(str::to_string),
         location: flag_value(args, "--location").map(str::to_string),
         contact: None,
         field: flag_value(args, "--field").map(str::to_string),
         rect: None,
         name: None,
-        cert_pem,
     };
-    let signed = match torcular_write::sign::sign(&bytes, &key, &options) {
+    let document = match torcular_engine::Document::open_with(bytes, &engine_options(args)) {
+        Ok(document) => document,
+        Err(error) => {
+            eprintln!("torcular signatures: {path}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let signed = match document.sign(&request) {
         Ok(signed) => signed,
         Err(error) => {
             eprintln!("torcular signatures: {path}: {error}");
@@ -519,14 +520,20 @@ pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
         eprintln!("torcular signatures: {output_path}: {error}");
         return ExitCode::from(2);
     }
-    let document = match torcular_syntax::PdfFile::from_bytes(signed.clone()).document() {
+    let signed_document = match torcular_engine::Document::open(signed.clone()) {
         Ok(document) => document,
         Err(error) => {
             eprintln!("torcular signatures: {output_path}: {error}");
             return ExitCode::from(2);
         }
     };
-    let signatures = torcular_content::document_signatures(&document);
+    let signatures = match signed_document.signatures() {
+        Ok(signatures) => signatures,
+        Err(error) => {
+            eprintln!("torcular signatures: {output_path}: {error}");
+            return ExitCode::from(2);
+        }
+    };
     for signature in &signatures {
         if !signature.signed {
             continue;
@@ -540,7 +547,6 @@ pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
     }
     ExitCode::SUCCESS
 }
-
 
 pub(crate) fn show_annotate(path: &str, args: &[String]) -> ExitCode {
     let Some(spec_path) = flag_value(args, "--json") else {
