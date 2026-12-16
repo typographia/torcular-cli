@@ -69,27 +69,24 @@ pub(crate) fn tables_cli(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            eprintln!("torcular tables: {path}: {error}");
-            return ExitCode::from(1);
-        }
-    };
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match file.document_with_password(password(args)) {
+    let loaded = match torcular_engine::Document::open_path_with(path, &engine_options(args)) {
         Ok(document) => document,
         Err(error) => {
             eprintln!("torcular tables: {path}: {error}");
             return ExitCode::from(1);
         }
     };
-    let info = match torcular_content::document_info(&document) {
-        Ok(info) => info,
+    let document = match loaded.graph() {
+        Ok(graph) => graph,
         Err(error) => {
             eprintln!("torcular tables: {path}: {error}");
             return ExitCode::from(1);
         }
+    };
+    let info = torcular_content::DocumentInfo {
+        version: loaded.version().to_string(),
+        pages: loaded.pages().to_vec(),
+        diagnostics: Vec::new(),
     };
     const PT: f64 = 1_000_000.0;
     let mut pages_json: Vec<serde_json::Value> = Vec::new();
@@ -779,54 +776,56 @@ pub(crate) fn extract_text(path: &str, page_number: Option<u32>, args: &[String]
                 .is_none_or(|filter| filter.contains(&page.index))
     };
 
+    let mut options = engine_options(args);
+    options.pubsec_pem = pubsec_pem.clone();
+
     // One selected page is the common `torcular text file.pdf N` case and
     // the case where an on-demand closure cannot re-fetch shared resources
     // repeatedly; multi-page scans keep the eager loader.
     if !force_eager(args) && pubsec_pem.is_none() {
-        if let Ok(mut lazy) =
-            torcular_syntax::LazyDocument::open_file_with_password(path, password(args))
-        {
-            if let Ok(info) = torcular_content::document_info(lazy.shell()) {
-                let pages: Vec<torcular_content::PageInfo> = info
-                    .pages
-                    .iter()
-                    .filter(|page| selected(page))
-                    .cloned()
-                    .collect();
-                if pages.len() == 1 {
-                    let document = if order == TextOrder::Structure {
-                        lazy.page_document_with_structure(pages[0].object_id)
+        if let Ok(document) = torcular_engine::Document::open_path_lazy(path, &options) {
+            let pages: Vec<torcular_content::PageInfo> = document
+                .pages()
+                .iter()
+                .filter(|page| selected(page))
+                .cloned()
+                .collect();
+            if pages.len() == 1 {
+                let scoped = if order == TextOrder::Structure {
+                    document.page_document_with_structure(pages[0].index)
+                } else {
+                    document.page_document(pages[0].index)
+                };
+                if let Ok(scoped) = scoped {
+                    return emit_text_pages(
+                        path,
+                        &scoped,
+                        document.pages(),
+                        page_number,
+                        &page_filter,
+                        json,
+                        map,
+                        blocks,
+                        args,
+                    );
+                }
+            } else if pages.len() > 1 && (json || map || blocks || chunks) {
+                let search = font_search(args);
+                let mut records = Vec::new();
+                let mut chunk_pages = Vec::new();
+                let mut map_out = std::collections::BTreeMap::new();
+                for page in &pages {
+                    let scoped = if order == TextOrder::Structure {
+                        document.page_document_with_structure(page.index)
                     } else {
-                        lazy.page_document(pages[0].object_id)
+                        document.page_document(page.index)
                     };
-                    if let Ok(document) = document {
-                        return emit_text_pages(
-                            path,
-                            &document,
-                            &info,
-                            page_number,
-                            &page_filter,
-                            json,
-                            map,
-                            blocks,
-                            args,
-                        );
-                    }
-                } else if pages.len() > 1 && (json || map || blocks || chunks) {
-                    let search = font_search(args);
-                    let mut records = Vec::new();
-                    let mut chunk_pages = Vec::new();
-                    let mut map_out = std::collections::BTreeMap::new();
-                    for page in &pages {
-                        let document = if order == TextOrder::Structure {
-                            lazy.page_document_with_structure(page.object_id)
-                        } else {
-                            lazy.page_document(page.object_id)
-                        };
-                        let Ok(document) = document else {
-                            eprintln!("warning: page {}: cannot load page document", page.index);
-                            continue;
-                        };
+                    let Ok(scoped) = scoped else {
+                        eprintln!("warning: page {}: cannot load page document", page.index);
+                        continue;
+                    };
+                    {
+                        let document = &scoped;
                         let mut font_cache = torcular_content::FontCache::new();
                         match text_page_parts(
                             &document,
@@ -848,9 +847,10 @@ pub(crate) fn extract_text(path: &str, page_number: Option<u32>, args: &[String]
                             }
                             Err(error) => eprintln!("warning: page {}: {error}", page.index),
                         }
-                        lazy.clear_page_caches();
                     }
-                    let v2 = map && blocks;
+                    document.clear_page_caches();
+                }
+                let v2 = map && blocks;
                     let v2_json = v2.then(|| {
                         let mut pages: Vec<serde_json::Value> = Vec::new();
                         for record in &records {
@@ -910,12 +910,12 @@ pub(crate) fn extract_text(path: &str, page_number: Option<u32>, args: &[String]
                     // only keeps the per-page records.
                     let mut first = true;
                     for page in &pages {
-                        let document = if order == TextOrder::Structure {
-                            lazy.page_document_with_structure(page.object_id)
+                        let scoped = if order == TextOrder::Structure {
+                            document.page_document_with_structure(page.index)
                         } else {
-                            lazy.page_document(page.object_id)
+                            document.page_document(page.index)
                         };
-                        let Ok(document) = document else {
+                        let Ok(scoped) = scoped else {
                             eprintln!("warning: page {}: cannot load page document", page.index);
                             continue;
                         };
@@ -923,15 +923,10 @@ pub(crate) fn extract_text(path: &str, page_number: Option<u32>, args: &[String]
                             println!();
                         }
                         first = false;
-                        let one_info = torcular_content::DocumentInfo {
-                            version: info.version.clone(),
-                            pages: vec![page.clone()],
-                            diagnostics: Vec::new(),
-                        };
                         let result = emit_text_pages(
                             path,
-                            &document,
-                            &one_info,
+                            &scoped,
+                            std::slice::from_ref(page),
                             Some(page.index),
                             &None,
                             false,
@@ -942,52 +937,50 @@ pub(crate) fn extract_text(path: &str, page_number: Option<u32>, args: &[String]
                         if result != ExitCode::SUCCESS {
                             return result;
                         }
-                        lazy.clear_page_caches();
+                        document.clear_page_caches();
                     }
                     return ExitCode::SUCCESS;
                 }
             }
         }
-    }
 
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            eprintln!("torcular text: {path}: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let loaded = match &pubsec_pem {
-        Some(pem) => torcular_content::unlock_pubsec(&file, pem)
-            .and_then(|key| file.document_with_pubsec_key(key).map_err(|error| error.to_string())),
-        None => open_document(&file, args).map_err(|error| error.to_string()),
-    };
-    let document = match loaded {
+    let document = match torcular_engine::Document::open_path_with(path, &options) {
         Ok(document) => document,
         Err(err) => {
             eprintln!("torcular text: {path}: {err}");
             return ExitCode::from(1);
         }
     };
-    drop(file);
-    let mut info = match torcular_content::document_info(&document) {
-        Ok(info) => info,
+    let graph = match document.graph() {
+        Ok(graph) => graph,
         Err(err) => {
-            eprintln!("torcular text: {path}: page tree: {err}");
+            eprintln!("torcular text: {path}: {err}");
             return ExitCode::from(1);
         }
     };
     if let Some(number) = page_number {
-        if !info.pages.iter().any(|page| page.index == number) {
+        if !document.pages().iter().any(|page| page.index == number) {
             // A multi-page XFA template has one PDF page; map the requested
             // XFA page onto it so the template page is extracted.
-            match xfa_virtual_page(&document, &info, number) {
-                Some(page) => info.pages = vec![page],
-                None => {
+            match document.page_info(number) {
+                Ok(page) => {
+                    let single = [page];
+                    return emit_text_pages(
+                        path,
+                        &graph,
+                        &single,
+                        page_number,
+                        &page_filter,
+                        json,
+                        map,
+                        blocks,
+                        args,
+                    );
+                }
+                Err(_) => {
                     eprintln!(
                         "torcular text: {path}: page {number} not found (1..={})",
-                        info.pages.len()
+                        document.page_count()
                     );
                     return ExitCode::from(1);
                 }
@@ -996,8 +989,8 @@ pub(crate) fn extract_text(path: &str, page_number: Option<u32>, args: &[String]
     }
     emit_text_pages(
         path,
-        &document,
-        &info,
+        &graph,
+        document.pages(),
         page_number,
         &page_filter,
         json,
@@ -1012,7 +1005,7 @@ pub(crate) fn extract_text(path: &str, page_number: Option<u32>, args: &[String]
 pub(crate) fn emit_text_pages(
     path: &str,
     document: &torcular_syntax::Document,
-    info: &torcular_content::DocumentInfo,
+    pages: &[torcular_content::PageInfo],
     page_number: Option<u32>,
     page_filter: &Option<std::collections::BTreeSet<u32>>,
     json: bool,
@@ -1042,7 +1035,7 @@ pub(crate) fn emit_text_pages(
     let mut map_out = std::collections::BTreeMap::new();
     let mut map_pages: Vec<serde_json::Value> = Vec::new();
     let mut recycled_page: Option<torcular_layout::LayoutPage> = None;
-    for page in info.pages.iter().filter(|page| {
+    for page in pages.iter().filter(|page| {
         page_number.is_none_or(|number| page.index == number)
             && page_filter
                 .as_ref()
@@ -1389,172 +1382,118 @@ pub(crate) fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode 
     };
     let needle = query;
     let search = font_search(args);
-    if !force_eager(args) {
-        if let Ok(mut lazy) =
-            torcular_syntax::LazyDocument::open_file_with_password(path, password(args))
-        {
-            if let Ok(info) = torcular_content::document_info(lazy.shell()) {
-                let pages: Vec<torcular_content::PageInfo> = info
-                    .pages
-                    .iter()
-                    .filter(|page| {
-                        page_filter
-                            .as_ref()
-                            .is_none_or(|filter| filter.contains(&page.index))
-                    })
-                    .cloned()
-                    .collect();
-                let mut records = Vec::new();
-                for page in &pages {
-                    let document = if order == TextOrder::Structure {
-                        lazy.page_document_with_structure(page.object_id)
-                    } else {
-                        lazy.page_document(page.object_id)
-                    };
-                    let Ok(document) = document else {
-                        eprintln!("warning: page {}: cannot load page document", page.index);
-                        continue;
-                    };
-                    let mut font_cache = torcular_content::FontCache::new();
-                    match search_page(
-                        &document,
-                        page,
-                        order,
-                        &search,
-                        &mut font_cache,
-                        needle,
-                        &policy,
-                        json,
-                    ) {
-                        Ok(mut hits) => records.append(&mut hits),
-                        Err(error) => eprintln!("warning: page {}: {error}", page.index),
-                    }
-                    lazy.clear_page_caches();
+    let print_records = |records: &[serde_json::Value], json: bool| -> ExitCode {
+        if json {
+            match serde_json::to_string_pretty(records) {
+                Ok(text) => println!("{text}"),
+                Err(err) => {
+                    eprintln!("torcular search: JSON: {err}");
+                    return ExitCode::from(1);
                 }
-                if json {
-                    match serde_json::to_string_pretty(&records) {
-                        Ok(text) => println!("{text}"),
-                        Err(error) => {
-                            eprintln!("torcular search: JSON: {error}");
-                            return ExitCode::from(1);
-                        }
-                    }
-                } else {
-                    for record in &records {
-                        let page = record["page"].as_u64().unwrap_or(0);
-                        let text = record["text"].as_str().unwrap_or_default();
-                        println!("{page}: {text}");
-                    }
-                }
-                return if records.is_empty() {
-                    ExitCode::from(1)
-                } else {
-                    ExitCode::SUCCESS
-                };
+            }
+        } else {
+            for record in records {
+                let page = record["page"].as_u64().unwrap_or(0);
+                let text = record["text"].as_str().unwrap_or_default();
+                println!("{page}: {text}");
             }
         }
-    }
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            eprintln!("torcular search: {path}: {err}");
-            return ExitCode::from(1);
-        }
+        ExitCode::SUCCESS
     };
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match open_document(&file, args) {
+    if !force_eager(args) {
+        if let Ok(document) =
+            torcular_engine::Document::open_path_lazy(path, &engine_options(args))
+        {
+            let pages: Vec<torcular_content::PageInfo> = document
+                .pages()
+                .iter()
+                .filter(|page| {
+                    page_filter
+                        .as_ref()
+                        .is_none_or(|filter| filter.contains(&page.index))
+                })
+                .cloned()
+                .collect();
+            let mut records = Vec::new();
+            for page in &pages {
+                let scoped = if order == TextOrder::Structure {
+                    document.page_document_with_structure(page.index)
+                } else {
+                    document.page_document(page.index)
+                };
+                let Ok(scoped) = scoped else {
+                    eprintln!("warning: page {}: cannot load page document", page.index);
+                    continue;
+                };
+                let mut font_cache = torcular_content::FontCache::new();
+                match search_page(
+                    &scoped,
+                    page,
+                    order,
+                    &search,
+                    &mut font_cache,
+                    needle,
+                    &policy,
+                    json,
+                ) {
+                    Ok(mut hits) => records.append(&mut hits),
+                    Err(error) => eprintln!("warning: page {}: {error}", page.index),
+                }
+                document.clear_page_caches();
+            }
+            let code = print_records(&records, json);
+            if code != ExitCode::SUCCESS {
+                return code;
+            }
+            return if records.is_empty() {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            };
+        }
+    }
+    let document = match torcular_engine::Document::open_path_with(path, &engine_options(args)) {
         Ok(document) => document,
         Err(err) => {
             eprintln!("torcular search: {path}: {err}");
             return ExitCode::from(1);
         }
     };
-    drop(file);
-    let info = match torcular_content::document_info(&document) {
-        Ok(info) => info,
+    let graph = match document.graph() {
+        Ok(graph) => graph,
         Err(err) => {
-            eprintln!("torcular search: {path}: page tree: {err}");
+            eprintln!("torcular search: {path}: {err}");
             return ExitCode::from(1);
         }
     };
     let mut font_cache = torcular_content::FontCache::new();
-    let mut recycled_page: Option<torcular_layout::LayoutPage> = None;
     let mut records = Vec::new();
     let mut found = false;
-    for page in info.pages.iter().filter(|page| {
+    for page in document.pages().iter().filter(|page| {
         page_filter
             .as_ref()
             .is_none_or(|filter| filter.contains(&page.index))
     }) {
-        let page_layout = recycled_page.take().map_or_else(
-            || torcular_layout::LayoutPage::new(page.index, page.page_box.clone()),
-            |mut layout| {
-                layout.reset(page.index, page.page_box.clone());
-                layout
-            },
-        );
-        let mut interpreter = torcular_content::Interpreter::for_text_with_search_and_fonts_on_page(
-            &document,
-            page.object_id,
-            page_layout,
+        match search_page(
+            &graph,
+            page,
+            order,
             &search,
             &mut font_cache,
-        );
-        interpreter.set_duplicate_flags(false);
-        interpreter.set_line_text(false);
-        interpreter.set_paint_glyphs(false);
-        if let Err(err) = run_page_or_xfa_with_options(
-            &mut interpreter,
-            &document,
-            page,
-            &search,
-            "search",
-            true,
-            true,
-            false,
+            needle,
+            &policy,
+            json,
         ) {
-            eprintln!("warning: page {}: {err}", page.index);
-            continue;
-        }
-        let layout = interpreter.finish_ungrouped();
-        let text_page = match order {
-            TextOrder::Pdfium => layout.build_pdfium_text_page(),
-            TextOrder::Pdfcraft => layout.build_pdfcraft_text_page(),
-            TextOrder::Item => layout.build_item_text_page(),
-            TextOrder::Structure => {
-                match torcular_content::textpage::structure_text_page(
-                    &document,
-                    page.object_id,
-                    &layout,
-                ) {
-                    Ok(page) => page,
-                    Err(message) => {
-                        eprintln!("torcular search: page {}: {message}", page.index);
-                        recycled_page = Some(layout);
-                        continue;
-                    }
-                }
+            Ok(hits) => {
+                found |= !hits.is_empty();
+                records.extend(hits);
             }
-        };
-        let page_records = search_records(&text_page, page.index, needle, &policy, json);
-        found |= !page_records.is_empty();
-        records.extend(page_records);
-        recycled_page = Some(layout);
+            Err(message) => eprintln!("torcular search: page {}: {message}", page.index),
+        }
     }
-    if json {
-        match serde_json::to_string_pretty(&records) {
-            Ok(text) => println!("{text}"),
-            Err(err) => {
-                eprintln!("torcular search: JSON: {err}");
-                return ExitCode::from(1);
-            }
-        }
-    } else {
-        for record in &records {
-            let page = record["page"].as_u64().unwrap_or(0);
-            let text = record["text"].as_str().unwrap_or_default();
-            println!("{page}: {text}");
-        }
+    let code = print_records(&records, json);
+    if code != ExitCode::SUCCESS {
+        return code;
     }
     if found {
         ExitCode::SUCCESS
@@ -1562,4 +1501,3 @@ pub(crate) fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode 
         ExitCode::from(1)
     }
 }
-

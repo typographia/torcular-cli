@@ -24,6 +24,7 @@ pub(crate) fn open_document(
 pub(crate) fn engine_options(args: &[String]) -> torcular_engine::OpenOptions {
     torcular_engine::OpenOptions {
         password: password(args).map(str::to_owned),
+        pubsec_pem: None,
     }
 }
 
