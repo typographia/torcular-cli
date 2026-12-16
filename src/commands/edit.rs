@@ -25,43 +25,32 @@ pub(crate) fn overlay_pdf(input: &str, output: &str, args: &[String]) -> ExitCod
     let size = flag_value(args, "--size")
         .and_then(|value| value.parse().ok())
         .unwrap_or(12.0);
-
-    let bytes = match std::fs::read(input) {
-        Ok(bytes) => bytes,
+    let document = match torcular_engine::Document::open_path_with(input, &engine_options(args)) {
+        Ok(document) => document,
         Err(err) => {
             eprintln!("torcular overlay: {input}: {err}");
             return ExitCode::from(1);
         }
     };
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    if let Err(message) = ensure_editable(&file) {
-        eprintln!("torcular overlay: {message}");
-        return ExitCode::from(1);
-    }
-    let overlay = [torcular_write::OverlayText {
+    let font_data = match flag_value(args, "--font") {
+        Some(font_path) => match std::fs::read(font_path) {
+            Ok(font_data) => Some(font_data),
+            Err(err) => {
+                eprintln!("torcular overlay: {font_path}: {err}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+    let request = torcular_engine::OverlayRequest {
         page,
         x,
         y,
         size,
         text: text.to_string(),
-        cover: None,
-        shaped: false,
-        mcid: None,
-    }];
-    let result = if let Some(font_path) = flag_value(args, "--font") {
-        match std::fs::read(font_path) {
-            Ok(font_data) => torcular_write::PdfWriter::append_text_overlay_with_font(
-                &file, &overlay, &font_data,
-            ),
-            Err(err) => {
-                eprintln!("torcular overlay: {font_path}: {err}");
-                return ExitCode::from(1);
-            }
-        }
-    } else {
-        torcular_write::PdfWriter::append_text_overlay(&file, &overlay)
+        font_data,
     };
-    let written = match result {
+    let written = match document.overlay_text(&request) {
         Ok(written) => written,
         Err(err) => {
             eprintln!("torcular overlay: {input}: {err}");
@@ -79,7 +68,6 @@ pub(crate) fn overlay_pdf(input: &str, output: &str, args: &[String]) -> ExitCod
     ExitCode::SUCCESS
 }
 
-
 pub(crate) fn write_pdf(
     input: &str,
     output: &str,
@@ -88,102 +76,68 @@ pub(crate) fn write_pdf(
     keep_xfa: bool,
     args: &[String],
 ) -> ExitCode {
-    let bytes = match std::fs::read(input) {
-        Ok(bytes) => bytes,
+    let document = match torcular_engine::Document::open_path_with(input, &engine_options(args)) {
+        Ok(document) => document,
         Err(err) => {
             eprintln!("torcular write: {input}: {err}");
             return ExitCode::from(1);
         }
     };
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    if let Err(message) = ensure_editable(&file) {
-        eprintln!("torcular write: {message}");
-        return ExitCode::from(1);
-    }
-    let mode = if full {
-        torcular_write::WriteMode::Full
-    } else {
-        torcular_write::WriteMode::Incremental
+    let search = font_search(args);
+    let request = torcular_engine::WriteRequest {
+        full,
+        xfa_pages,
+        keep_xfa,
+        wrap_fixed: wrap_fixed_default(args),
     };
-    if xfa_pages {
-        let search = font_search(args);
-        let wrap_fixed = wrap_fixed_default(args);
-        let options = torcular_write::xfa_pages::XfaWriteOptions {
-            mode,
-            keep_xfa,
-            wrap_fixed,
-        };
-        let (written, report) =
-            match torcular_write::xfa_pages::write_xfa_pages(&file, &search, options) {
-                Ok(result) => result,
-                Err(err) => {
-                    eprintln!("torcular write: {input}: {err}");
-                    return ExitCode::from(1);
-                }
-            };
-        for warning in &report.warnings {
-            eprintln!("warning: {warning}");
-        }
-        if let Err(err) = std::fs::write(output, &written) {
-            eprintln!("torcular write: {output}: {err}");
-            return ExitCode::from(1);
-        }
-        println!(
-            "wrote {output} ({} bytes, {} XFA pages{})",
-            written.len(),
-            report.pages,
-            if report.flattened { ", flattened" } else { "" }
-        );
-        return ExitCode::SUCCESS;
-    }
-    let options = torcular_write::WriteOptions {
-        mode,
-        ..torcular_write::WriteOptions::default()
-    };
-    let written = match torcular_write::PdfWriter.write(&file, &options) {
-        Ok(written) => written,
+    let report = match document.write_document(&request, &search) {
+        Ok(report) => report,
         Err(err) => {
             eprintln!("torcular write: {input}: {err}");
             return ExitCode::from(1);
         }
     };
-    if let Err(err) = std::fs::write(output, &written) {
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+    if let Err(err) = std::fs::write(output, &report.bytes) {
         eprintln!("torcular write: {output}: {err}");
         return ExitCode::from(1);
     }
-    println!(
-        "wrote {output} ({} bytes, {:?})",
-        written.len(),
-        options.mode
-    );
+    match report.xfa_page_total {
+        Some(pages) => println!(
+            "wrote {output} ({} bytes, {} XFA pages{})",
+            report.bytes.len(),
+            pages,
+            if report.flattened { ", flattened" } else { "" }
+        ),
+        None => println!(
+            "wrote {output} ({} bytes, {})",
+            report.bytes.len(),
+            if report.full { "Full" } else { "Incremental" }
+        ),
+    }
     ExitCode::SUCCESS
 }
 
-
 pub(crate) fn verify_output(path: &str, placements: &[serde_json::Value]) -> Result<(), String> {
-    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = file.document().map_err(|error| error.to_string())?;
-    drop(file);
-    let info = torcular_content::document_info(&document).map_err(|error| error.to_string())?;
-    let mut page_text = std::collections::BTreeMap::new();
+    let document = torcular_engine::Document::open_path_with(path, &engine_options(&[]))
+        .map_err(|error| error.to_string())?;
+    let fonts = torcular_content::substitute::FontSearch::default();
     let mut font_cache = torcular_content::FontCache::new();
-    for page in &info.pages {
-        let mut interpreter = torcular_content::Interpreter::for_text_with_search_and_fonts(
-            &document,
-            page.object_id,
+    let mut page_text = std::collections::BTreeMap::new();
+    for page in document.pages() {
+        let (layout, _diagnostics) = match document.text_page_layout_with_diagnostics(
             page.index,
-            page.page_box.clone(),
-            &torcular_content::substitute::FontSearch::default(),
+            true,
+            true,
+            false,
+            &fonts,
             &mut font_cache,
-        );
-        interpreter.set_duplicate_flags(false);
-        interpreter.set_line_text(false);
-        interpreter.set_paint_glyphs(false);
-        if interpreter.run_page(&document, page.object_id).is_err() {
-            continue;
-        }
-        let layout = interpreter.finish();
+        ) {
+            Ok(result) => result,
+            Err(_) => continue,
+        };
         let text = layout
             .blocks
             .iter()
@@ -219,7 +173,6 @@ pub(crate) fn verify_output(path: &str, placements: &[serde_json::Value]) -> Res
     Ok(())
 }
 
-
 pub(crate) fn pages_usage() -> ExitCode {
     eprintln!("usage: torcular pages <in> --extract|--remove SPEC --out OUT.pdf");
     eprintln!("       torcular pages <in> --rotate DEG --pages SPEC --out OUT.pdf");
@@ -235,17 +188,6 @@ pub(crate) fn pages_write(output: &str, bytes: Vec<u8>) -> ExitCode {
         Err(error) => {
             eprintln!("torcular pages: {output}: {error}");
             ExitCode::from(1)
-        }
-    }
-}
-
-
-pub(crate) fn pages_read(path: &str) -> Result<torcular_syntax::PdfFile, ExitCode> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(torcular_syntax::PdfFile::from_bytes(bytes)),
-        Err(error) => {
-            eprintln!("torcular pages: {path}: {error}");
-            Err(ExitCode::from(1))
         }
     }
 }
@@ -288,11 +230,7 @@ pub(crate) fn pages_command(args: &[String]) -> ExitCode {
         }
         let mut documents = Vec::with_capacity(paths.len());
         for path in paths {
-            let file = match pages_read(path) {
-                Ok(file) => file,
-                Err(code) => return code,
-            };
-            match torcular_engine::Document::open_with(file.bytes.clone(), &engine_options(args)) {
+            match torcular_engine::Document::open_path_with(path, &engine_options(args)) {
                 Ok(document) => documents.push(document),
                 Err(error) => {
                     eprintln!("torcular pages: {path}: {error}");
@@ -326,11 +264,7 @@ pub(crate) fn pages_command(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        let file = match pages_read(input) {
-            Ok(file) => file,
-            Err(code) => return code,
-        };
-        let document = match torcular_engine::Document::open_with(file.bytes.clone(), &engine_options(args)) {
+        let document = match torcular_engine::Document::open_path_with(input, &engine_options(args)) {
             Ok(document) => document,
             Err(error) => {
                 eprintln!("torcular pages: {input}: {error}");
@@ -354,11 +288,7 @@ pub(crate) fn pages_command(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        let file = match pages_read(input) {
-            Ok(file) => file,
-            Err(code) => return code,
-        };
-        let document = match torcular_engine::Document::open_with(file.bytes.clone(), &engine_options(args)) {
+        let document = match torcular_engine::Document::open_path_with(input, &engine_options(args)) {
             Ok(document) => document,
             Err(error) => {
                 eprintln!("torcular pages: {input}: {error}");
@@ -394,11 +324,7 @@ pub(crate) fn pages_command(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        let file = match pages_read(input) {
-            Ok(file) => file,
-            Err(code) => return code,
-        };
-        let document = match torcular_engine::Document::open_with(file.bytes.clone(), &engine_options(args)) {
+        let document = match torcular_engine::Document::open_path_with(input, &engine_options(args)) {
             Ok(document) => document,
             Err(error) => {
                 eprintln!("torcular pages: {input}: {error}");
@@ -434,11 +360,7 @@ pub(crate) fn pages_command(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        let file = match pages_read(input) {
-            Ok(file) => file,
-            Err(code) => return code,
-        };
-        let document = match torcular_engine::Document::open_with(file.bytes.clone(), &engine_options(args)) {
+        let document = match torcular_engine::Document::open_path_with(input, &engine_options(args)) {
             Ok(document) => document,
             Err(error) => {
                 eprintln!("torcular pages: {input}: {error}");
@@ -744,25 +666,29 @@ pub(crate) fn metadata_command(args: &[String]) -> ExitCode {
     let json = args.iter().any(|arg| arg == "--json");
     let writing = !sets.is_empty() || set_xmp_path.is_some() || sync;
 
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    let document = match torcular_engine::Document::open_path_with(path, &engine_options(args)) {
+        Ok(document) => document,
         Err(error) => {
             eprintln!("torcular metadata: {path}: {error}");
             return ExitCode::from(2);
         }
     };
-    let file = torcular_syntax::PdfFile::from_bytes(bytes);
 
     if !writing {
-        let document = match open_document(&file, args) {
-            Ok(document) => document,
+        let metadata = match document.metadata() {
+            Ok(metadata) => metadata,
             Err(error) => {
                 eprintln!("torcular metadata: {path}: {error}");
                 return ExitCode::from(2);
             }
         };
-        let metadata = torcular_content::document_metadata(&document);
-        let xmp = torcular_content::xmp_packet(&document);
+        let xmp = match document.xmp_packet() {
+            Ok(xmp) => xmp,
+            Err(error) => {
+                eprintln!("torcular metadata: {path}: {error}");
+                return ExitCode::from(2);
+            }
+        };
         if json {
             let record = serde_json::json!({
                 "title": metadata.title,
@@ -846,13 +772,6 @@ pub(crate) fn metadata_command(args: &[String]) -> ExitCode {
             }
         },
         None => None,
-    };
-    let document = match torcular_engine::Document::open(file.bytes.clone()) {
-        Ok(document) => document,
-        Err(error) => {
-            eprintln!("torcular metadata: {path}: {error}");
-            return ExitCode::from(2);
-        }
     };
     let written = document.apply_metadata(&torcular_engine::MetadataEdit {
         info: &edits,
