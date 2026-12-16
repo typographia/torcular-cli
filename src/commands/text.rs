@@ -651,53 +651,16 @@ pub(crate) fn text_page_parts(
     args: &[String],
     blocks: bool,
 ) -> Result<TextPageParts, String> {
-    let page_layout = torcular_layout::LayoutPage::new(page.index, page.page_box.clone());
-    let mut interpreter = torcular_content::Interpreter::for_text_with_search_and_fonts_on_page(
-        document,
-        page.object_id,
-        page_layout,
-        search,
-        font_cache,
-    );
-    interpreter.set_duplicate_flags(false);
-    interpreter.set_line_text(false);
-    interpreter.set_paint_glyphs(false);
-    run_page_or_xfa_with_options(
-        &mut interpreter,
-        document,
+    let layout = torcular_engine::text_page_layout_for(
         page,
-        search,
-        "text",
-        true,
+        document,
+        blocks,
         true,
         wrap_fixed_default(args),
+        search,
+        font_cache,
     )
     .map_err(|error| error.to_string())?;
-    if interpreter.glyph_count() == 0
-        && torcular_content::page_is_xfa_fallback(document, page.object_id)
-    {
-        drop(interpreter);
-        let fallback_layout = torcular_layout::LayoutPage::new(page.index, page.page_box.clone());
-        let mut fallback = torcular_content::Interpreter::for_text_with_search_and_fonts_on_page(
-            document,
-            page.object_id,
-            fallback_layout,
-            search,
-            font_cache,
-        );
-        fallback.set_duplicate_flags(false);
-        fallback.set_line_text(false);
-        fallback.set_paint_glyphs(false);
-        fallback
-            .run_page(document, page.object_id)
-            .map_err(|error| error.to_string())?;
-        interpreter = fallback;
-    }
-    let layout = if blocks {
-        interpreter.finish()
-    } else {
-        interpreter.finish_ungrouped()
-    };
     let mut parts = TextPageParts::default();
     if blocks {
         // Blocks feed the flat map; the same pass records the per-line
@@ -740,9 +703,8 @@ pub(crate) fn text_page_parts(
         TextOrder::Pdfium => layout.build_pdfium_text_page(),
         TextOrder::Pdfcraft => layout.build_pdfcraft_text_page(),
         TextOrder::Item => layout.build_item_text_page(),
-        TextOrder::Structure => {
-            torcular_content::textpage::structure_text_page(document, page.object_id, &layout)?
-        }
+        TextOrder::Structure => torcular_engine::structure_text_page_for(page, document, &layout)
+            .map_err(|error| error.to_string())?,
     };
     if let Some(chunk) = args.iter().any(|arg| arg == "--chunks").then(|| {
         let chunks = layout
@@ -1131,66 +1093,20 @@ pub(crate) fn emit_text_pages(
                 .as_ref()
                 .is_none_or(|filter| filter.contains(&page.index))
     }) {
-        let page_layout = recycled_page.take().map_or_else(
-            || torcular_layout::LayoutPage::new(page.index, page.page_box.clone()),
-            |mut layout| {
-                layout.reset(page.index, page.page_box.clone());
-                layout
-            },
-        );
-        let mut interpreter = torcular_content::Interpreter::for_text_with_search_and_fonts_on_page(
-            document,
-            page.object_id,
-            page_layout,
-            &search,
-            &mut font_cache,
-        );
-        interpreter.set_duplicate_flags(false);
-        interpreter.set_line_text(false);
-        interpreter.set_paint_glyphs(false);
-        if let Err(err) = run_page_or_xfa_with_options(
-            &mut interpreter,
-            document,
+        let mut layout = match torcular_engine::text_page_layout_for(
             page,
-            &search,
-            "text",
-            true,
+            document,
+            blocks,
             true,
             wrap_fixed_default(args),
+            &search,
+            &mut font_cache,
         ) {
-            eprintln!("warning: page {}: {err}", page.index);
-            continue;
-        }
-        if interpreter.glyph_count() == 0
-            && torcular_content::page_is_xfa_fallback(document, page.object_id)
-        {
-            // A dynamic XFA template that lays out no text (a script-only
-            // form, a broken template) must not lose the placeholder page's
-            // text; fall back to the page content stream for extraction.
-            drop(interpreter);
-            let fallback_layout =
-                torcular_layout::LayoutPage::new(page.index, page.page_box.clone());
-            let mut fallback =
-                torcular_content::Interpreter::for_text_with_search_and_fonts_on_page(
-                    document,
-                    page.object_id,
-                    fallback_layout,
-                    &search,
-                    &mut font_cache,
-                );
-            fallback.set_duplicate_flags(false);
-            fallback.set_line_text(false);
-            fallback.set_paint_glyphs(false);
-            if let Err(err) = fallback.run_page(document, page.object_id) {
+            Ok(layout) => layout,
+            Err(err) => {
                 eprintln!("warning: page {}: {err}", page.index);
                 continue;
             }
-            interpreter = fallback;
-        }
-        let mut layout = if blocks {
-            interpreter.finish()
-        } else {
-            interpreter.finish_ungrouped()
         };
         if blocks {
             // Item order carries the face and point size for the v2 style.
@@ -1232,20 +1148,13 @@ pub(crate) fn emit_text_pages(
             TextOrder::Pdfium => layout.build_pdfium_text_page(),
             TextOrder::Pdfcraft => layout.build_pdfcraft_text_page(),
             TextOrder::Item => layout.build_item_text_page(),
-            TextOrder::Structure => {
-                match torcular_content::textpage::structure_text_page(
-                    document,
-                    page.object_id,
-                    &layout,
-                ) {
-                    Ok(page) => page,
-                    Err(message) => {
-                        eprintln!("torcular text: page {}: {message}", page.index);
-                        recycled_page = Some(layout);
-                        continue;
-                    }
+            TextOrder::Structure => match torcular_engine::structure_text_page_for(page, document, &layout) {
+                Ok(page) => page,
+                Err(message) => {
+                    eprintln!("torcular text: page {}: {message}", page.index);
+                    continue;
                 }
-            }
+            },
         };
         if chunks {
             let page_chunks = layout
@@ -1512,9 +1421,8 @@ pub(crate) fn search_page(
         TextOrder::Pdfium => layout.build_pdfium_text_page(),
         TextOrder::Pdfcraft => layout.build_pdfcraft_text_page(),
         TextOrder::Item => layout.build_item_text_page(),
-        TextOrder::Structure => {
-            torcular_content::textpage::structure_text_page(document, page.object_id, &layout)?
-        }
+        TextOrder::Structure => torcular_engine::structure_text_page_for(page, document, &layout)
+            .map_err(|error| error.to_string())?,
     };
     let mut records = Vec::new();
     records.extend(search_records(&text_page, page.index, needle, policy, json));
