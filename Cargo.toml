@@ -14,9 +14,9 @@ path = "src/main.rs"
 [dependencies]
 torcular-syntax = { git = "https://github.com/typographia/torcular-syntax.git", rev = "32d00380acef207583580c6649ad647c29be82ed" }
 torcular-content = { git = "https://github.com/typographia/torcular-content.git", rev = "821f323bf648e3041ced5e6ada6101a5e236e25c" }
-torcular-layout = { git = "https://github.com/typographia/torcular-layout.git", rev = "52e56abdbf2080bb8de2e64727b91dd6e46291fd", features = ["translation-doc-ir"] }
+torcular-layout = { git = "https://github.com/typographia/torcular-layout.git", rev = "02b1ee92df107d0797c971deee48b6628bf1b330", features = ["translation-doc-ir"] }
 torcular-engine = { path = "../torcular-engine" }
-torcular-write = { git = "https://github.com/typographia/torcular-write.git", rev = "91fad16845b8b12e3ab815861c250f9b9d275efc" }
+torcular-write = { git = "https://github.com/typographia/torcular-write.git", rev = "1b6830993a41cb9f9d1269a8544e8152a53e50e6" }
 torcular-render = { git = "https://github.com/typographia/torcular-render.git", rev = "0c6f1f7293d061487af0243408c4a970d592c8fc" }
 torcular-display = { git = "https://github.com/typographia/torcular-display.git", rev = "42d632a716f85ffb95b8811418af9691966c3a80" }
 torcular-display-svg = { git = "https://github.com/typographia/torcular-display-svg.git", rev = "3a2e9d1f380ff2ce2747ec440bf3145c60d3b647" }

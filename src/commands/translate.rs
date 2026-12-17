@@ -75,11 +75,13 @@ pub(crate) fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> 
         "xycut" => torcular_engine::LayoutStrategy::XyCut,
         _ => torcular_engine::LayoutStrategy::Exact,
     };
+    let decisions_path = flag_value(args, "--decisions").map(str::to_string);
     let options = torcular_engine::TypesetOptions {
         line_skip,
         scale_floor,
         usable_height: 0.92,
         layout,
+        decisions: decisions_path.is_some(),
     };
     let mock = match flag_value(args, "--mock").unwrap_or("shift") {
         "perturb" => torcular_engine::TranslateMock::Perturb,
@@ -202,10 +204,27 @@ pub(crate) fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> 
         }
     }
 
-    let report_json = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into());
+    // The decision log is a separate artifact (`--decisions`); keep it out of
+    // the QA JSON so the report stays readable.
+    let report_json = serde_json::to_value(&report)
+        .ok()
+        .map(|mut value| {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("decisions");
+            }
+            serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into())
+        })
+        .unwrap_or_else(|| "{}".into());
     if let Some(report_path) = flag_value(args, "--report") {
         if let Err(err) = std::fs::write(report_path, &report_json) {
             eprintln!("torcular translate-dual: report: {err}");
+            return ExitCode::from(1);
+        }
+    }
+    if let Some(path) = &decisions_path {
+        let log = report.decisions.as_deref().unwrap_or_default();
+        if let Err(err) = std::fs::write(path, log) {
+            eprintln!("torcular translate-dual: decisions: {err}");
             return ExitCode::from(1);
         }
     }

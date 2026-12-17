@@ -109,7 +109,7 @@ Usage:
                      pixel diff outside the translated boxes plus per-placement IoU
   torcular translate-dual <in> <out> --font FONT.ttf [--seed N]
                      [--scale-floor F] [--line-skip F] [--layout exact|native|xycut] [--report FILE]
-                     [--stage pages|pairs|inspect|write] [--pairs FILE]
+                     [--decisions FILE] [--stage pages|pairs|inspect|write] [--pairs FILE]
                      [--verify]
                                         whole-page dual translation (M4)
   torcular --help
@@ -344,7 +344,7 @@ fn main() -> ExitCode {
             (Some(input), Some(output)) => translate_dual_cli(input, output, &args),
             _ => {
                 eprintln!(
-                    "usage: torcular translate-dual <in> <out> [--font FONT.ttf] [--seed N] [--mock shift|zh|perturb] [--cell-grid grid.json] [--report FILE] [--mono] [--layout exact|native] [--mock shift|zh|perturb|llm] [--lang LANG] [--stage pages|pairs|inspect|write] [--pairs FILE]"
+                    "usage: torcular translate-dual <in> <out> [--font FONT.ttf] [--seed N] [--mock shift|zh|perturb] [--cell-grid grid.json] [--report FILE] [--mono] [--layout exact|native|xycut] [--mock shift|zh|perturb|llm] [--lang LANG] [--stage pages|pairs|inspect|write] [--pairs FILE] [--decisions FILE]"
                 );
                 ExitCode::from(2)
             }
