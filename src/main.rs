@@ -108,7 +108,7 @@ Usage:
                      --qa renders source and output at one dpi and reports the
                      pixel diff outside the translated boxes plus per-placement IoU
   torcular translate-dual <in> <out> --font FONT.ttf [--seed N]
-                     [--scale-floor F] [--line-skip F] [--report FILE]
+                     [--scale-floor F] [--line-skip F] [--layout exact|native|xycut] [--report FILE]
                      [--stage pages|pairs|inspect|write] [--pairs FILE]
                      [--verify]
                                         whole-page dual translation (M4)

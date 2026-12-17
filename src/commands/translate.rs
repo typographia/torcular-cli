@@ -72,6 +72,7 @@ pub(crate) fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> 
         .clamp(1.0, 3.0);
     let layout = match flag_value(args, "--layout").unwrap_or("exact") {
         "native" => torcular_engine::LayoutStrategy::Native,
+        "xycut" => torcular_engine::LayoutStrategy::XyCut,
         _ => torcular_engine::LayoutStrategy::Exact,
     };
     let options = torcular_engine::TypesetOptions {
