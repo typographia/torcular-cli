@@ -3,7 +3,7 @@
 //! Runs the 25-class layout detector over a rendered page through a
 //! dynamically loaded onnxruntime — the native route of the decided
 //! inference stack (distributor-Firefox native ORT for the web, this CLI
-//! for native).  The pipeline mirrors the ort-head sandbox's
+//! for native).  The pipeline mirrors the archived ort-head sandbox's
 //! `run_pipeline.py` exactly: resize 800×800 (no keep-ratio) + /255 +
 //! BGR channel order, the PaddleDetection export convention
 //! (im_shape/scale_factor both at the resize target → boxes land in
