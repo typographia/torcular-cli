@@ -667,8 +667,8 @@ fn export_pages(path: &str, args: &[String]) -> ExitCode {
             for warning in &svg.warnings {
                 eprintln!("torcular export: page {}: {warning}", page.index);
             }
-            let output = std::path::Path::new(directory)
-                .join(format!("{prefix}-{}.svg", page.index));
+            let output =
+                std::path::Path::new(directory).join(format!("{prefix}-{}.svg", page.index));
             if let Err(error) = std::fs::write(&output, svg.svg) {
                 eprintln!("torcular export: {}: {error}", output.display());
                 failures += 1;
@@ -690,8 +690,7 @@ fn export_pages(path: &str, args: &[String]) -> ExitCode {
                 continue;
             }
         }
-        let output = std::path::Path::new(directory)
-            .join(format!("{prefix}-{}.png", page.index));
+        let output = std::path::Path::new(directory).join(format!("{prefix}-{}.png", page.index));
         let output = output.to_string_lossy().into_owned();
         if render_page(path, page.index, dpi, &output, args) != ExitCode::SUCCESS {
             failures += 1;
@@ -762,9 +761,7 @@ fn export_gpu_pages(
         let mut rgba = Vec::with_capacity(frame.rgba.len());
         for pixel in frame.rgba.chunks_exact(4) {
             let alpha = u32::from(pixel[3]);
-            let channel = |value: u8| {
-                (u32::from(value) + 255 * (255 - alpha) / 255).min(255) as u8
-            };
+            let channel = |value: u8| (u32::from(value) + 255 * (255 - alpha) / 255).min(255) as u8;
             rgba.extend_from_slice(&[channel(pixel[0]), channel(pixel[1]), channel(pixel[2]), 255]);
         }
         let output = std::path::Path::new(directory).join(format!("{prefix}-{}.png", page.index));
@@ -1263,7 +1260,12 @@ fn show_display(path: &str, args: &[String]) -> ExitCode {
         .get(2)
         .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(1);
-    let Some(page) = info.pages.iter().find(|page| page.index == page_number).cloned() else {
+    let Some(page) = info
+        .pages
+        .iter()
+        .find(|page| page.index == page_number)
+        .cloned()
+    else {
         eprintln!("torcular display: {path}: no page {page_number}");
         return ExitCode::from(1);
     };
@@ -1736,11 +1738,10 @@ fn auto_detect_cjk_font(lang: &str) -> Result<Vec<u8>, String> {
 /// Load the explicit paragraph→target file for the staged chain.  Accepts
 /// either {"pairs":[{"id":12,"source":"...","target":"..."}]} or a plain
 /// object {"12":"target"}.
-fn load_paragraph_pairs(
-    path: &str,
-) -> Result<Vec<torcular_docmodel::TargetPair>, String> {
+fn load_paragraph_pairs(path: &str) -> Result<Vec<torcular_docmodel::TargetPair>, String> {
     let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-    let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| error.to_string())?;
     let mut pairs = Vec::new();
     if let Some(array) = value.get("pairs").and_then(|value| value.as_array()) {
         for item in array {
@@ -1789,7 +1790,9 @@ fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
         "inspect" => torcular_write::translate::TranslateStage::Inspect,
         "write" => torcular_write::translate::TranslateStage::Write,
         other => {
-            eprintln!("torcular translate-dual: --stage {other}: expected pages|pairs|inspect|write");
+            eprintln!(
+                "torcular translate-dual: --stage {other}: expected pages|pairs|inspect|write"
+            );
             return ExitCode::from(2);
         }
     };
@@ -2684,11 +2687,7 @@ fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitCode {
                 std::fs::read_to_string(path).ok().and_then(|text| {
                     serde_json::from_str::<serde_json::Value>(&text)
                         .ok()
-                        .and_then(|value| {
-                            value["default"]["target"]
-                                .as_str()
-                                .map(str::to_string)
-                        })
+                        .and_then(|value| value["default"]["target"].as_str().map(str::to_string))
                 })
             });
             match target {
@@ -5838,8 +5837,10 @@ fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCo
     };
     let file = torcular_syntax::PdfFile::from_bytes(bytes);
     let loaded = match &pubsec_pem {
-        Some(pem) => torcular_content::unlock_pubsec(&file, pem)
-            .and_then(|key| file.document_with_pubsec_key(key).map_err(|error| error.to_string())),
+        Some(pem) => torcular_content::unlock_pubsec(&file, pem).and_then(|key| {
+            file.document_with_pubsec_key(key)
+                .map_err(|error| error.to_string())
+        }),
         None => open_document(&file, args).map_err(|error| error.to_string()),
     };
     let document = match loaded {
@@ -7209,7 +7210,10 @@ fn apply_annotation_spec(
             .get("type")
             .and_then(|value| value.as_str())
             .ok_or("annotation needs a type")?;
-        let page = entry.get("page").and_then(|value| value.as_u64()).unwrap_or(1) as u32;
+        let page = entry
+            .get("page")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(1) as u32;
         let rect = match entry.get("rect") {
             Some(value) => Some(json_rect(value)?),
             None => None,
@@ -7373,11 +7377,7 @@ fn show_a11y(path: &str, args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     };
     if args.iter().any(|arg| arg == "--json") {
-        let nodes = report
-            .nodes
-            .iter()
-            .map(a11y_node_json)
-            .collect::<Vec<_>>();
+        let nodes = report.nodes.iter().map(a11y_node_json).collect::<Vec<_>>();
         let json = serde_json::json!({
             "language": report.language,
             "figuresWithoutAlt": report.figures_without_alt,
@@ -8457,8 +8457,7 @@ mod reflow_tests {
 
     #[test]
     fn shaped_measurement_is_opt_in() {
-        let font: &[u8] =
-            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let font: &[u8] = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let shaped = torcular_write::shaping::measure_shaped_text_width(font, "To", 10.0)
             .expect("shaped To");
         let naive = torcular_write::measure_text_width(font, "To", 10.0).expect("naive To");
@@ -8479,8 +8478,7 @@ mod reflow_tests {
         // Liberation Sans kerns "To"; the per-character sum is wider.  A
         // column between the two widths fits the shaped run but would split
         // the word under byte-at-a-time measurement.
-        let font: &[u8] =
-            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let font: &[u8] = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let shaped = torcular_write::shaping::measure_shaped_text_width(font, "To", 10.0)
             .expect("shaped To");
         let naive = torcular_write::measure_text_width(font, "To", 10.0).expect("naive To");
@@ -8496,8 +8494,7 @@ mod reflow_tests {
 
     #[test]
     fn shaped_measurement_wraps_arabic_as_a_joined_run() {
-        let font: &[u8] =
-            include_bytes!("../tests/assets/fonts/noto-arabic-subset.ttf");
+        let font: &[u8] = include_bytes!("../tests/assets/fonts/noto-arabic-subset.ttf");
         let shaped = torcular_write::shaping::measure_shaped_text_width(font, "السلام", 10.0)
             .expect("shaped arabic");
         let naive = torcular_write::measure_text_width(font, "السلام", 10.0).expect("naive arabic");

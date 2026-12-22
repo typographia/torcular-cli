@@ -20,8 +20,8 @@ fn pubsec_fixture_reports_the_unsupported_handler() {
 
 #[test]
 fn extracts_text_with_the_pubsec_key() {
-    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../torcular-content/tests/fixtures/pubsec");
+    let fixtures =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../torcular-content/tests/fixtures/pubsec");
     let output = Command::new(env!("CARGO_BIN_EXE_torcular"))
         .arg("text")
         .arg(fixtures.join("pubsec_s5_compliant.pdf"))

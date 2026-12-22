@@ -2,7 +2,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn fixture() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../torcular-content/tests/fixtures/a11y_160f.pdf")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../torcular-content/tests/fixtures/a11y_160f.pdf")
 }
 
 fn decode_png(bytes: &[u8]) -> (usize, usize, Vec<u8>) {
@@ -35,7 +36,10 @@ fn ink(rgba: &[u8], width: usize, height: usize) -> (Vec<bool>, [i32; 4], usize)
             if alpha < 8 {
                 continue;
             }
-            let luma = (u32::from(rgba[offset]) + u32::from(rgba[offset + 1]) + u32::from(rgba[offset + 2])) / 3;
+            let luma = (u32::from(rgba[offset])
+                + u32::from(rgba[offset + 1])
+                + u32::from(rgba[offset + 2]))
+                / 3;
             if luma < 240 {
                 mask[y * width + x] = true;
                 count += 1;
@@ -64,13 +68,21 @@ fn svg_export_matches_the_cpu_raster() {
             .arg("1")
             .output()
             .expect("run torcular export");
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         String::from_utf8_lossy(&output.stderr).into_owned()
     };
     run(&["--dpi", "72"]);
     let warnings = run(&["--svg"]);
 
-    let stem = fixture().file_stem().unwrap().to_string_lossy().into_owned();
+    let stem = fixture()
+        .file_stem()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     let png_bytes = std::fs::read(dir.join(format!("{stem}-1.png"))).expect("png export");
     let svg_text = std::fs::read_to_string(dir.join(format!("{stem}-1.svg"))).expect("svg export");
     assert!(svg_text.contains("<svg"), "root element");
@@ -80,8 +92,7 @@ fn svg_export_matches_the_cpu_raster() {
 
     let (width, height, cpu) = decode_png(&png_bytes);
     let tree = usvg::Tree::from_str(&svg_text, &usvg::Options::default()).expect("svg parses");
-    let mut pixmap =
-        resvg::tiny_skia::Pixmap::new(width as u32, height as u32).expect("pixmap");
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width as u32, height as u32).expect("pixmap");
     resvg::render(
         &tree,
         resvg::tiny_skia::Transform::identity(),
@@ -91,11 +102,17 @@ fn svg_export_matches_the_cpu_raster() {
 
     let (cpu_mask, cpu_bbox, cpu_count) = ink(&cpu, width, height);
     let (svg_mask, svg_bbox, svg_count) = ink(svg, width, height);
-    assert!(cpu_count > 1000 && svg_count > 1000, "both rasters have ink");
+    assert!(
+        cpu_count > 1000 && svg_count > 1000,
+        "both rasters have ink"
+    );
 
     for edge in 0..4 {
         let delta = (cpu_bbox[edge] - svg_bbox[edge]).abs();
-        assert!(delta <= 4, "ink bbox edge {edge} differs by {delta}px: cpu {cpu_bbox:?} svg {svg_bbox:?}");
+        assert!(
+            delta <= 4,
+            "ink bbox edge {edge} differs by {delta}px: cpu {cpu_bbox:?} svg {svg_bbox:?}"
+        );
     }
     // Both rasterisers antialias differently and the CPU path snaps glyph
     // origins to the pixel grid (pdfium AdjustGlyphSpace), so compare at a
@@ -105,7 +122,10 @@ fn svg_export_matches_the_cpu_raster() {
         for index in 0..width * height {
             let offset = index * 4;
             let alpha = u32::from(rgba[offset + 3]);
-            let value = (u32::from(rgba[offset]) + u32::from(rgba[offset + 1]) + u32::from(rgba[offset + 2])) / 3;
+            let value = (u32::from(rgba[offset])
+                + u32::from(rgba[offset + 1])
+                + u32::from(rgba[offset + 2]))
+                / 3;
             // Composite on white.
             out.push(((value * alpha + 255 * (255 - alpha)) / 255) as f32);
         }

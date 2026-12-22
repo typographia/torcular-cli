@@ -15,7 +15,10 @@ fn render(page: u32, name: &str) -> Vec<u8> {
     let out = dir.join(name);
     let status = Command::new(env!("CARGO_BIN_EXE_torcular"))
         .arg("render")
-        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tricky.pdf"))
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/tricky.pdf"
+        ))
         .arg(page.to_string())
         .arg("--out")
         .arg(&out)
@@ -26,7 +29,6 @@ fn render(page: u32, name: &str) -> Vec<u8> {
     assert!(status.success(), "render page {page} failed");
     std::fs::read(&out).expect("rendered png")
 }
-
 
 #[test]
 fn lazy_multipage_text_matches_the_eager_scan() {
@@ -40,12 +42,15 @@ fn lazy_multipage_text_matches_the_eager_scan() {
             .args(extra)
             .output()
             .expect("run torcular text");
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         output.stdout
     };
     assert_eq!(run(&[]), run(&["--eager"]));
 }
-
 
 #[test]
 fn lazy_search_matches_the_eager_scan() {
@@ -60,7 +65,11 @@ fn lazy_search_matches_the_eager_scan() {
             .args(extra)
             .output()
             .expect("run torcular search");
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         output.stdout
     };
     assert_eq!(run(&[]), run(&["--eager"]));

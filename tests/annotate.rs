@@ -121,7 +121,6 @@ fn annotates_a_pdf_with_a_highlight() {
     assert_eq!(gs.get(b"BM").unwrap().as_name().unwrap(), b"Multiply");
 }
 
-
 #[test]
 fn annotates_a_pdf_with_a_text_stamp() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -168,7 +167,11 @@ fn annotates_a_pdf_with_a_text_stamp() {
         .unwrap()
         .as_reference()
         .unwrap();
-    let stream = document.get_object(appearance).unwrap().as_stream().unwrap();
+    let stream = document
+        .get_object(appearance)
+        .unwrap()
+        .as_stream()
+        .unwrap();
     let content = String::from_utf8_lossy(&stream.content);
     assert!(content.contains("(DRAFT \\(review\\)) Tj"), "{content}");
     let resources = stream.dict.get(b"Resources").unwrap().as_dict().unwrap();
