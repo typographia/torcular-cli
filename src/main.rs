@@ -348,6 +348,13 @@ fn open_document(
     file: &torcular_syntax::PdfFile,
     args: &[String],
 ) -> Result<torcular_syntax::Document, String> {
+    if let Some(key_path) = flag_value(args, "--pubsec-key") {
+        let pem = std::fs::read_to_string(key_path).map_err(|error| error.to_string())?;
+        let key = torcular_content::unlock_pubsec(file, &pem)?;
+        return file
+            .document_with_pubsec_key(key)
+            .map_err(|error| error.to_string());
+    }
     file.document_with_password(password(args))
         .map_err(|error| error.to_string())
 }
