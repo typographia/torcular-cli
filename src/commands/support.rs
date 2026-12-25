@@ -11,12 +11,22 @@ pub(crate) fn password(args: &[String]) -> Option<&str> {
 
 
 
+/// Password for a password-protected PKCS#12/PFX PubSec key bundle.
+pub(crate) fn pubsec_key_password(args: &[String]) -> Option<String> {
+    flag_value(args, "--pubsec-key-password")
+        .map(str::to_owned)
+        .or_else(|| std::env::var("TORCULAR_PUBSEC_KEY_PASSWORD").ok())
+}
+
 /// The facade's open options, so a command that writes through `torcular-engine`
-/// still honours `--password`.
+/// still honours `--password` and `--pubsec-key`.
 pub(crate) fn engine_options(args: &[String]) -> torcular_engine::OpenOptions {
+    let pubsec_key = flag_value(args, "--pubsec-key").and_then(|path| std::fs::read(path).ok());
     torcular_engine::OpenOptions {
         password: password(args).map(str::to_owned),
         pubsec_pem: None,
+        pubsec_key,
+        pubsec_key_password: pubsec_key_password(args),
     }
 }
 

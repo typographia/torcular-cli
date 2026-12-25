@@ -24,7 +24,7 @@ Usage:
   torcular text <file> [page]           extract line text (M1)
                      [--json | --map [--blocks] | --chunks] [--font-dir DIR] [--pages N[-M],...]
                      [--order pdfium|structure|pdfcraft] [--eager] [--xfa-no-wrap-fixed]
-                     [--pubsec-key PEM]
+                     [--pubsec-key PEM|PFX] [--pubsec-key-password PASSWORD]
   torcular search <file> <query>        find text lines (M1)
                      [--json] [--font-dir DIR] [--pages N[-M],...]
                      [--order pdfium|structure|pdfcraft]
@@ -115,6 +115,9 @@ Usage:
   torcular --help
 
 Reading commands accept `--password PASSWORD` for encrypted PDFs.
+`--pubsec-key BUNDLE` accepts a PEM or PKCS#12/PFX bundle for Adobe.PubSec
+documents; `--pubsec-key-password PASSWORD` (or TORCULAR_PUBSEC_KEY_PASSWORD)
+unlocks a password-protected PKCS#12 bundle.
 `text`, `layout dump` and `render` use the on-demand reader by default;
 `--eager` (or `TORCULAR_EAGER=1`) loads the whole file instead when CPU time
 matters more than peak memory.
@@ -145,6 +148,13 @@ use commands::*;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(key_path) = flag_value(&args, "--pubsec-key") {
+        if let Err(error) = std::fs::read(key_path) {
+            let command = args.first().map(String::as_str).unwrap_or("");
+            eprintln!("torcular {command}: {key_path}: {error}");
+            return ExitCode::from(1);
+        }
+    }
     match args.first().map(String::as_str) {
         Some("--help" | "-h") | None => {
             print!("{USAGE}");

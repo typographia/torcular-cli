@@ -745,16 +745,6 @@ pub(crate) fn extract_text(path: &str, page_number: Option<u32>, args: &[String]
         return ExitCode::from(2);
     }
 
-    let pubsec_pem = match flag_value(args, "--pubsec-key") {
-        Some(key_path) => match std::fs::read_to_string(key_path) {
-            Ok(pem) => Some(pem),
-            Err(error) => {
-                eprintln!("torcular text: {key_path}: {error}");
-                return ExitCode::from(1);
-            }
-        },
-        None => None,
-    };
     let page_filter = match parse_page_range(flag_value(args, "--pages")) {
         Ok(filter) => filter,
         Err(message) => {
@@ -776,13 +766,12 @@ pub(crate) fn extract_text(path: &str, page_number: Option<u32>, args: &[String]
                 .is_none_or(|filter| filter.contains(&page.index))
     };
 
-    let mut options = engine_options(args);
-    options.pubsec_pem = pubsec_pem.clone();
+    let options = engine_options(args);
 
     // One selected page is the common `torcular text file.pdf N` case and
     // the case where an on-demand closure cannot re-fetch shared resources
     // repeatedly; multi-page scans keep the eager loader.
-    if !force_eager(args) && pubsec_pem.is_none() {
+    if !force_eager(args) && options.pubsec_key.is_none() && options.pubsec_pem.is_none() {
         if let Ok(document) = torcular_engine::Document::open_path_lazy(path, &options) {
             let pages: Vec<torcular_content::PageInfo> = document
                 .pages()
