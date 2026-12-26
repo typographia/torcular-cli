@@ -287,6 +287,38 @@ fn extracts_text_with_a_kek_recipient_and_raw_kek_file() {
 }
 
 #[test]
+fn selects_a_kek_recipient_by_hex_identifier() {
+    let fixtures = pubsec_fixtures();
+    let output = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("text")
+        .arg(fixtures.join("pubsec_s5_kek.pdf"))
+        .arg("--pubsec-recipient-kek")
+        .arg(fixtures.join("recipient-kek-aes256.key"))
+        .arg("--pubsec-recipient-kek-id")
+        .arg("0x0001")
+        .output()
+        .expect("run torcular text");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Hello PubSec KEK"));
+
+    let wrong = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("text")
+        .arg(fixtures.join("pubsec_s5_kek.pdf"))
+        .arg("--pubsec-recipient-kek")
+        .arg(fixtures.join("recipient-kek-aes256.key"))
+        .arg("--pubsec-recipient-kek-id")
+        .arg("0002")
+        .output()
+        .expect("run torcular text");
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("KEK identifier"));
+}
+
+#[test]
 fn extracts_text_with_a_pwri_recipient_password_from_flag_or_env() {
     let fixtures = pubsec_fixtures();
     for (flag, env) in [(true, false), (false, true)] {

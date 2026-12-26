@@ -27,7 +27,7 @@ Usage:
                      [--order pdfium|structure|pdfcraft] [--eager] [--xfa-no-wrap-fixed]
                      [--pubsec-key PEM|PFX] [--pubsec-key-password PASSWORD]
                      [--pubsec-recipient-key PEM|PFX] [--pubsec-recipient-key-password PASSWORD]
-                     [--pubsec-recipient-kek FILE] [--pubsec-recipient-password PASSWORD]
+                     [--pubsec-recipient-kek FILE] [--pubsec-recipient-kek-id HEX] [--pubsec-recipient-password PASSWORD]
   torcular search <file> <query>        find text lines (M1)
                      [--json] [--font-dir DIR] [--pages N[-M],...]
                      [--order pdfium|structure|pdfcraft]
@@ -127,7 +127,8 @@ supplies the external recipient key for an id-envelopedData PKCS#12 authSafe;
 `--pubsec-recipient-key-password PASSWORD` (or
 TORCULAR_PUBSEC_RECIPIENT_KEY_PASSWORD) unlocks that bundle if needed.
 `--pubsec-recipient-kek FILE` supplies raw KEK bytes for KEKRecipientInfo
-recipients; `--pubsec-recipient-password PASSWORD` (or
+recipients, optionally selected by a hex `--pubsec-recipient-kek-id` identifier;
+`--pubsec-recipient-password PASSWORD` (or
 TORCULAR_PUBSEC_RECIPIENT_PASSWORD) unlocks PasswordRecipientInfo recipients.
 `text`, `layout dump` and `render` use the on-demand reader by default;
 `--eager` (or `TORCULAR_EAGER=1`) loads the whole file instead when CPU time

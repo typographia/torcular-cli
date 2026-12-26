@@ -23,6 +23,23 @@ pub(crate) fn pubsec_recipient_key_password(args: &[String]) -> Option<String> {
         .or_else(|| std::env::var("TORCULAR_PUBSEC_RECIPIENT_KEY_PASSWORD").ok())
 }
 
+fn decode_hex_id(text: &str) -> Option<Vec<u8>> {
+    let text = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
+    if text.is_empty() || text.len() % 2 != 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(text.len() / 2);
+    let raw = text.as_bytes();
+    let mut index = 0;
+    while index < raw.len() {
+        let high = (raw[index] as char).to_digit(16)?;
+        let low = (raw[index + 1] as char).to_digit(16)?;
+        bytes.push((high * 16 + low) as u8);
+        index += 2;
+    }
+    Some(bytes)
+}
+
 pub(crate) fn pubsec_recipient_password(args: &[String]) -> Option<String> {
     flag_value(args, "--pubsec-recipient-password")
         .map(str::to_owned)
@@ -37,6 +54,8 @@ pub(crate) fn engine_options(args: &[String]) -> torcular_engine::OpenOptions {
         flag_value(args, "--pubsec-recipient-key").and_then(|path| std::fs::read(path).ok());
     let pubsec_recipient_kek =
         flag_value(args, "--pubsec-recipient-kek").and_then(|path| std::fs::read(path).ok());
+    let pubsec_recipient_kek_id =
+        flag_value(args, "--pubsec-recipient-kek-id").and_then(decode_hex_id);
     torcular_engine::OpenOptions {
         password: password(args).map(str::to_owned),
         pubsec_pem: None,
@@ -45,6 +64,7 @@ pub(crate) fn engine_options(args: &[String]) -> torcular_engine::OpenOptions {
         pubsec_recipient_key,
         pubsec_recipient_key_password: pubsec_recipient_key_password(args),
         pubsec_recipient_kek,
+        pubsec_recipient_kek_id,
         pubsec_recipient_password: pubsec_recipient_password(args),
     }
 }
