@@ -134,29 +134,87 @@ pub(crate) fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> 
         },
         None => None,
     };
-    let document = match torcular_engine::Document::open_path_with(input, &engine_options(args)) {
-        Ok(document) => document,
-        Err(err) => {
-            eprintln!("torcular translate-dual: {input}: {err}");
-            return ExitCode::from(1);
-        }
+    // Portable external layout analysis / OCR lines (PP-Structure / PP-OCR,
+    // SLANet, ...).  The JSON contract lives in torcular-layout; OCR
+    // inference stays outside the engine (GPU host).
+    let analysis = match flag_value(args, "--analysis") {
+        Some(path) => match std::fs::read(&path)
+            .map_err(|err| format!("{path}: {err}"))
+            .and_then(|bytes| {
+                serde_json::from_slice::<torcular_layout::doc_ir::LayoutAnalysis>(&bytes)
+                    .map_err(|err| format!("{path}: {err}"))
+            }) {
+            Ok(analysis) => Some(analysis),
+            Err(err) => {
+                eprintln!("torcular translate-dual: {err}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
     };
     let started = std::time::Instant::now();
-    let request = torcular_engine::DualTranslateRequest {
-        font_data: font_bytes,
-        bold_font_data: bold_font_data.as_deref(),
-        options: &options,
-        seed,
-        mock,
-        stage: if staged { Some(stage) } else { None },
-        pairs: pairs.as_deref(),
-        grids: cell_grids.as_deref(),
-    };
-    let (out_bytes, report) = match document.translate_dual(&request) {
-        Ok(result) => result,
-        Err(err) => {
-            eprintln!("torcular translate-dual: {input}: {err}");
-            return ExitCode::from(1);
+    let (out_bytes, report) = if let Some(analysis) = analysis.as_ref() {
+        let input_bytes = match std::fs::read(input) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                eprintln!("torcular translate-dual: {input}: {err}");
+                return ExitCode::from(1);
+            }
+        };
+        let input_file = torcular_syntax::PdfFile::from_bytes(input_bytes);
+        let result = if staged {
+            torcular_write::translate::translate_dual_staged_with_analysis(
+                &input_file,
+                font_bytes,
+                &options,
+                stage,
+                pairs.as_deref(),
+                Some(analysis),
+            )
+        } else {
+            torcular_write::translate::translate_dual_with_layout(
+                &input_file,
+                font_bytes,
+                bold_font_data.as_deref(),
+                cell_grids.as_deref(),
+                Some(analysis),
+                &options,
+                seed,
+                mock,
+            )
+        };
+        match result {
+            Ok(result) => result,
+            Err(err) => {
+                eprintln!("torcular translate-dual: {input}: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        let document =
+            match torcular_engine::Document::open_path_with(input, &engine_options(args)) {
+                Ok(document) => document,
+                Err(err) => {
+                    eprintln!("torcular translate-dual: {input}: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+        let request = torcular_engine::DualTranslateRequest {
+            font_data: font_bytes,
+            bold_font_data: bold_font_data.as_deref(),
+            options: &options,
+            seed,
+            mock,
+            stage: if staged { Some(stage) } else { None },
+            pairs: pairs.as_deref(),
+            grids: cell_grids.as_deref(),
+        };
+        match document.translate_dual(&request) {
+            Ok(result) => result,
+            Err(err) => {
+                eprintln!("torcular translate-dual: {input}: {err}");
+                return ExitCode::from(1);
+            }
         }
     };
     let out_bytes = if mono {
@@ -866,10 +924,12 @@ pub(crate) fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitC
         },
         None => None,
     };
+    let qa_ink = args.iter().any(|arg| arg == "--qa-ink");
     let qa_config = (args.iter().any(|arg| arg == "--qa")
         || qa_strict
         || qa_tolerance.is_some()
-        || qa_dpi.is_some())
+        || qa_dpi.is_some()
+        || qa_ink)
     .then(|| qa::QaConfig {
         dpi: qa_dpi.unwrap_or(72.0),
         tolerance: qa_tolerance.unwrap_or(qa::DEFAULT_TOLERANCE),
@@ -1000,6 +1060,7 @@ pub(crate) fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitC
                 // lines of that block are never stripped.
                 let vertical_flags = vertical_cjk_lines(&layout, block);
                 let mut supported: Vec<&torcular_layout::Line> = Vec::new();
+                let mut over_graphic: Vec<(&torcular_layout::Line, &'static str)> = Vec::new();
                 let mut unsupported_reason = None;
                 let mut unsupported_lines = 0usize;
                 let mut unsupported_source: Vec<String> = Vec::new();
@@ -1022,13 +1083,21 @@ pub(crate) fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitC
                             unsupported_source.push(line_text(&layout, line));
                             unsupported_reason.get_or_insert(reason);
                         }
-                        None => supported.push(line),
+                        None => {
+                            if let Some((kind, _)) = line_over_graphic(&page_regions, &line.bbox)
+                            {
+                                over_graphic.push((line, kind.as_str()));
+                            } else {
+                                supported.push(line);
+                            }
+                        }
                     }
                 }
                 if let Some(reason) = unsupported_reason {
                     let kept_source = supported
                         .iter()
                         .map(|line| line_text(&layout, line))
+                        .chain(over_graphic.iter().map(|(line, _)| line_text(&layout, line)))
                         .filter(|text| !text.is_empty())
                         .collect::<Vec<_>>()
                         .join(" ");
@@ -1038,7 +1107,7 @@ pub(crate) fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitC
                         "kept_source": kept_source,
                         "reason": reason,
                         "unsupported_lines": unsupported_lines,
-                        "kept_lines": supported.len(),
+                        "kept_lines": supported.len() + over_graphic.len(),
                         "bbox": [
                             points(block.bbox.left),
                             points(block.bbox.bottom),
@@ -1046,6 +1115,135 @@ pub(crate) fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitC
                             points(block.bbox.top),
                         ],
                     }));
+                }
+                // Lines sitting on a non-background graphic (caption on an
+                // image, label inside a pattern) are placed at their source
+                // anchors with no white cover: they never enter the normal
+                // re-flow path and the graphic under them is preserved.
+                for (line, graphic_kind) in over_graphic {
+                    if xfa_painted
+                        && xfa_dataset_sources.contains(line_text(&layout, line).trim())
+                    {
+                        continue;
+                    }
+                    let source = line_text(&layout, line);
+                    if source.trim().is_empty() {
+                        continue;
+                    }
+                    let (target, matched_segment) = if map.is_v2() {
+                        match map.match_unit(page.index, &line.bbox, &source, &mut used_segments)
+                        {
+                            Some(index) => {
+                                used_segments[index] = true;
+                                let segment = map.segment(index).expect("matched segment");
+                                (segment.target.clone(), Some(segment))
+                            }
+                            None => continue,
+                        }
+                    } else {
+                        match map.flat_lookup(&source) {
+                            Some(target) => (target.to_string(), None),
+                            None => continue,
+                        }
+                    };
+                    let line_runs = layout.line_runs(line);
+                    let Some(first) = line_runs.first() else {
+                        continue;
+                    };
+                    let mut size = first.font_size as f32 / 1_000_000.0;
+                    if let Some(style_size) =
+                        matched_segment.and_then(|segment| segment.style.size)
+                    {
+                        size = style_size as f32;
+                    }
+                    if size <= 0.0 {
+                        continue;
+                    }
+                    let original_size = size;
+                    let source_width = line.bbox.width() as f64 / 1_000_000.0;
+                    let mut target_width = match &font_data {
+                        Some(_) => 0.0,
+                        None => torcular_write::measure_standard_text_width(
+                            &target,
+                            f64::from(size),
+                        ),
+                    };
+                    if let Some(font_data) = &font_data {
+                        if let Some(width) =
+                            measure.width(font_data, &target, f64::from(size))
+                        {
+                            target_width = width;
+                            if width > source_width && source_width > 0.0 {
+                                size = (f64::from(size) * source_width / width) as f32;
+                            }
+                        }
+                    }
+                    let target_box = [
+                        first.origin.x as f32 / 1_000_000.0,
+                        line.baseline as f32 / 1_000_000.0 - size * 0.25,
+                        first.origin.x as f32 / 1_000_000.0 + target_width as f32,
+                        line.baseline as f32 / 1_000_000.0 + size * 0.95,
+                    ];
+                    let draw_rect = torcular_layout::Rect::new(
+                        (f64::from(target_box[0]) * 1_000_000.0).round() as i64,
+                        (f64::from(target_box[1]) * 1_000_000.0).round() as i64,
+                        (f64::from(target_box[2]) * 1_000_000.0).round() as i64,
+                        (f64::from(target_box[3]) * 1_000_000.0).round() as i64,
+                    );
+                    selection
+                        .entry(page.index)
+                        .or_default()
+                        .push(line_selection_box(&layout, line));
+                    let region = qa::region_union(&page_regions, line.bbox);
+                    qa_placements.push(qa::PlacementInput {
+                        page: page.index,
+                        source: source.clone(),
+                        bbox: line.bbox,
+                        draw: Some(draw_rect),
+                        region,
+                        allow: None,
+                        line_level: true,
+                    });
+                    let overflow = if source_width > 0.0 {
+                        ((target_width - source_width).max(0.0) / source_width) as f32
+                    } else {
+                        0.0
+                    };
+                    let mut placement = serde_json::json!({
+                        "page": page.index,
+                        "mode": "over_graphic",
+                        "graphic_kind": graphic_kind,
+                        "source": source,
+                        "target": target.clone(),
+                        "source_width": source_width as f32,
+                        "target_width": target_width as f32,
+                        "font_size": size,
+                        "scale": if original_size > 0.0 { size / original_size } else { 1.0 },
+                        "overflow": overflow,
+                        "bbox": [
+                            points(line.bbox.left),
+                            points(line.bbox.bottom),
+                            points(line.bbox.right),
+                            points(line.bbox.top),
+                        ],
+                        "region": region_summary(&page_regions, &line.bbox),
+                    });
+                    add_segment_fields(&mut placement, matched_segment);
+                    placements.push(placement);
+                    let source_mcid = eligible_mcid(&layout, &[line]);
+                    if source_mcid.is_none() && layout.line_mcid(line).is_some() {
+                        untagged_fallback_lines += 1;
+                    }
+                    overlay.push(torcular_write::OverlayText {
+                        page: page.index,
+                        x: first.origin.x as f32 / 1_000_000.0,
+                        y: line.baseline as f32 / 1_000_000.0,
+                        size: size.max(5.0),
+                        text: target,
+                        shaped: shaped_measure,
+                        mcid: source_mcid,
+                        cover: None,
+                    });
                 }
                 if supported.is_empty() {
                     continue;
@@ -1483,6 +1681,8 @@ pub(crate) fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitC
                         (f64::from(draw_box[3]) * 1_000_000.0).round() as i64,
                     );
                     let region = qa::region_union(&page_regions, line.bbox);
+                    let graphic_kind = line_over_graphic(&page_regions, &line.bbox)
+                        .map(|(kind, _)| kind.as_str());
                     qa_placements.push(qa::PlacementInput {
                         page: page.index,
                         source: source.clone(),
@@ -1492,9 +1692,16 @@ pub(crate) fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitC
                         allow: None,
                         line_level: true,
                     });
+                    let mode = if in_place {
+                        "in-place"
+                    } else if graphic_kind.is_some() {
+                        "over_graphic"
+                    } else {
+                        "overlay"
+                    };
                     let mut placement = serde_json::json!({
                         "page": page.index,
-                        "mode": if in_place { "in-place" } else { "overlay" },
+                        "mode": mode,
                         "source": source,
                         "target": target,
                         "source_width": source_width as f32,
@@ -1511,6 +1718,9 @@ pub(crate) fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitC
                         ],
                         "region": region_summary(&page_regions, &line.bbox),
                     });
+                    if let Some(kind) = graphic_kind {
+                        placement["graphic_kind"] = serde_json::json!(kind);
+                    }
                     add_segment_fields(&mut placement, matched_segment);
                     placements.push(placement);
                     if in_place {
@@ -1532,7 +1742,10 @@ pub(crate) fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitC
                             text: target.to_string(),
                             shaped: shaped_measure,
                             mcid: source_mcid,
-                            cover: if surgical || args.iter().any(|arg| arg == "--bilingual") {
+                            cover: if surgical
+                                || graphic_kind.is_some()
+                                || args.iter().any(|arg| arg == "--bilingual")
+                            {
                                 None
                             } else {
                                 Some([
@@ -2099,7 +2312,48 @@ pub(crate) fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitC
                 &search,
                 xfa_datasets,
             ) {
-                Ok(outcome) => Some(outcome),
+                Ok(mut outcome) => {
+                    if qa_ink {
+                        let mut pages: Vec<u32> =
+                            qa_placements.iter().map(|placement| placement.page).collect();
+                        pages.sort_unstable();
+                        pages.dedup();
+                        let source_pages: Vec<serde_json::Value> = pages
+                            .iter()
+                            .map(|page| {
+                                ink_page_json(
+                                    &qa_source,
+                                    *page,
+                                    config.dpi,
+                                    &search,
+                                    xfa_datasets,
+                                )
+                            })
+                            .collect();
+                        let output_pages: Vec<serde_json::Value> = pages
+                            .iter()
+                            .map(|page| {
+                                ink_page_json(
+                                    &qa_output,
+                                    *page,
+                                    config.dpi,
+                                    &search,
+                                    xfa_datasets,
+                                )
+                            })
+                            .collect();
+                        outcome.report["ink"] = serde_json::json!({
+                            "dpi": config.dpi,
+                            "window_pad_pt": INK_WINDOW_PAD_PT,
+                            "tolerance_pt": INK_BBOX_TOLERANCE_PT,
+                            "threshold": INK_THRESHOLD,
+                            "coverage_threshold": INK_COVERAGE_THRESHOLD,
+                            "source": source_pages,
+                            "output": output_pages,
+                        });
+                    }
+                    Some(outcome)
+                }
                 Err(err) => {
                     eprintln!("torcular translate: qa: {err}");
                     return ExitCode::from(1);
@@ -3102,6 +3356,376 @@ pub(crate) fn overlap_area(a: [f32; 4], b: [f32; 4]) -> f32 {
     width * height
 }
 
+
+/// Whether a layout line sits on a non-background graphic (a caption on an
+/// image, a label inside a pattern).  `PageRegions` pairs each item line's
+/// bbox with its graphic overlaps; the layout line is matched by bbox
+/// coverage, then the strongest non-background overlap >= 0.5 wins.  Such
+/// lines are reported and placed separately by the reflow path instead of
+/// participating in ordinary paragraph re-flow.
+pub(crate) fn line_over_graphic(
+    regions: &torcular_content::PageRegions,
+    bbox: &torcular_layout::Rect,
+) -> Option<(torcular_content::RegionKind, f64)> {
+    let line_area = (bbox.width().max(1) as f64) * (bbox.height().max(1) as f64);
+    let mut best: Option<(f64, &torcular_content::RegionTextLine)> = None;
+    for line in &regions.text_lines {
+        let inter_w = line.bbox.right.min(bbox.right) - line.bbox.left.max(bbox.left);
+        let inter_h = line.bbox.top.min(bbox.top) - line.bbox.bottom.max(bbox.bottom);
+        if inter_w <= 0 || inter_h <= 0 {
+            continue;
+        }
+        let ratio = (inter_w as f64 * inter_h as f64) / line_area.max(1.0);
+        if ratio > 0.5 && best.is_none_or(|(best_ratio, _)| ratio > best_ratio) {
+            best = Some((ratio, line));
+        }
+    }
+    best.and_then(|(_, line)| line.over_graphic().map(|overlap| (overlap.kind, overlap.ratio)))
+}
+
+
+/// Bounded translation-QA ink coverage diagnostic: for each layout item box,
+/// crop a small window around the item box, find the raster ink bbox in that
+/// window and measure how much of the ink bbox falls inside the item box
+/// (plus a tolerance).  The page is rendered from a text-only display list so
+/// images/vector artwork do not contaminate the ink signal.
+pub(crate) const INK_WINDOW_PAD_PT: f64 = 2.0;
+pub(crate) const INK_BBOX_TOLERANCE_PT: f64 = 1.0;
+pub(crate) const INK_THRESHOLD: u32 = 8;
+pub(crate) const INK_COVERAGE_THRESHOLD: f64 = 0.9;
+
+fn pixel_span_for_ink(rect: torcular_layout::Rect, viewport: &torcular_render::Viewport) -> (i64, i64, i64, i64) {
+    if viewport.width <= 0.0 || viewport.height <= 0.0 {
+        return (0, 0, 0, 0);
+    }
+    if viewport.rotate == 0 {
+        let sx = viewport.pixel_width() as f64 / f64::from(viewport.width);
+        let sy = viewport.pixel_height() as f64 / f64::from(viewport.height);
+        let x_of = |x: i64| (x as f64 / 1_000_000.0 - f64::from(viewport.x)) * sx;
+        let y_of = |y: i64| {
+            (f64::from(viewport.y) + f64::from(viewport.height) - y as f64 / 1_000_000.0) * sy
+        };
+        return (
+            x_of(rect.left).floor() as i64,
+            y_of(rect.top).floor() as i64,
+            x_of(rect.right).ceil() as i64,
+            y_of(rect.bottom).ceil() as i64,
+        );
+    }
+    let transform = viewport.transform();
+    let map = |x: i64, y: i64| {
+        let x = x as f64 / 1_000_000.0;
+        let y = y as f64 / 1_000_000.0;
+        (
+            f64::from(transform.sx) * x + f64::from(transform.kx) * y + f64::from(transform.tx),
+            f64::from(transform.ky) * x + f64::from(transform.sy) * y + f64::from(transform.ty),
+        )
+    };
+    let (ax, ay) = map(rect.left, rect.bottom);
+    let (bx, by) = map(rect.right, rect.top);
+    (
+        ax.min(bx).floor() as i64,
+        ay.min(by).floor() as i64,
+        ax.max(bx).ceil() as i64,
+        ay.max(by).ceil() as i64,
+    )
+}
+
+fn pixel_ink_distance(pixel: &[u8]) -> u32 {
+    let alpha = u32::from(pixel[3]);
+    if alpha == 0 {
+        return 0;
+    }
+    let mut distance = 0u32;
+    for channel in &pixel[..3] {
+        let diff = (255 - u32::from(*channel)) * alpha / 255;
+        distance = distance.max(diff);
+    }
+    distance
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InkCoverageItem {
+    pub bbox: torcular_layout::Rect,
+    /// Raster ink bbox in pixel coordinates `[left, top, right, bottom]`
+    /// (half-open), when ink was found in the bounded search window.
+    pub ink_bbox: Option<[i64; 4]>,
+    pub coverage: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InkCoverageSummary {
+    pub items: Vec<InkCoverageItem>,
+    pub missing: usize,
+    pub min_coverage: Option<f64>,
+    pub mean_coverage: Option<f64>,
+    pub passed: bool,
+}
+
+/// Bounded raster-ink bbox vs item-box coverage check.  Each item is scanned
+/// only inside its box dilated by `window_pad_pt`; the resulting ink bbox
+/// must sit inside the item box dilated by `tolerance_pt` (coverage of the
+/// ink bbox area).  `threshold` is the minimum non-paper distance, so faint
+/// antialiasing fringes are ignored.
+pub(crate) fn analyze_ink_coverage(
+    image: &qa::Image,
+    item_boxes: &[torcular_layout::Rect],
+    viewport: &torcular_render::Viewport,
+    window_pad_pt: f64,
+    tolerance_pt: f64,
+    threshold: u32,
+) -> InkCoverageSummary {
+    let expected = image.width as usize * image.height as usize * 4;
+    let mut summary = InkCoverageSummary::default();
+    if image.rgba.len() != expected {
+        summary.passed = false;
+        return summary;
+    }
+    let px_per_pt = if viewport.rotate == 0 && viewport.width > 0.0 {
+        viewport.pixel_width() as f64 / f64::from(viewport.width)
+    } else {
+        f64::from(viewport.scale)
+    };
+    let tolerance_px = (tolerance_pt.max(0.0) * px_per_pt).ceil() as i64;
+    let mut coverages = Vec::with_capacity(item_boxes.len());
+    for bbox in item_boxes {
+        let window = pixel_span_for_ink(
+            qa::dilate_rect(*bbox, window_pad_pt.max(0.0)),
+            viewport,
+        );
+        let x0 = window.0.clamp(0, i64::from(image.width));
+        let y0 = window.1.clamp(0, i64::from(image.height));
+        let x1 = window.2.clamp(0, i64::from(image.width));
+        let y1 = window.3.clamp(0, i64::from(image.height));
+        let mut ink: Option<(i64, i64, i64, i64)> = None;
+        if x1 > x0 && y1 > y0 {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let offset = ((y as u32 * image.width + x as u32) * 4) as usize;
+                    if pixel_ink_distance(&image.rgba[offset..offset + 4]) > threshold {
+                        ink = Some(match ink {
+                            Some((l, t, r, b)) => {
+                                (l.min(x), t.min(y), r.max(x + 1), b.max(y + 1))
+                            }
+                            None => (x, y, x + 1, y + 1),
+                        });
+                    }
+                }
+            }
+        }
+        let Some((il, it, ir, ib)) = ink else {
+            summary.missing += 1;
+            coverages.push(0.0);
+            summary.items.push(InkCoverageItem {
+                bbox: *bbox,
+                ink_bbox: None,
+                coverage: 0.0,
+            });
+            continue;
+        };
+        let item = pixel_span_for_ink(*bbox, viewport);
+        let allowed = (
+            item.0 - tolerance_px,
+            item.1 - tolerance_px,
+            item.2 + tolerance_px,
+            item.3 + tolerance_px,
+        );
+        let ink_area = ((ir - il).max(1) * (ib - it).max(1)) as f64;
+        let overlap_w = ir.min(allowed.2) - il.max(allowed.0);
+        let overlap_h = ib.min(allowed.3) - it.max(allowed.1);
+        let overlap = (overlap_w.max(0) * overlap_h.max(0)) as f64;
+        let coverage = (overlap / ink_area).clamp(0.0, 1.0);
+        coverages.push(coverage);
+        summary.items.push(InkCoverageItem {
+            bbox: *bbox,
+            ink_bbox: Some([il, it, ir, ib]),
+            coverage,
+        });
+    }
+    let min = coverages.iter().copied().reduce(f64::min);
+    let mean = (!coverages.is_empty())
+        .then(|| coverages.iter().sum::<f64>() / coverages.len() as f64);
+    summary.min_coverage = min;
+    summary.mean_coverage = mean;
+    summary.passed = summary.missing == 0
+        && min.is_none_or(|value| value >= INK_COVERAGE_THRESHOLD);
+    summary
+}
+
+/// Retains only text drawing operations (glyphs) from a display list,
+/// preserving wrapper groups/clips so the text renders in page space.
+pub(crate) fn text_only_ops(
+    ops: &[torcular_display::DrawOp],
+) -> Vec<torcular_display::DrawOp> {
+    use torcular_display::DrawOp;
+    let mut out = Vec::new();
+    for op in ops {
+        match op {
+            DrawOp::Glyph { .. } | DrawOp::GlyphRun { .. } | DrawOp::GlyphPath { .. } => {
+                out.push(op.clone());
+            }
+            DrawOp::Group { ops: inner, .. } => {
+                let filtered = text_only_ops(inner);
+                if !filtered.is_empty() {
+                    let mut cloned = op.clone();
+                    if let DrawOp::Group { ops, .. } = &mut cloned {
+                        *ops = filtered;
+                    }
+                    out.push(cloned);
+                }
+            }
+            DrawOp::CmykGroup { cmy, k, .. } => {
+                let cmy_filtered = text_only_ops(cmy);
+                let k_filtered = text_only_ops(k);
+                if !cmy_filtered.is_empty() || !k_filtered.is_empty() {
+                    let mut cloned = op.clone();
+                    if let DrawOp::CmykGroup { cmy, k, .. } = &mut cloned {
+                        *cmy = cmy_filtered;
+                        *k = k_filtered;
+                    }
+                    out.push(cloned);
+                }
+            }
+            DrawOp::SoftMask { ops: inner, .. } => {
+                let filtered = text_only_ops(inner);
+                if !filtered.is_empty() {
+                    let mut cloned = op.clone();
+                    if let DrawOp::SoftMask { ops, .. } = &mut cloned {
+                        *ops = filtered;
+                    }
+                    out.push(cloned);
+                }
+            }
+            DrawOp::StencilMask { ops: inner, .. } => {
+                let filtered = text_only_ops(inner);
+                if !filtered.is_empty() {
+                    let mut cloned = op.clone();
+                    if let DrawOp::StencilMask { ops, .. } = &mut cloned {
+                        *ops = filtered;
+                    }
+                    out.push(cloned);
+                }
+            }
+            DrawOp::Clip { ops: inner, .. } => {
+                let filtered = text_only_ops(inner);
+                if !filtered.is_empty() {
+                    let mut cloned = op.clone();
+                    if let DrawOp::Clip { ops, .. } = &mut cloned {
+                        *ops = filtered;
+                    }
+                    out.push(cloned);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn ink_summary_json(page: u32, summary: &InkCoverageSummary) -> serde_json::Value {
+    let round3 = |value: f64| (value * 1000.0).round() / 1000.0;
+    serde_json::json!({
+        "page": page,
+        "items": summary.items.len(),
+        "missing": summary.missing,
+        "min_coverage": summary.min_coverage.map(round3),
+        "mean_coverage": summary.mean_coverage.map(round3),
+        "threshold": INK_COVERAGE_THRESHOLD,
+        "passed": summary.passed,
+        "placements": summary.items.iter().map(|item| serde_json::json!({
+            "bbox": [
+                points(item.bbox.left),
+                points(item.bbox.bottom),
+                points(item.bbox.right),
+                points(item.bbox.top),
+            ],
+            "ink_bbox_px": item.ink_bbox,
+            "coverage": round3(item.coverage),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Renders a page's text operations only and returns the image, the layout
+/// item boxes that should contain that ink, and the viewport used.
+fn render_text_only_page(
+    document: &torcular_engine::Document,
+    page_number: u32,
+    dpi: f32,
+    search: &torcular_content::FontSearch,
+    bind_datasets: bool,
+) -> Result<(qa::Image, Vec<torcular_layout::Rect>, torcular_render::Viewport), String> {
+    let page_info = document
+        .page_info(page_number)
+        .map_err(|err| err.to_string())?;
+    let options = torcular_engine::DisplayOptions {
+        fonts: search,
+        paint_glyphs: false,
+        annotations: torcular_content::AnnotationVisibility::Screen,
+        include_page_area_furniture: false,
+        wrap_fixed: false,
+        bind_datasets,
+        paint_annotations: false,
+    };
+    let report = document
+        .page_display_list(page_number, &options)
+        .map_err(|err| err.to_string())?;
+    let layout = &report.layout;
+    let items = layout.text_items();
+    let mut boxes = Vec::new();
+    for item in &items {
+        let start = item.glyph_start as usize;
+        let end = (start + item.glyph_len as usize).min(layout.bboxes.len());
+        let Some(rects) = layout.bboxes.get(start..end) else {
+            continue;
+        };
+        let mut union: Option<torcular_layout::Rect> = None;
+        for rect in rects {
+            union = Some(match union {
+                Some(current) => current.union(*rect),
+                None => *rect,
+            });
+        }
+        if let Some(bbox) = union.filter(|bbox| !bbox.is_empty()) {
+            boxes.push(bbox);
+        }
+    }
+    let filtered = torcular_display::DisplayList {
+        ops: text_only_ops(&report.display_list.ops),
+    };
+    let viewport = torcular_render::Viewport::from_page_box(&page_info.page_box, dpi);
+    let pixmap = torcular_render::render(&filtered, &viewport).map_err(|err| err.to_string())?;
+    let image = qa::Image::from_rgba(pixmap.width(), pixmap.height(), pixmap.data().to_vec());
+    Ok((image, boxes, viewport))
+}
+
+fn ink_page_json(
+    document: &torcular_engine::Document,
+    page_number: u32,
+    dpi: f32,
+    search: &torcular_content::FontSearch,
+    bind_datasets: bool,
+) -> serde_json::Value {
+    match render_text_only_page(document, page_number, dpi, search, bind_datasets) {
+        Ok((image, boxes, viewport)) => {
+            let summary = analyze_ink_coverage(
+                &image,
+                &boxes,
+                &viewport,
+                INK_WINDOW_PAD_PT,
+                INK_BBOX_TOLERANCE_PT,
+                INK_THRESHOLD,
+            );
+            ink_summary_json(page_number, &summary)
+        }
+        Err(reason) => serde_json::json!({
+            "page": page_number,
+            "error": reason,
+            "passed": false,
+        }),
+    }
+}
+
+
 #[cfg(test)]
 mod reflow_tests {
     use super::*;
@@ -3806,3 +4430,177 @@ mod map_tests {
     }
 }
 
+
+#[cfg(test)]
+mod region_tests {
+    use super::*;
+
+    fn region_line(
+        bbox: torcular_layout::Rect,
+        overlaps: Vec<torcular_content::RegionOverlap>,
+    ) -> torcular_content::RegionTextLine {
+        torcular_content::RegionTextLine {
+            text: "caption".to_string(),
+            bbox,
+            angle_deg: 0.0,
+            vertical: false,
+            rtl: false,
+            overlaps,
+        }
+    }
+
+    #[test]
+    fn over_graphic_line_requires_high_ratio_non_background_overlap() {
+        let m = 1_000_000i64;
+        let line_box = torcular_layout::Rect::new(10 * m, 10 * m, 110 * m, 30 * m);
+        let regions = |overlap: torcular_content::RegionOverlap| torcular_content::PageRegions {
+            page: 1,
+            text_lines: vec![region_line(line_box, vec![overlap])],
+            regions: Vec::new(),
+        };
+        let overlap = |ratio: f64, background: bool| torcular_content::RegionOverlap {
+            kind: torcular_content::RegionKind::Image,
+            ratio,
+            page_ratio: if background { 0.8 } else { 0.05 },
+            background,
+        };
+        assert_eq!(
+            line_over_graphic(&regions(overlap(0.87, false)), &line_box),
+            Some((torcular_content::RegionKind::Image, 0.87))
+        );
+        assert_eq!(
+            line_over_graphic(&regions(overlap(0.87, true)), &line_box),
+            None,
+            "a page-wide background fill is paper, not an obstruction"
+        );
+        assert_eq!(
+            line_over_graphic(&regions(overlap(0.2, false)), &line_box),
+            None,
+            "a low-ratio overlap stays in the ordinary reflow path"
+        );
+        let far = torcular_layout::Rect::new(200 * m, 200 * m, 300 * m, 220 * m);
+        assert_eq!(
+            line_over_graphic(&regions(overlap(0.9, false)), &far),
+            None,
+            "a disjoint line does not inherit a neighbouring line's graphic"
+        );
+    }
+}
+
+#[cfg(test)]
+mod ink_tests {
+    use super::*;
+
+    fn white_image(width: u32, height: u32) -> qa::Image {
+        qa::Image::from_rgba(width, height, vec![255u8; width as usize * height as usize * 4])
+    }
+
+    fn paint_black(image: &mut qa::Image, x0: u32, y0: u32, x1: u32, y1: u32) {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let offset = ((y * image.width + x) * 4) as usize;
+                image.rgba[offset..offset + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+    }
+
+    fn viewport() -> torcular_render::Viewport {
+        torcular_render::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        }
+    }
+
+    fn item_box() -> torcular_layout::Rect {
+        torcular_layout::Rect::new(20_000_000, 20_000_000, 50_000_000, 40_000_000)
+    }
+
+    #[test]
+    fn ink_coverage_passes_when_ink_bbox_sits_inside_the_item_box() {
+        let mut image = white_image(100, 100);
+        paint_black(&mut image, 22, 62, 48, 78);
+        let summary = analyze_ink_coverage(
+            &image,
+            &[item_box()],
+            &viewport(),
+            INK_WINDOW_PAD_PT,
+            INK_BBOX_TOLERANCE_PT,
+            INK_THRESHOLD,
+        );
+        assert_eq!(summary.missing, 0);
+        assert_eq!(summary.items.len(), 1);
+        assert_eq!(summary.items[0].ink_bbox, Some([22, 62, 48, 78]));
+        assert!((summary.items[0].coverage - 1.0).abs() < 1e-9);
+        assert!(summary.passed, "{summary:?}");
+    }
+
+    #[test]
+    fn ink_coverage_reports_ink_escaping_the_item_box_and_missing_ink() {
+        let mut image = white_image(100, 100);
+        // Ink touches the right edge and continues into the one-point
+        // tolerance band (pixels 49..52); the ink bbox is only partly inside
+        // the allowed item box.
+        paint_black(&mut image, 49, 62, 52, 78);
+        let summary = analyze_ink_coverage(
+            &image,
+            &[item_box()],
+            &viewport(),
+            INK_WINDOW_PAD_PT,
+            INK_BBOX_TOLERANCE_PT,
+            INK_THRESHOLD,
+        );
+        assert_eq!(summary.missing, 0);
+        assert!(summary.items[0].coverage < 0.9, "{summary:?}");
+        assert!(!summary.passed, "{summary:?}");
+
+        // A blank page window has no ink at all for that item.
+        let blank = white_image(100, 100);
+        let summary = analyze_ink_coverage(
+            &blank,
+            &[item_box()],
+            &viewport(),
+            INK_WINDOW_PAD_PT,
+            INK_BBOX_TOLERANCE_PT,
+            INK_THRESHOLD,
+        );
+        assert_eq!(summary.missing, 1);
+        assert_eq!(summary.items[0].coverage, 0.0);
+        assert!(!summary.passed);
+    }
+
+    #[test]
+    fn text_only_ops_keeps_glyph_runs_and_drops_artwork() {
+        use torcular_display::{BlendMode, DisplayList, DrawOp};
+        let list = DisplayList {
+            ops: vec![
+                DrawOp::Path {
+                    segments: Vec::new(),
+                    bbox: torcular_layout::Rect::new(0, 0, 10_000_000, 10_000_000),
+                    fill: Some([0.0, 0.0, 0.0, 1.0]),
+                    stroke: None,
+                    width: 0.0,
+                    stroke_style: None,
+                    even_odd: false,
+                    glyph: None,
+                    rect_aa: false,
+                    blend: BlendMode::Normal,
+                },
+                DrawOp::GlyphRun {
+                    font: "F1".into(),
+                    size: 10.0,
+                    origin: torcular_layout::Point::new(1_000_000, 1_000_000),
+                    text: "A".into(),
+                    bbox: torcular_layout::Rect::new(1_000_000, 1_000_000, 7_000_000, 11_000_000),
+                    blend: BlendMode::Normal,
+                },
+            ],
+        };
+        let filtered = text_only_ops(&list.ops);
+        assert_eq!(filtered.len(), 1);
+        assert!(matches!(&filtered[0], DrawOp::GlyphRun { .. }));
+    }
+}

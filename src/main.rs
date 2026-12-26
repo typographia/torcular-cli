@@ -65,7 +65,7 @@ Usage:
                      [--json]
   torcular js <file>                    list field JavaScript actions
                      [--json] [--field NAME --run calculate|format|validate|keystroke]
-                     [--actions [--json]] [--run open]
+                     [--out FILE] [--actions [--json]] [--run open]
                                         (--run needs the js-qjs cargo feature)
   torcular xfa <file>                   read static XFA packets and data
                      [--json] [--packet NAME]

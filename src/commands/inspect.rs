@@ -10,8 +10,7 @@ pub(crate) fn info(path: &str, args: &[String]) -> ExitCode {
     // all `info` prints.  Encrypted or malformed files fall through to the
     // eager loader below.
     if !force_eager(args) {
-        if let Ok(document) =
-            torcular_engine::Document::open_path_lazy(path, &engine_options(args))
+        if let Ok(document) = torcular_engine::Document::open_path_lazy(path, &engine_options(args))
         {
             if let Some(version) = torcular_syntax::PdfVersion::parse(document.version()) {
                 let file_len = std::fs::metadata(path)
@@ -19,9 +18,7 @@ pub(crate) fn info(path: &str, args: &[String]) -> ExitCode {
                     .unwrap_or(0);
                 if let Ok(view) = document.catalog_document(&[b"Metadata", b"PageLabels"]) {
                     let encrypted = view.was_encrypted() || view.is_encrypted();
-                    return print_info(
-                        path, file_len, version, &view, encrypted, encrypted, None,
-                    );
+                    return print_info(path, file_len, version, &view, encrypted, encrypted, None);
                 }
             }
         }
@@ -176,7 +173,6 @@ pub(crate) fn print_info(
     ExitCode::SUCCESS
 }
 
-
 /// Annotation subtypes whose /Contents is translated.  Widgets are reported
 /// separately (form values are P3-ANN-2); every other subtype is left alone.
 pub(crate) const ANNOTATION_TEXT_SUBTYPES: [&str; 6] = [
@@ -187,7 +183,6 @@ pub(crate) const ANNOTATION_TEXT_SUBTYPES: [&str; 6] = [
     "Squiggly",
     "StrikeOut",
 ];
-
 
 /// Resolves one annotation /Contents through the map.  v2 uses the
 /// annotation /Rect as the bbox (the same 0.5 overlap rule as page lines);
@@ -215,7 +210,6 @@ pub(crate) fn match_annotation<'a>(
     }
 }
 
-
 /// Matches one choice /Opt entry: the display text first, then the export
 /// value when it differs.  Unlike the selection path this is called for every
 /// row, so an unselected option can be translated without touching /V.
@@ -234,7 +228,6 @@ pub(crate) fn match_choice_option<'a>(
     }
     None
 }
-
 
 /// The report section for annotation edits; absent when the document has no
 /// annotation text and no form widgets to translate, skip or leave unmatched.
@@ -271,7 +264,6 @@ pub(crate) fn annotations_report(
     Some(value)
 }
 
-
 pub(crate) fn show_outlines(path: &str, args: &[String]) -> ExitCode {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -296,7 +288,6 @@ pub(crate) fn show_outlines(path: &str, args: &[String]) -> ExitCode {
     }
 }
 
-
 pub(crate) fn print_outlines(
     path: &str,
     outlines: &[torcular_content::OutlineItem],
@@ -320,7 +311,6 @@ pub(crate) fn print_outlines(
     ExitCode::SUCCESS
 }
 
-
 pub(crate) fn outline_json(outline: &torcular_content::OutlineItem) -> serde_json::Value {
     serde_json::json!({
         "title": outline.title,
@@ -332,7 +322,6 @@ pub(crate) fn outline_json(outline: &torcular_content::OutlineItem) -> serde_jso
         "children": outline.children.iter().map(outline_json).collect::<Vec<_>>(),
     })
 }
-
 
 pub(crate) fn print_outline(outline: &torcular_content::OutlineItem, depth: usize) {
     let page = outline
@@ -349,7 +338,6 @@ pub(crate) fn print_outline(outline: &torcular_content::OutlineItem, depth: usiz
         print_outline(child, depth + 1);
     }
 }
-
 
 pub(crate) fn show_links(path: &str, args: &[String]) -> ExitCode {
     let bytes = match std::fs::read(path) {
@@ -477,7 +465,6 @@ pub(crate) fn show_links(path: &str, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-
 pub(crate) fn show_signatures(path: &str, args: &[String]) -> ExitCode {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -487,7 +474,8 @@ pub(crate) fn show_signatures(path: &str, args: &[String]) -> ExitCode {
         }
     };
     let file_len = bytes.len() as u64;
-    let document = match torcular_engine::Document::open_with(bytes.clone(), &engine_options(args)) {
+    let document = match torcular_engine::Document::open_with(bytes.clone(), &engine_options(args))
+    {
         Ok(document) => document,
         Err(err) => {
             eprintln!("torcular signatures: {path}: {err}");
@@ -618,7 +606,6 @@ pub(crate) fn show_signatures(path: &str, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-
 pub(crate) fn show_forms(path: &str, args: &[String]) -> ExitCode {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -717,7 +704,10 @@ pub(crate) fn show_forms(path: &str, args: &[String]) -> ExitCode {
     forms_listing(&fields, args)
 }
 
-pub(crate) fn forms_listing(fields: &[torcular_content::forms::FormField], args: &[String]) -> ExitCode {
+pub(crate) fn forms_listing(
+    fields: &[torcular_content::forms::FormField],
+    args: &[String],
+) -> ExitCode {
     if args.iter().any(|arg| arg == "--json") {
         let records = fields
             .iter()
@@ -794,7 +784,6 @@ pub(crate) fn forms_listing(fields: &[torcular_content::forms::FormField], args:
     ExitCode::SUCCESS
 }
 
-
 /// Dumps the Tagged PDF structure tree (plain text or JSON).
 pub(crate) fn show_manifest(path: &str, args: &[String]) -> ExitCode {
     let bytes = match std::fs::read(path) {
@@ -855,7 +844,6 @@ pub(crate) fn show_manifest(path: &str, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-
 pub(crate) fn show_a11y(path: &str, args: &[String]) -> ExitCode {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -883,11 +871,7 @@ pub(crate) fn show_a11y(path: &str, args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     };
     if args.iter().any(|arg| arg == "--json") {
-        let nodes = report
-            .nodes
-            .iter()
-            .map(a11y_node_json)
-            .collect::<Vec<_>>();
+        let nodes = report.nodes.iter().map(a11y_node_json).collect::<Vec<_>>();
         let json = serde_json::json!({
             "language": report.language,
             "figuresWithoutAlt": report.figures_without_alt,
@@ -913,7 +897,6 @@ pub(crate) fn show_a11y(path: &str, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-
 pub(crate) fn a11y_node_json(node: &torcular_content::a11y::A11yNode) -> serde_json::Value {
     serde_json::json!({
         "role": node.role,
@@ -926,7 +909,6 @@ pub(crate) fn a11y_node_json(node: &torcular_content::a11y::A11yNode) -> serde_j
         "kids": node.kids.iter().map(a11y_node_json).collect::<Vec<_>>(),
     })
 }
-
 
 pub(crate) fn print_a11y_node(node: &torcular_content::a11y::A11yNode, depth: usize) {
     let mut line = format!("{}{}", "  ".repeat(depth), node.role);
@@ -944,7 +926,6 @@ pub(crate) fn print_a11y_node(node: &torcular_content::a11y::A11yNode, depth: us
         print_a11y_node(kid, depth + 1);
     }
 }
-
 
 pub(crate) fn show_structure(path: &str, args: &[String]) -> ExitCode {
     let bytes = match std::fs::read(path) {
@@ -975,7 +956,9 @@ pub(crate) fn show_structure(path: &str, args: &[String]) -> ExitCode {
     let as_json = args.iter().any(|arg| arg == "--json");
     let _ = page_filter;
 
-    pub(crate) fn element_json(element: &torcular_content::structure::StructureElement) -> serde_json::Value {
+    pub(crate) fn element_json(
+        element: &torcular_content::structure::StructureElement,
+    ) -> serde_json::Value {
         serde_json::json!({
             "type": element.structure_type,
             "title": element.title,
@@ -996,7 +979,10 @@ pub(crate) fn show_structure(path: &str, args: &[String]) -> ExitCode {
         })
     }
 
-    pub(crate) fn element_text(element: &torcular_content::structure::StructureElement, depth: usize) {
+    pub(crate) fn element_text(
+        element: &torcular_content::structure::StructureElement,
+        depth: usize,
+    ) {
         let indent = "  ".repeat(depth);
         let mut notes = Vec::new();
         if let Some(mcid) = element.mcid {
@@ -1088,7 +1074,6 @@ pub(crate) fn show_structure(path: &str, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-
 pub(crate) fn show_attachments(path: &str, args: &[String]) -> ExitCode {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -1174,7 +1159,6 @@ pub(crate) fn show_attachments(path: &str, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-
 /// Three-decimal rounding for the region ratios in JSON output.
 
 /// Region information for one translation unit: the dominant class, whether
@@ -1239,7 +1223,6 @@ pub(crate) fn region_summary(
     })
 }
 
-
 /// One page's regions in the report: the same boxes `torcular layout regions`
 /// prints, plus the line/over-graphic counts.
 pub(crate) fn region_page_json(regions: &torcular_content::PageRegions) -> serde_json::Value {
@@ -1269,7 +1252,6 @@ pub(crate) fn region_page_json(regions: &torcular_content::PageRegions) -> serde
     })
 }
 
-
 /// The rectangles the surgical strip actually used, per page: the source line
 /// boxes of the translated units.  QA masks these out when diffing pixels.
 pub(crate) fn selection_json(
@@ -1295,7 +1277,6 @@ pub(crate) fn selection_json(
     serde_json::json!({ "pages": pages })
 }
 
-
 /// The strip rectangle for one source line.  A line box can be degenerate
 /// (a single glyph with no ink box, or a Type 3 run): the baseline and font
 /// size still say where the line is, so the box is grown to at least the em
@@ -1308,7 +1289,6 @@ pub(crate) fn line_selection_box(
     let size = run.map_or(0.0, |run| run.font_size as f64 / 1_000_000.0);
     selection_box(line.bbox, line.baseline as f64 / 1_000_000.0, size)
 }
-
 
 /// Only a degenerate box needs help: an exact line box is already the tight
 /// glyph union, and inflating it would claim neighbouring lines on a dense
@@ -1337,7 +1317,6 @@ pub(crate) fn selection_box(
     }
     torcular_layout::Rect::new(left, bottom, right, top)
 }
-
 
 /// Reads static XFA packets and dataset values (R7 read-only slice).
 pub(crate) fn show_xfa(path: &str, args: &[String]) -> ExitCode {
@@ -1430,7 +1409,6 @@ pub(crate) fn show_xfa(path: &str, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-
 /// Lists `/AA` field scripts, and optionally runs one through a provider.
 pub(crate) fn show_js(path: &str, args: &[String]) -> ExitCode {
     let document = match torcular_engine::Document::open_path_with(path, &engine_options(args)) {
@@ -1455,7 +1433,8 @@ pub(crate) fn show_js(path: &str, args: &[String]) -> ExitCode {
                 eprintln!("torcular js: {path}: {err}");
                 return ExitCode::from(1);
             }
-        };        if actions.is_empty() {
+        };
+        if actions.is_empty() {
             eprintln!("torcular js: {path}: no document or page actions");
             return ExitCode::from(1);
         }
@@ -1563,6 +1542,7 @@ pub(crate) fn show_js(path: &str, args: &[String]) -> ExitCode {
             torcular_js::ActionKind::Format => field.actions.format.as_deref(),
             torcular_js::ActionKind::Validate => field.actions.validate.as_deref(),
             torcular_js::ActionKind::Keystroke => field.actions.keystroke.as_deref(),
+            torcular_js::ActionKind::Xfa => None,
         };
         let Some(script) = script else {
             eprintln!(
@@ -1577,21 +1557,47 @@ pub(crate) fn show_js(path: &str, args: &[String]) -> ExitCode {
                 .value
                 .clone()
                 .map(torcular_js::JsValue::String)
-                .unwrap_or(torcular_js::JsValue::String(String::new()));
-            let event = torcular_js::FieldEvent::new(field.name.clone(), value)
+                .unwrap_or_else(|| torcular_js::JsValue::String(String::new()));
+            let mut event = torcular_js::FieldEvent::new(field.name.clone(), value)
                 .with_target(field.name.clone())
                 .with_page(field.page.map(|page| page.saturating_sub(1)));
+            event.field_type = match field.field_type {
+                torcular_content::FieldType::Text => "text",
+                torcular_content::FieldType::Button => "button",
+                torcular_content::FieldType::Choice if field.choice_is_combo => "combobox",
+                torcular_content::FieldType::Choice => "listbox",
+                torcular_content::FieldType::Signature => "signature",
+                torcular_content::FieldType::Unknown => "unknown",
+            }
+            .to_string();
             let entries = fields
                 .iter()
                 .map(|candidate| {
+                    let kind = match candidate.field_type {
+                        torcular_content::FieldType::Text => torcular_js::FieldKind::Text,
+                        torcular_content::FieldType::Button if candidate.is_push_button() => {
+                            torcular_js::FieldKind::PushButton
+                        }
+                        torcular_content::FieldType::Button => torcular_js::FieldKind::Button,
+                        torcular_content::FieldType::Choice if candidate.choice_is_combo => {
+                            torcular_js::FieldKind::ComboBox
+                        }
+                        torcular_content::FieldType::Choice => torcular_js::FieldKind::ListBox,
+                        torcular_content::FieldType::Signature => torcular_js::FieldKind::Signature,
+                        torcular_content::FieldType::Unknown => torcular_js::FieldKind::Unknown,
+                    };
                     torcular_js::FieldEntry::new(
                         candidate.name.clone(),
                         candidate
                             .value
                             .clone()
                             .map(torcular_js::JsValue::String)
-                            .unwrap_or(torcular_js::JsValue::String(String::new())),
+                            .unwrap_or_else(|| torcular_js::JsValue::String(String::new())),
                     )
+                    .with_kind(kind)
+                    .with_page(candidate.page.map(|page| page.saturating_sub(1)))
+                    .with_read_only(candidate.read_only)
+                    .with_required(candidate.required)
                 })
                 .collect::<Vec<_>>();
             torcular_js::qjs::run_once(kind, &event, script, &entries)
@@ -1602,7 +1608,7 @@ pub(crate) fn show_js(path: &str, args: &[String]) -> ExitCode {
             Err(torcular_js::JsError::Unavailable)
         };
 
-        match outcome {
+        match &outcome {
             Ok(result) if kind.produces_value() => {
                 println!(
                     "{} {} -> {}",
@@ -1612,16 +1618,32 @@ pub(crate) fn show_js(path: &str, args: &[String]) -> ExitCode {
                 );
             }
             Ok(result) => {
-                println!(
-                    "{} {} -> {}",
-                    kind.as_str(),
-                    field.name,
-                    if result.accepted {
-                        "accepted"
+                if kind == torcular_js::ActionKind::Validate && result.accepted {
+                    if let Some(value) = result.value_string() {
+                        println!(
+                            "{} {} -> accepted (value {:?})",
+                            kind.as_str(),
+                            field.name,
+                            value
+                        );
                     } else {
-                        "rejected"
+                        println!("{} {} -> accepted", kind.as_str(), field.name);
                     }
-                );
+                } else {
+                    println!(
+                        "{} {} -> {}",
+                        kind.as_str(),
+                        field.name,
+                        if result.accepted {
+                            "accepted"
+                        } else {
+                            "rejected"
+                        }
+                    );
+                }
+                for alert in &result.alerts {
+                    eprintln!("alert: {alert}");
+                }
             }
             Err(torcular_js::JsError::Unavailable) => {
                 eprintln!(
@@ -1633,6 +1655,44 @@ pub(crate) fn show_js(path: &str, args: &[String]) -> ExitCode {
             Err(err) => {
                 eprintln!("torcular js: {err}");
                 return ExitCode::from(1);
+            }
+        }
+        if let Some(output) = flag_value(args, "--out") {
+            let Ok(result) = &outcome else {
+                return ExitCode::from(1);
+            };
+            let mut assignments: Vec<torcular_write::formfill::FieldValue> = Vec::new();
+            if kind != torcular_js::ActionKind::Validate || result.accepted {
+                for update in &result.updates {
+                    assignments.push(torcular_write::formfill::FieldValue {
+                        name: update.name.clone(),
+                        value: update.value.as_field_string().unwrap_or_default(),
+                    });
+                }
+                if matches!(
+                    kind,
+                    torcular_js::ActionKind::Validate | torcular_js::ActionKind::Calculate
+                ) {
+                    if let Some(value) = result.value_string() {
+                        assignments.push(torcular_write::formfill::FieldValue {
+                            name: field.name.clone(),
+                            value,
+                        });
+                    }
+                }
+            }
+            match document.fill_forms(&assignments, false, false) {
+                Ok(bytes) => {
+                    if let Err(error) = std::fs::write(output, bytes) {
+                        eprintln!("torcular js: {output}: {error}");
+                        return ExitCode::from(1);
+                    }
+                    println!("wrote {output} ({} field value(s))", assignments.len());
+                }
+                Err(error) => {
+                    eprintln!("torcular js: {error}");
+                    return ExitCode::from(1);
+                }
             }
         }
         return ExitCode::SUCCESS;
