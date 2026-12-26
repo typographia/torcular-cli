@@ -27,6 +27,7 @@ Usage:
                      [--order pdfium|structure|pdfcraft] [--eager] [--xfa-no-wrap-fixed]
                      [--pubsec-key PEM|PFX] [--pubsec-key-password PASSWORD]
                      [--pubsec-recipient-key PEM|PFX] [--pubsec-recipient-key-password PASSWORD]
+                     [--pubsec-recipient-kek FILE] [--pubsec-recipient-password PASSWORD]
   torcular search <file> <query>        find text lines (M1)
                      [--json] [--font-dir DIR] [--pages N[-M],...]
                      [--order pdfium|structure|pdfcraft]
@@ -125,6 +126,9 @@ unlocks a password-protected PKCS#12 bundle. `--pubsec-recipient-key BUNDLE`
 supplies the external recipient key for an id-envelopedData PKCS#12 authSafe;
 `--pubsec-recipient-key-password PASSWORD` (or
 TORCULAR_PUBSEC_RECIPIENT_KEY_PASSWORD) unlocks that bundle if needed.
+`--pubsec-recipient-kek FILE` supplies raw KEK bytes for KEKRecipientInfo
+recipients; `--pubsec-recipient-password PASSWORD` (or
+TORCULAR_PUBSEC_RECIPIENT_PASSWORD) unlocks PasswordRecipientInfo recipients.
 `text`, `layout dump` and `render` use the on-demand reader by default;
 `--eager` (or `TORCULAR_EAGER=1`) loads the whole file instead when CPU time
 matters more than peak memory.
@@ -153,7 +157,11 @@ use commands::*;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    for flag in ["--pubsec-key", "--pubsec-recipient-key"] {
+    for flag in [
+        "--pubsec-key",
+        "--pubsec-recipient-key",
+        "--pubsec-recipient-kek",
+    ] {
         if let Some(key_path) = flag_value(&args, flag) {
             if let Err(error) = std::fs::read(key_path) {
                 let command = args.first().map(String::as_str).unwrap_or("");

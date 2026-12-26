@@ -23,12 +23,20 @@ pub(crate) fn pubsec_recipient_key_password(args: &[String]) -> Option<String> {
         .or_else(|| std::env::var("TORCULAR_PUBSEC_RECIPIENT_KEY_PASSWORD").ok())
 }
 
+pub(crate) fn pubsec_recipient_password(args: &[String]) -> Option<String> {
+    flag_value(args, "--pubsec-recipient-password")
+        .map(str::to_owned)
+        .or_else(|| std::env::var("TORCULAR_PUBSEC_RECIPIENT_PASSWORD").ok())
+}
+
 /// The facade's open options, so a command that writes through `torcular-engine`
 /// still honours `--password` and `--pubsec-key`.
 pub(crate) fn engine_options(args: &[String]) -> torcular_engine::OpenOptions {
     let pubsec_key = flag_value(args, "--pubsec-key").and_then(|path| std::fs::read(path).ok());
     let pubsec_recipient_key =
         flag_value(args, "--pubsec-recipient-key").and_then(|path| std::fs::read(path).ok());
+    let pubsec_recipient_kek =
+        flag_value(args, "--pubsec-recipient-kek").and_then(|path| std::fs::read(path).ok());
     torcular_engine::OpenOptions {
         password: password(args).map(str::to_owned),
         pubsec_pem: None,
@@ -36,6 +44,8 @@ pub(crate) fn engine_options(args: &[String]) -> torcular_engine::OpenOptions {
         pubsec_key_password: pubsec_key_password(args),
         pubsec_recipient_key,
         pubsec_recipient_key_password: pubsec_recipient_key_password(args),
+        pubsec_recipient_kek,
+        pubsec_recipient_password: pubsec_recipient_password(args),
     }
 }
 
