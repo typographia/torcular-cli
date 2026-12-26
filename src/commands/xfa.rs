@@ -66,6 +66,10 @@ fn xfa_outcome_json(outcome: &torcular_xfa::XfaScriptOutcome) -> serde_json::Val
             "path": update.path,
             "value": update.value,
         })).collect::<Vec<_>>(),
+        "instanceUpdates": outcome.instance_updates.iter().map(|update| serde_json::json!({
+            "path": update.path,
+            "count": update.count,
+        })).collect::<Vec<_>>(),
         "executed": outcome.executed.iter().map(|run| serde_json::json!({
             "activity": run.activity,
             "fieldPath": run.field_path,
@@ -124,6 +128,18 @@ fn merge_xfa_outcome(
     target.updates = updates
         .into_iter()
         .map(|(path, value)| torcular_xfa::XfaFieldValue { path, value })
+        .collect();
+    let mut instances: std::collections::BTreeMap<String, usize> = target
+        .instance_updates
+        .drain(..)
+        .map(|update| (update.path, update.count))
+        .collect();
+    for update in next.instance_updates {
+        instances.insert(update.path, update.count);
+    }
+    target.instance_updates = instances
+        .into_iter()
+        .map(|(path, count)| torcular_xfa::XfaInstanceUpdate { path, count })
         .collect();
     target.executed.extend(next.executed);
     target.skipped.extend(next.skipped);
