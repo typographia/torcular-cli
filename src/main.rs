@@ -25,6 +25,7 @@ Usage:
                      [--json | --map [--blocks] | --chunks] [--font-dir DIR] [--pages N[-M],...]
                      [--order pdfium|structure|pdfcraft] [--eager] [--xfa-no-wrap-fixed]
                      [--pubsec-key PEM|PFX] [--pubsec-key-password PASSWORD]
+                     [--pubsec-recipient-key PEM|PFX] [--pubsec-recipient-key-password PASSWORD]
   torcular search <file> <query>        find text lines (M1)
                      [--json] [--font-dir DIR] [--pages N[-M],...]
                      [--order pdfium|structure|pdfcraft]
@@ -117,7 +118,10 @@ Usage:
 Reading commands accept `--password PASSWORD` for encrypted PDFs.
 `--pubsec-key BUNDLE` accepts a PEM or PKCS#12/PFX bundle for Adobe.PubSec
 documents; `--pubsec-key-password PASSWORD` (or TORCULAR_PUBSEC_KEY_PASSWORD)
-unlocks a password-protected PKCS#12 bundle.
+unlocks a password-protected PKCS#12 bundle. `--pubsec-recipient-key BUNDLE`
+supplies the external recipient key for an id-envelopedData PKCS#12 authSafe;
+`--pubsec-recipient-key-password PASSWORD` (or
+TORCULAR_PUBSEC_RECIPIENT_KEY_PASSWORD) unlocks that bundle if needed.
 `text`, `layout dump` and `render` use the on-demand reader by default;
 `--eager` (or `TORCULAR_EAGER=1`) loads the whole file instead when CPU time
 matters more than peak memory.
@@ -141,18 +145,19 @@ mod layout_head;
 
 mod qa;
 
-
 mod commands;
 
 use commands::*;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(key_path) = flag_value(&args, "--pubsec-key") {
-        if let Err(error) = std::fs::read(key_path) {
-            let command = args.first().map(String::as_str).unwrap_or("");
-            eprintln!("torcular {command}: {key_path}: {error}");
-            return ExitCode::from(1);
+    for flag in ["--pubsec-key", "--pubsec-recipient-key"] {
+        if let Some(key_path) = flag_value(&args, flag) {
+            if let Err(error) = std::fs::read(key_path) {
+                let command = args.first().map(String::as_str).unwrap_or("");
+                eprintln!("torcular {command}: {key_path}: {error}");
+                return ExitCode::from(1);
+            }
         }
     }
     match args.first().map(String::as_str) {
@@ -224,7 +229,7 @@ fn main() -> ExitCode {
                     eprintln!("torcular layout detect: this build has no `layout-head` feature");
                     ExitCode::from(2)
                 }
-            },
+            }
             _ => {
                 eprintln!(
                     "usage: torcular layout dump|items|regions <file> [page] | \

@@ -1542,7 +1542,11 @@ pub(crate) fn show_js(path: &str, args: &[String]) -> ExitCode {
             torcular_js::ActionKind::Format => field.actions.format.as_deref(),
             torcular_js::ActionKind::Validate => field.actions.validate.as_deref(),
             torcular_js::ActionKind::Keystroke => field.actions.keystroke.as_deref(),
-            torcular_js::ActionKind::Xfa => None,
+            torcular_js::ActionKind::Xfa
+            | torcular_js::ActionKind::OpenAction
+            | torcular_js::ActionKind::PageOpen
+            | torcular_js::ActionKind::PageClose
+            | torcular_js::ActionKind::DocumentEvent => None,
         };
         let Some(script) = script else {
             eprintln!(
