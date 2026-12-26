@@ -70,6 +70,8 @@ Usage:
                                         (--run needs the js-qjs cargo feature)
   torcular xfa <file>                   read static XFA packets and data
                      [--json] [--packet NAME]
+                     [--run-load | --trigger ACTIVITY --field PATH]
+                     [--update PATH=VALUE]... [--out PDF [--incremental]]
   torcular export <file> --out DIR [--dpi 144] [--pages N[-M],...] [--prefix NAME]
                                         export pages as PNG files
   torcular images <file> --out DIR [--pages N[-M],...] [--format png|raw]
@@ -327,7 +329,11 @@ fn main() -> ExitCode {
         Some("xfa") => match args.get(1) {
             Some(path) => show_xfa(path, &args),
             None => {
-                eprintln!("usage: torcular xfa <file> [--json] [--packet NAME]");
+                eprintln!(
+                    "usage: torcular xfa <file> [--json] [--packet NAME] \
+                     [--run-load | --trigger ACTIVITY --field PATH] \
+                     [--update PATH=VALUE]... [--out PDF [--incremental]]"
+                );
                 ExitCode::from(2)
             }
         },

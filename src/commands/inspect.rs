@@ -1338,6 +1338,13 @@ pub(crate) fn show_xfa(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let action_mode = args.iter().any(|arg| arg == "--run-load")
+        || args.iter().any(|arg| arg == "--trigger")
+        || args.iter().any(|arg| arg == "--out")
+        || args.iter().any(|arg| arg == "--update");
+    if action_mode {
+        return crate::commands::xfa::run_xfa_actions(path, args, &form, &document);
+    }
     let kind = match form.kind() {
         torcular_xfa::XfaKind::Static => "static",
         torcular_xfa::XfaKind::Dynamic => "dynamic",

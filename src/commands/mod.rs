@@ -6,6 +6,7 @@ pub(crate) mod inspect;
 pub(crate) mod text;
 pub(crate) mod edit;
 pub(crate) mod translate;
+pub(crate) mod xfa;
 
 pub(crate) use support::*;
 pub(crate) use render::*;
