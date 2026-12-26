@@ -771,7 +771,7 @@ pub(crate) fn extract_text(path: &str, page_number: Option<u32>, args: &[String]
     // One selected page is the common `torcular text file.pdf N` case and
     // the case where an on-demand closure cannot re-fetch shared resources
     // repeatedly; multi-page scans keep the eager loader.
-    if !force_eager(args) && options.pubsec_key.is_none() && options.pubsec_pem.is_none() {
+    if !force_eager(args) {
         if let Ok(document) = torcular_engine::Document::open_path_lazy(path, &options) {
             let pages: Vec<torcular_content::PageInfo> = document
                 .pages()
