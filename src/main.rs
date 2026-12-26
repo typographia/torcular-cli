@@ -20,6 +20,7 @@ Usage:
                      --model M.onnx [--labels LABELS] [--dpi 150] [--score 0.5]
                      [--ep cpu|directml|cuda|openvino|xnnpack|vulkan]
                      [--dylib LIB] [--threads N] [--out regions.json]
+                     [--analysis-out analysis.json]
                      [--draw out.svg|out.png] [--pages N[-M],...]
   torcular text <file> [page]           extract line text (M1)
                      [--json | --map [--blocks] | --chunks] [--font-dir DIR] [--pages N[-M],...]

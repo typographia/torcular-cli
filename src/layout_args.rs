@@ -60,6 +60,8 @@ pub struct DetectArgs {
     pub dylib: Option<String>,
     pub threads: Option<usize>,
     pub out: Option<String>,
+    /// Optional portable `LayoutAnalysis` JSON for `translate --analysis`.
+    pub analysis_out: Option<String>,
     pub draw: Option<DrawTarget>,
 }
 
@@ -123,6 +125,7 @@ pub fn parse(args: &[String]) -> Result<DetectArgs, ArgError> {
     let labels = flag(args, "--labels")?.map(str::to_string);
     let dylib = flag(args, "--dylib")?.map(str::to_string);
     let out = flag(args, "--out")?.map(str::to_string);
+    let analysis_out = flag(args, "--analysis-out")?.map(str::to_string);
 
     let dpi = match flag(args, "--dpi")? {
         Some(value) => value
@@ -187,6 +190,7 @@ pub fn parse(args: &[String]) -> Result<DetectArgs, ArgError> {
         dylib,
         threads,
         out,
+        analysis_out,
         draw,
     })
 }
@@ -289,6 +293,22 @@ mod tests {
         assert_eq!(parsed.score, 0.5);
         assert_eq!(parsed.ep, Ep::Cpu);
         assert!(parsed.pages.is_none());
+        assert!(parsed.analysis_out.is_none());
+    }
+
+    #[test]
+    fn analysis_out_is_parsed() {
+        let parsed = parse(&args(&[
+            "in.pdf",
+            "2",
+            "--model",
+            "m.onnx",
+            "--analysis-out",
+            "analysis.json",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.page, 2);
+        assert_eq!(parsed.analysis_out.as_deref(), Some("analysis.json"));
     }
 
     #[test]

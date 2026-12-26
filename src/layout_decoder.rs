@@ -149,6 +149,57 @@ pub fn rows_to_regions(
     regions
 }
 
+/// One detected page ready to be exported as the portable
+/// [`torcular_layout::doc_ir::LayoutAnalysis`] translation input.
+pub struct AnalysisPageInput<'a> {
+    pub page: u32,
+    pub width_pt: f64,
+    pub height_pt: f64,
+    pub regions: &'a [Region],
+}
+
+/// Converts top-left-origin detector regions (rendered pixels scaled to
+/// page points) into the bottom-left-origin analysis contract consumed by
+/// `translate-dual --analysis`.  The y axis is flipped and boxes are clamped
+/// to the page; reading order becomes `order`, score becomes `confidence`.
+pub fn to_layout_analysis(
+    pages: &[AnalysisPageInput<'_>],
+) -> torcular_layout::doc_ir::LayoutAnalysis {
+    let mut analyzed = Vec::with_capacity(pages.len());
+    for input in pages {
+        let width = input.width_pt.max(0.0);
+        let height = input.height_pt.max(0.0);
+        let regions = input
+            .regions
+            .iter()
+            .map(|region| {
+                let left = region.x0.clamp(0.0, width);
+                let right = region.x1.clamp(0.0, width);
+                let top_from_top = region.y0.clamp(0.0, height);
+                let bottom_from_top = region.y1.clamp(0.0, height);
+                let bottom = height - bottom_from_top;
+                let top = height - top_from_top;
+                torcular_layout::doc_ir::AnalyzedRegion {
+                    label: region.class.clone(),
+                    bbox: [left, bottom, right, top],
+                    order: (region.read_order >= 0).then_some(region.read_order as u32),
+                    confidence: Some(f64::from(region.score.clamp(0.0, 1.0))),
+                    lines: Vec::new(),
+                }
+            })
+            .collect();
+        analyzed.push(torcular_layout::doc_ir::AnalyzedPage {
+            page: Some(input.page),
+            regions,
+            tables: Vec::new(),
+        });
+    }
+    torcular_layout::doc_ir::LayoutAnalysis {
+        producer: Some("torcular-layout-head".to_string()),
+        pages: analyzed,
+    }
+}
+
 /// The largest class id present in the tensor, useful for reporting an
 /// effective class count when the labels file is shorter than the model.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -189,6 +240,51 @@ mod tests {
         assert_eq!(regions[1].y0, 20.0);
         assert_eq!(regions[1].x1, 110.0);
         assert_eq!(regions[1].y1, 120.0);
+    }
+
+    #[test]
+    fn analysis_export_flips_y_clamps_and_keeps_reading_order() {
+        let regions = vec![
+            Region {
+                class: "title".to_string(),
+                score: 0.5,
+                x0: 10.0,
+                y0: 10.0,
+                x1: 110.0,
+                y1: 40.0,
+                read_order: 0,
+            },
+            Region {
+                class: "text".to_string(),
+                score: 1.5,
+                x0: -5.0,
+                y0: 80.0,
+                x1: 250.0,
+                y1: 120.0,
+                read_order: -1,
+            },
+        ];
+        let input = [AnalysisPageInput {
+            page: 2,
+            width_pt: 200.0,
+            height_pt: 100.0,
+            regions: &regions,
+        }];
+        let analysis = to_layout_analysis(&input);
+        assert_eq!(analysis.producer.as_deref(), Some("torcular-layout-head"));
+        let page = analysis.page(2).expect("page 2");
+        assert_eq!(page.regions.len(), 2);
+        assert_eq!(page.regions[0].label, "title");
+        assert_eq!(page.regions[0].bbox, [10.0, 60.0, 110.0, 90.0]);
+        assert_eq!(page.regions[0].order, Some(0));
+        assert_eq!(page.regions[0].confidence, Some(0.5));
+        assert_eq!(page.regions[1].bbox, [0.0, 0.0, 200.0, 20.0]);
+        assert_eq!(page.regions[1].order, None);
+        assert_eq!(page.regions[1].confidence, Some(1.0));
+        let encoded = serde_json::to_string(&analysis).expect("json");
+        let decoded: torcular_layout::doc_ir::LayoutAnalysis =
+            serde_json::from_str(&encoded).expect("parse");
+        assert_eq!(decoded, analysis);
     }
 
     #[test]

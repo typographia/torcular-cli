@@ -17,11 +17,11 @@ use std::path::Path;
 use torcular_render::{render, Viewport};
 
 use crate::layout_args::{DetectArgs, DrawFormat, DrawTarget, Ep};
-use crate::layout_decoder::{decode_rows, rows_to_regions, Region};
+use crate::layout_decoder::{self, decode_rows, rows_to_regions, Region};
 use crate::layout_draw;
 use crate::layout_labels;
 use crate::layout_svg;
-use crate::{font_search, open_document};
+use crate::{font_search, password};
 
 /// PP-DocLayoutV4 preprocessing (PaddleOCR-VL-1.8,
 /// `PaddlePaddle/PP-DocLayoutV4` revision
@@ -65,7 +65,7 @@ pub fn run(raw_args: &[String]) -> u8 {
         }
     };
     let file = torcular_syntax::PdfFile::from_bytes(bytes);
-    let document = match open_document(&file, raw_args) {
+    let document = match file.document_with_password(password(raw_args)) {
         Ok(document) => document,
         Err(error) => {
             eprintln!("layout detect: {error}");
@@ -151,6 +151,31 @@ pub fn run(raw_args: &[String]) -> u8 {
             }
         }
         pages.push(page);
+    }
+
+    if let Some(path) = &args.analysis_out {
+        let inputs: Vec<layout_decoder::AnalysisPageInput<'_>> = pages
+            .iter()
+            .map(|page| layout_decoder::AnalysisPageInput {
+                page: page.page,
+                width_pt: page.width_pt,
+                height_pt: page.height_pt,
+                regions: &page.regions,
+            })
+            .collect();
+        let analysis = layout_decoder::to_layout_analysis(&inputs);
+        let bytes = match serde_json::to_vec_pretty(&analysis) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("layout detect: analysis JSON: {error}");
+                return 1;
+            }
+        };
+        if let Err(error) = std::fs::write(path, bytes) {
+            eprintln!("layout detect: {path}: {error}");
+            return 1;
+        }
+        eprintln!("layout detect: wrote analysis {path}");
     }
 
     let payload = if multi_page {
