@@ -200,6 +200,89 @@ pub fn to_layout_analysis(
     }
 }
 
+fn detector_number(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<f64, String> {
+    object
+        .get(key)
+        .and_then(serde_json::Value::as_f64)
+        .ok_or_else(|| format!("detector JSON: missing numeric {key}"))
+}
+
+/// Parses the JSON emitted by `torcular layout detect` (single-page
+/// `regions` form or multi-page `pages` form) into the portable translation
+/// analysis contract, applying the same y-flip and clamping as
+/// [`to_layout_analysis`].
+pub fn detector_json_to_analysis(
+    value: &serde_json::Value,
+) -> Result<torcular_layout::doc_ir::LayoutAnalysis, String> {
+    let pages: Vec<&serde_json::Value> = if let Some(pages) =
+        value.get("pages").and_then(serde_json::Value::as_array)
+    {
+        pages.iter().collect()
+    } else if value.get("regions").is_some() {
+        vec![value]
+    } else {
+        return Err("detector JSON: expected single-page regions or pages".to_string());
+    };
+    let mut owned_regions: Vec<Vec<Region>> = Vec::with_capacity(pages.len());
+    let mut metadata: Vec<(u32, f64, f64)> = Vec::with_capacity(pages.len());
+    for (index, page) in pages.iter().enumerate() {
+        let object = page
+            .as_object()
+            .ok_or_else(|| format!("detector JSON: page {} is not an object", index + 1))?;
+        let width = detector_number(object, "width_pt")
+            .or_else(|_| detector_number(object, "width"))?;
+        let height = detector_number(object, "height_pt")
+            .or_else(|_| detector_number(object, "height"))?;
+        let page_number = object
+            .get("page")
+            .and_then(serde_json::Value::as_u64)
+            .map(|page| page as u32)
+            .unwrap_or(index as u32 + 1);
+        let mut regions = Vec::new();
+        if let Some(items) = object.get("regions").and_then(serde_json::Value::as_array) {
+            for (region_index, item) in items.iter().enumerate() {
+                let region = item.as_object().ok_or_else(|| {
+                    format!("detector JSON: page {page_number} region {region_index} is not an object")
+                })?;
+                let class = region
+                    .get("class")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| {
+                        format!("detector JSON: page {page_number} region {region_index} missing class")
+                    })?;
+                regions.push(Region {
+                    class: class.to_string(),
+                    score: detector_number(region, "score").unwrap_or(0.0) as f32,
+                    x0: detector_number(region, "x0")?,
+                    y0: detector_number(region, "y0")?,
+                    x1: detector_number(region, "x1")?,
+                    y1: detector_number(region, "y1")?,
+                    read_order: region
+                        .get("read_order")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(region_index as i64),
+                });
+            }
+        }
+        owned_regions.push(regions);
+        metadata.push((page_number, width, height));
+    }
+    let inputs: Vec<AnalysisPageInput<'_>> = metadata
+        .iter()
+        .zip(owned_regions.iter())
+        .map(|((page, width_pt, height_pt), regions)| AnalysisPageInput {
+            page: *page,
+            width_pt: *width_pt,
+            height_pt: *height_pt,
+            regions,
+        })
+        .collect();
+    Ok(to_layout_analysis(&inputs))
+}
+
 /// The largest class id present in the tensor, useful for reporting an
 /// effective class count when the labels file is shorter than the model.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -285,6 +368,41 @@ mod tests {
         let decoded: torcular_layout::doc_ir::LayoutAnalysis =
             serde_json::from_str(&encoded).expect("parse");
         assert_eq!(decoded, analysis);
+    }
+
+    #[test]
+    fn detector_json_converts_single_and_multi_page_outputs() {
+        let single: serde_json::Value = serde_json::from_str(
+            r#"{"page":3,"width_pt":200.0,"height_pt":100.0,"regions":[
+                {"class":"display_formula","score":0.8,"x0":10.0,"y0":10.0,"x1":60.0,"y1":40.0,"read_order":4}
+            ]}"#,
+        )
+        .unwrap();
+        let converted = detector_json_to_analysis(&single).unwrap();
+        let page = converted.page(3).expect("single page");
+        assert_eq!(page.regions[0].label, "display_formula");
+        assert_eq!(page.regions[0].bbox, [10.0, 60.0, 60.0, 90.0]);
+        assert_eq!(page.regions[0].order, Some(4));
+        assert_eq!(
+            torcular_layout::doc_ir::class_for_label(&page.regions[0].label),
+            Some(torcular_layout::doc_ir::SemClass::Formula)
+        );
+
+        let multi: serde_json::Value = serde_json::from_str(
+            r#"{"pages":[
+                {"page":1,"width":100.0,"height":100.0,"regions":[]},
+                {"page":2,"width":300.0,"height":200.0,"regions":[
+                    {"class":"vertical_text","score":0.6,"x0":5.0,"y0":20.0,"x1":50.0,"y1":70.0,"read_order":1}
+                ]}
+            ]}"#,
+        )
+        .unwrap();
+        let converted = detector_json_to_analysis(&multi).unwrap();
+        assert_eq!(converted.pages.len(), 2);
+        let page = converted.page(2).expect("multi page");
+        assert_eq!(page.regions[0].label, "vertical_text");
+        assert_eq!(page.regions[0].bbox, [5.0, 130.0, 50.0, 180.0]);
+        assert!(detector_json_to_analysis(&serde_json::json!({"foo": 1})).is_err());
     }
 
     #[test]

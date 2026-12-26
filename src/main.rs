@@ -132,10 +132,9 @@ matters more than peak memory.
 `render`, `write`, `pages`, `overlay`, `translate` and `translate-dual` are wired.
 ";
 
+mod layout_decoder;
 #[cfg(any(feature = "layout-head", test))]
 mod layout_args;
-#[cfg(any(feature = "layout-head", test))]
-mod layout_decoder;
 #[cfg(any(feature = "layout-head", test))]
 mod layout_draw;
 #[cfg(any(feature = "layout-head", test))]

@@ -138,13 +138,23 @@ pub(crate) fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> 
     // SLANet, ...).  The JSON contract lives in torcular-layout; OCR
     // inference stays outside the engine (GPU host).
     let analysis = match flag_value(args, "--analysis") {
-        Some(path) => match std::fs::read(&path)
-            .map_err(|err| format!("{path}: {err}"))
-            .and_then(|bytes| {
-                serde_json::from_slice::<torcular_layout::doc_ir::LayoutAnalysis>(&bytes)
-                    .map_err(|err| format!("{path}: {err}"))
-            }) {
-            Ok(analysis) => Some(analysis),
+        Some(path) => match std::fs::read(path).map_err(|err| format!("{path}: {err}")) {
+            Ok(bytes) => {
+                match serde_json::from_slice::<torcular_layout::doc_ir::LayoutAnalysis>(&bytes) {
+                    Ok(analysis) => Some(analysis),
+                    Err(error) => match serde_json::from_slice::<serde_json::Value>(&bytes)
+                        .ok()
+                        .and_then(|value| {
+                            crate::layout_decoder::detector_json_to_analysis(&value).ok()
+                        }) {
+                        Some(analysis) => Some(analysis),
+                        None => {
+                            eprintln!("torcular translate-dual: {path}: {error}");
+                            return ExitCode::from(1);
+                        }
+                    },
+                }
+            }
             Err(err) => {
                 eprintln!("torcular translate-dual: {err}");
                 return ExitCode::from(1);
