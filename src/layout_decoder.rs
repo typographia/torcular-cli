@@ -217,25 +217,24 @@ fn detector_number(
 pub fn detector_json_to_analysis(
     value: &serde_json::Value,
 ) -> Result<torcular_layout::doc_ir::LayoutAnalysis, String> {
-    let pages: Vec<&serde_json::Value> = if let Some(pages) =
-        value.get("pages").and_then(serde_json::Value::as_array)
-    {
-        pages.iter().collect()
-    } else if value.get("regions").is_some() {
-        vec![value]
-    } else {
-        return Err("detector JSON: expected single-page regions or pages".to_string());
-    };
+    let pages: Vec<&serde_json::Value> =
+        if let Some(pages) = value.get("pages").and_then(serde_json::Value::as_array) {
+            pages.iter().collect()
+        } else if value.get("regions").is_some() {
+            vec![value]
+        } else {
+            return Err("detector JSON: expected single-page regions or pages".to_string());
+        };
     let mut owned_regions: Vec<Vec<Region>> = Vec::with_capacity(pages.len());
     let mut metadata: Vec<(u32, f64, f64)> = Vec::with_capacity(pages.len());
     for (index, page) in pages.iter().enumerate() {
         let object = page
             .as_object()
             .ok_or_else(|| format!("detector JSON: page {} is not an object", index + 1))?;
-        let width = detector_number(object, "width_pt")
-            .or_else(|_| detector_number(object, "width"))?;
-        let height = detector_number(object, "height_pt")
-            .or_else(|_| detector_number(object, "height"))?;
+        let width =
+            detector_number(object, "width_pt").or_else(|_| detector_number(object, "width"))?;
+        let height =
+            detector_number(object, "height_pt").or_else(|_| detector_number(object, "height"))?;
         let page_number = object
             .get("page")
             .and_then(serde_json::Value::as_u64)
@@ -245,13 +244,17 @@ pub fn detector_json_to_analysis(
         if let Some(items) = object.get("regions").and_then(serde_json::Value::as_array) {
             for (region_index, item) in items.iter().enumerate() {
                 let region = item.as_object().ok_or_else(|| {
-                    format!("detector JSON: page {page_number} region {region_index} is not an object")
+                    format!(
+                        "detector JSON: page {page_number} region {region_index} is not an object"
+                    )
                 })?;
                 let class = region
                     .get("class")
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| {
-                        format!("detector JSON: page {page_number} region {region_index} missing class")
+                        format!(
+                            "detector JSON: page {page_number} region {region_index} missing class"
+                        )
                     })?;
                 regions.push(Region {
                     class: class.to_string(),
