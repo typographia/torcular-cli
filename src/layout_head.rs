@@ -37,6 +37,40 @@ const MODEL_INPUT_HEIGHT: usize = 800;
 const MODEL_NORMALIZE_DIVISOR: f32 = 255.0;
 const MODEL_CHANNELS_ARE_BGR: bool = true;
 
+fn sidecar_library() -> Option<std::path::PathBuf> {
+    let directory = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    sidecar_library_in(&directory)
+}
+
+fn sidecar_library_in(directory: &std::path::Path) -> Option<std::path::PathBuf> {
+    let names: &[&str] = if cfg!(target_os = "windows") {
+        &["onnxruntime.dll"]
+    } else if cfg!(target_os = "macos") {
+        &["libonnxruntime.dylib"]
+    } else {
+        &["libonnxruntime.so", "libonnxruntime.so.1"]
+    };
+    for name in names {
+        let path = directory.join(name);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let mut versioned: Vec<std::path::PathBuf> = std::fs::read_dir(directory)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("libonnxruntime."))
+        })
+        .collect();
+    versioned.sort();
+    versioned.into_iter().next()
+}
+
 pub fn run(raw_args: &[String]) -> u8 {
     let args = match crate::layout_args::parse(raw_args) {
         Ok(args) => args,
@@ -88,7 +122,19 @@ pub fn run(raw_args: &[String]) -> u8 {
                 return 1;
             }
         },
-        None => ort::init().build(),
+        None => match sidecar_library() {
+            Some(path) => match ort::init_from(&path) {
+                Ok(builder) => builder.build(),
+                Err(error) => {
+                    eprintln!(
+                        "layout detect: sidecar dylib {} load failed: {error}",
+                        path.display()
+                    );
+                    return 1;
+                }
+            },
+            None => ort::init().build(),
+        },
     };
     let environment = match environment {
         Ok(environment) => environment,
@@ -529,4 +575,33 @@ fn resize_bilinear(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidecar_discovery_prefers_exact_name_and_versioned_library() {
+        let dir = std::env::temp_dir().join(format!(
+            "torcular-ort-sidecar-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        assert_eq!(sidecar_library_in(&dir), None);
+        let versioned = dir.join("libonnxruntime.so.1.23");
+        std::fs::write(&versioned, b"").expect("versioned file");
+        assert_eq!(sidecar_library_in(&dir), Some(versioned.clone()));
+        let exact = dir.join(if cfg!(target_os = "windows") {
+            "onnxruntime.dll"
+        } else if cfg!(target_os = "macos") {
+            "libonnxruntime.dylib"
+        } else {
+            "libonnxruntime.so"
+        });
+        std::fs::write(&exact, b"").expect("exact file");
+        assert_eq!(sidecar_library_in(&dir), Some(exact));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
