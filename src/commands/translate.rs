@@ -5,6 +5,102 @@ use std::process::ExitCode;
 
 use crate::*;
 
+fn render_analysis_formulas(
+    analysis: &mut torcular_layout::doc_ir::LayoutAnalysis,
+    args: &[String],
+) -> Result<(), String> {
+    let mut pending = 0usize;
+    for page in &analysis.pages {
+        for region in &page.regions {
+            if region.latex.is_some() && region.formula_png.is_none() {
+                pending += 1;
+            }
+        }
+    }
+    if pending == 0 {
+        return Ok(());
+    }
+    let requested = flag_value(args, "--tex-formula-script")
+        .map(str::to_string)
+        .unwrap_or_else(|| "tools/tex-formula-render.py".to_string());
+    let script = if std::path::Path::new(&requested).is_file() {
+        std::path::PathBuf::from(&requested)
+    } else {
+        let fallback = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/tex-formula-render.py");
+        if fallback.is_file() {
+            fallback
+        } else {
+            return Err(format!(
+                "TeX formula helper {requested:?} not found (pass --tex-formula-script PATH)"
+            ));
+        }
+    };
+    let timeout = flag_value(args, "--tex-formula-timeout")
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(20.0);
+    let mut rendered = 0usize;
+    for (page_index, page) in analysis.pages.iter_mut().enumerate() {
+        for (region_index, region) in page.regions.iter_mut().enumerate() {
+            let Some(latex) = region.latex.clone() else {
+                continue;
+            };
+            if latex.trim().is_empty() || region.formula_png.is_some() {
+                continue;
+            }
+            let output_path = std::env::temp_dir().join(format!(
+                "torcular-formula-{}-{page_index}-{region_index}.png",
+                std::process::id()
+            ));
+            let output = std::process::Command::new("python3")
+                .arg(&script)
+                .arg("--latex")
+                .arg(&latex)
+                .arg("--png")
+                .arg(&output_path)
+                .arg("--check")
+                .arg("--dpi")
+                .arg("300")
+                .arg("--timeout")
+                .arg(format!("{timeout}"))
+                .output()
+                .map_err(|error| format!("{}: launch TeX helper: {error}", script.display()))?;
+            if !output.status.success() {
+                let detail = String::from_utf8_lossy(&output.stderr);
+                let detail = detail.trim();
+                let _ = std::fs::remove_file(&output_path);
+                return Err(format!(
+                    "formula page {} region {} failed TeX render gate: {}",
+                    page_index + 1,
+                    region_index + 1,
+                    if detail.is_empty() {
+                        "tex helper failed"
+                    } else {
+                        detail
+                    }
+                ));
+            }
+            let png = std::fs::read(&output_path).map_err(|error| {
+                format!(
+                    "formula page {} region {}: read {}: {error}",
+                    page_index + 1,
+                    region_index + 1,
+                    output_path.display()
+                )
+            });
+            let _ = std::fs::remove_file(&output_path);
+            region.formula_png = Some(png?);
+            rendered += 1;
+        }
+    }
+    eprintln!(
+        "torcular translate-dual: rendered {rendered} formula image(s) with {}",
+        script.display()
+    );
+    Ok(())
+}
+
 pub(crate) fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> ExitCode {
     let stage = match flag_value(args, "--stage").unwrap_or("write") {
         "pages" => torcular_engine::TranslateStage::Pages,
@@ -137,7 +233,7 @@ pub(crate) fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> 
     // Portable external layout analysis / OCR lines (PP-Structure / PP-OCR,
     // SLANet, ...).  The JSON contract lives in torcular-layout; OCR
     // inference stays outside the engine (GPU host).
-    let analysis = match flag_value(args, "--analysis") {
+    let mut analysis = match flag_value(args, "--analysis") {
         Some(path) => match std::fs::read(path).map_err(|err| format!("{path}: {err}")) {
             Ok(bytes) => {
                 match serde_json::from_slice::<torcular_layout::doc_ir::LayoutAnalysis>(&bytes) {
@@ -162,6 +258,14 @@ pub(crate) fn translate_dual_cli(input: &str, output: &str, args: &[String]) -> 
         },
         None => None,
     };
+    if args.iter().any(|arg| arg == "--tex-formula") {
+        if let Some(analysis) = analysis.as_mut() {
+            if let Err(error) = render_analysis_formulas(analysis, args) {
+                eprintln!("torcular translate-dual: --tex-formula: {error}");
+                return ExitCode::from(1);
+            }
+        }
+    }
     let started = std::time::Instant::now();
     let (out_bytes, report) = if let Some(analysis) = analysis.as_ref() {
         let input_bytes = match std::fs::read(input) {

@@ -180,6 +180,8 @@ pub fn to_layout_analysis(
                 let bottom = height - bottom_from_top;
                 let top = height - top_from_top;
                 torcular_layout::doc_ir::AnalyzedRegion {
+                    latex: None,
+                    formula_png: None,
                     label: region.class.clone(),
                     bbox: [left, bottom, right, top],
                     order: (region.read_order >= 0).then_some(region.read_order as u32),

@@ -374,7 +374,7 @@ fn main() -> ExitCode {
             (Some(input), Some(output)) => translate_dual_cli(input, output, &args),
             _ => {
                 eprintln!(
-                    "usage: torcular translate-dual <in> <out> [--font FONT.ttf] [--seed N] [--mock shift|zh|perturb] [--cell-grid grid.json] [--analysis FILE] [--report FILE] [--mono] [--layout exact|native|xycut] [--mock shift|zh|perturb|llm] [--lang LANG] [--stage pages|pairs|inspect|write] [--pairs FILE] [--decisions FILE]"
+                    "usage: torcular translate-dual <in> <out> [--font FONT.ttf] [--seed N] [--mock shift|zh|perturb] [--cell-grid grid.json] [--analysis FILE] [--report FILE] [--mono] [--layout exact|native|xycut] [--mock shift|zh|perturb|llm] [--lang LANG] [--stage pages|pairs|inspect|write] [--pairs FILE] [--decisions FILE] [--tex-formula] [--tex-formula-script PATH]"
                 );
                 ExitCode::from(2)
             }
