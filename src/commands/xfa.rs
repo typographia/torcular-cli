@@ -3,22 +3,40 @@
 use std::process::ExitCode;
 
 use crate::*;
+#[cfg(feature = "js-qjs")]
+use torcular_js::JsProvider as _;
 
 struct CliXfaHost {
     #[cfg(feature = "js-qjs")]
     qjs: Option<torcular_js::qjs::QjsProvider>,
+    clock: Option<torcular_xfa::XfaFormCalcClock>,
+    timezone_offset_minutes: i32,
 }
 
 impl CliXfaHost {
-    fn new() -> Self {
+    fn new(
+        clock: Option<torcular_xfa::XfaFormCalcClock>,
+        timezone_offset_minutes: i32,
+    ) -> Self {
         Self {
             #[cfg(feature = "js-qjs")]
             qjs: None,
+            clock,
+            timezone_offset_minutes,
         }
     }
 }
 
 impl torcular_xfa::XfaScriptHost for CliXfaHost {
+    fn formcalc_clock(&mut self) -> torcular_xfa::XfaFormCalcClock {
+        self.clock
+            .unwrap_or_else(|| <() as torcular_xfa::XfaScriptHost>::formcalc_clock(&mut ()))
+    }
+
+    fn formcalc_timezone_offset_minutes(&mut self) -> i32 {
+        self.timezone_offset_minutes
+    }
+
     fn eval(
         &mut self,
         request: &torcular_xfa::XfaScriptRequest<'_>,
@@ -186,8 +204,28 @@ pub(crate) fn run_xfa_actions(
             value: update_value.to_string(),
         });
     }
+    let clock = match flag_value(args, "--now") {
+        Some(text) => match torcular_xfa::XfaFormCalcClock::from_iso8601(text) {
+            Some(clock) => Some(clock),
+            None => {
+                eprintln!("torcular xfa: --now expects YYYY-MM-DD[THH:MM[:SS[.mmm]][Z]]");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+    let timezone_offset_minutes = match flag_value(args, "--timezone") {
+        Some(text) => match text.parse::<i32>() {
+            Ok(offset) if (-840..=840).contains(&offset) => offset,
+            _ => {
+                eprintln!("torcular xfa: --timezone expects minutes east of UTC in -840..=840");
+                return ExitCode::from(2);
+            }
+        },
+        None => 0,
+    };
     let mut outcome = torcular_xfa::XfaScriptOutcome::default();
-    let mut host = CliXfaHost::new();
+    let mut host = CliXfaHost::new(clock, timezone_offset_minutes);
     if run_load {
         match form.run_load_scripts(&mut host) {
             Ok(result) => merge_xfa_outcome(&mut outcome, result),

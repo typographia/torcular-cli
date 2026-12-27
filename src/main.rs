@@ -74,6 +74,7 @@ Usage:
                      [--json] [--packet NAME]
                      [--run-load | --trigger ACTIVITY --field PATH]
                      [--update PATH=VALUE]... [--out PDF [--incremental]]
+                     [--now ISO8601] [--timezone MINUTES]
   torcular export <file> --out DIR [--dpi 144] [--pages N[-M],...] [--prefix NAME]
                                         export pages as PNG files
   torcular images <file> --out DIR [--pages N[-M],...] [--format png|raw]
@@ -341,7 +342,8 @@ fn main() -> ExitCode {
                 eprintln!(
                     "usage: torcular xfa <file> [--json] [--packet NAME] \
                      [--run-load | --trigger ACTIVITY --field PATH] \
-                     [--update PATH=VALUE]... [--out PDF [--incremental]]"
+                     [--update PATH=VALUE]... [--out PDF [--incremental]] \
+                     [--now ISO8601] [--timezone MINUTES]"
                 );
                 ExitCode::from(2)
             }
