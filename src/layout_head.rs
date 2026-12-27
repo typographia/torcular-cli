@@ -45,8 +45,6 @@ fn sidecar_library() -> Option<std::path::PathBuf> {
 fn sidecar_library_in(directory: &std::path::Path) -> Option<std::path::PathBuf> {
     let names: &[&str] = if cfg!(target_os = "windows") {
         &["onnxruntime.dll"]
-    } else if cfg!(target_os = "macos") {
-        &["libonnxruntime.dylib"]
     } else {
         &["libonnxruntime.so", "libonnxruntime.so.1"]
     };
@@ -595,8 +593,6 @@ mod tests {
         assert_eq!(sidecar_library_in(&dir), Some(versioned.clone()));
         let exact = dir.join(if cfg!(target_os = "windows") {
             "onnxruntime.dll"
-        } else if cfg!(target_os = "macos") {
-            "libonnxruntime.dylib"
         } else {
             "libonnxruntime.so"
         });
