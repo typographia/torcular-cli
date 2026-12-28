@@ -61,8 +61,17 @@ Usage:
   torcular optimize <in> --out OUT.pdf  full rewrite/compaction (gc, stream dedupe,
                     Flate compression, object streams; never grows by default)
                     [--no-gc] [--no-dedupe] [--no-compress]
-                    [--no-object-streams] [--linearize] [--allow-growth] [--json]
-                                       create a PAdES-Basic signature incrementally
+                    [--no-object-streams] [--linearize] [--allow-growth]
+                    [--images [--image-quality N] [--max-image-dim N]] [--json]
+  torcular protect <in> --out OUT.pdf --user-password PW | --owner-password PW
+                    [--no-print] [--no-high-quality-print] [--no-copy]
+                    [--no-modify] [--no-annotate] [--no-form-fill]
+                    [--no-assemble] [--no-encrypt-metadata] [--json]
+                                       encrypt with PDF 2.0 AES-256 (Standard V5 R6)
+                                       and advisory viewer permissions
+  torcular sanitize <in> --out OUT.pdf  remove metadata and hidden data
+                    [--keep-metadata] [--keep-embedded-files] [--keep-xfa]
+                    [--keep-javascript] [--remove-annotations] [--json]
   torcular attachments <file>           list embedded files
                      [--json] [--save DIR]
   torcular attachments <file> --add NAME --file PATH --out OUT.pdf
@@ -404,6 +413,34 @@ fn main() -> ExitCode {
                 let _ = &args;
                 eprintln!(
                     "torcular optimize: built without `edit` feature; rebuild with --features edit"
+                );
+                ExitCode::from(2)
+            }
+        }
+        Some("protect") => {
+            #[cfg(feature = "edit")]
+            {
+                protect_command(&args)
+            }
+            #[cfg(not(feature = "edit"))]
+            {
+                let _ = &args;
+                eprintln!(
+                    "torcular protect: built without `edit` feature; rebuild with --features edit"
+                );
+                ExitCode::from(2)
+            }
+        }
+        Some("sanitize") => {
+            #[cfg(feature = "edit")]
+            {
+                sanitize_command(&args)
+            }
+            #[cfg(not(feature = "edit"))]
+            {
+                let _ = &args;
+                eprintln!(
+                    "torcular sanitize: built without `edit` feature; rebuild with --features edit"
                 );
                 ExitCode::from(2)
             }

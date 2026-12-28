@@ -79,6 +79,62 @@ fn heavy_pdf() -> Vec<u8> {
     bytes
 }
 
+fn image_pdf() -> Vec<u8> {
+    let mut document = Document::new();
+    let pages_id = document.new_object_id();
+    let (width, height) = (200u32, 120u32);
+    let mut raw = Vec::with_capacity((width * height * 3) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            raw.push((x * 255 / width) as u8);
+            raw.push((y * 255 / height) as u8);
+            raw.push(((x + y) % 256) as u8);
+        }
+    }
+    let mut image = Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => i64::from(width),
+            "Height" => i64::from(height),
+            "ColorSpace" => Object::Name(b"DeviceRGB".to_vec().into()),
+            "BitsPerComponent" => 8,
+        },
+        raw,
+    );
+    image.compress().expect("compress image");
+    let image_id = document.add_object(image);
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"q 200 0 0 120 72 600 cm /Im1 Do Q".to_vec(),
+    ));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => Object::Reference(pages_id),
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Resources" => dictionary! {
+            "XObject" => dictionary! { "Im1" => Object::Reference(image_id) },
+        },
+        "Contents" => Object::Reference(content_id),
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => Object::Reference(pages_id),
+    });
+    document.trailer.set("Root", Object::Reference(catalog_id));
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).expect("serialise fixture");
+    bytes
+}
+
 fn work_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "torcular-preflight-{}-{name}",
@@ -323,4 +379,53 @@ fn optimize_preserves_rendered_pages_and_never_grows_a_real_pdf() {
             "optimize changed rendered page {page}"
         );
     }
+}
+
+#[test]
+fn optimize_recompresses_images_with_quality_and_size_cap() {
+    let dir = work_dir("images");
+    let original = image_pdf();
+    let input = write_fixture(&dir, "in.pdf", &original);
+    let output = dir.join("out.pdf");
+    let result = run(&[
+        "optimize".as_ref(),
+        input.as_os_str(),
+        "--out".as_ref(),
+        output.as_os_str(),
+        "--images".as_ref(),
+        "--image-quality".as_ref(),
+        "60".as_ref(),
+        "--max-image-dim".as_ref(),
+        "100".as_ref(),
+        "--allow-growth".as_ref(),
+        "--json".as_ref(),
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).expect("optimize JSON");
+    assert_eq!(report["imagesRecompressed"], 1, "{report}");
+    let bytes = std::fs::read(&output).expect("output");
+    let parsed = Document::load_mem(&bytes).expect("parses");
+    let image = parsed
+        .objects
+        .values()
+        .find_map(|object| object.as_stream().ok())
+        .filter(|stream| {
+            stream
+                .dict
+                .get(b"Subtype")
+                .ok()
+                .and_then(|o| o.as_name().ok())
+                == Some(b"Image")
+        })
+        .expect("image stream");
+    assert_eq!(
+        image.dict.get(b"Filter").unwrap().as_name().unwrap(),
+        b"DCTDecode"
+    );
+    assert_eq!(image.dict.get(b"Width").unwrap().as_i64().unwrap(), 100);
+    assert_eq!(image.dict.get(b"Height").unwrap().as_i64().unwrap(), 60);
 }

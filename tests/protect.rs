@@ -1,0 +1,210 @@
+#![cfg(feature = "edit")]
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+use torcular_syntax::lopdf::{dictionary, Document, Object, Stream};
+use torcular_syntax::PdfFile;
+
+fn minimal_pdf() -> Vec<u8> {
+    let mut document = Document::new();
+    let pages_id = document.new_object_id();
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT 12 Tf 72 720 Td (protected hello) Tj ET".to_vec(),
+    ));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => Object::Reference(pages_id),
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => Object::Reference(content_id),
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => Object::Reference(pages_id),
+    });
+    let info_id = document.add_object(dictionary! {
+        "Title" => Object::string_literal("Protect fixture"),
+    });
+    document.trailer.set("Root", Object::Reference(catalog_id));
+    document.trailer.set("Info", Object::Reference(info_id));
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).expect("serialise fixture");
+    bytes
+}
+
+fn work_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("torcular-protect-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+fn run(args: &[&std::ffi::OsStr]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .args(args)
+        .output()
+        .expect("run torcular")
+}
+
+#[test]
+fn protect_writes_aes256_and_reports_permissions() {
+    let dir = work_dir("roundtrip");
+    let input = dir.join("in.pdf");
+    let output = dir.join("out.pdf");
+    std::fs::write(&input, minimal_pdf()).expect("fixture");
+    let result = run(&[
+        "protect".as_ref(),
+        input.as_os_str(),
+        "--out".as_ref(),
+        output.as_os_str(),
+        "--user-password".as_ref(),
+        "reader-pass".as_ref(),
+        "--owner-password".as_ref(),
+        "owner-pass".as_ref(),
+        "--no-print".as_ref(),
+        "--no-high-quality-print".as_ref(),
+        "--no-copy".as_ref(),
+        "--no-modify".as_ref(),
+        "--no-annotate".as_ref(),
+        "--no-assemble".as_ref(),
+        "--no-encrypt-metadata".as_ref(),
+        "--json".as_ref(),
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).expect("protect JSON");
+    assert_eq!(report["version"], 5);
+    assert_eq!(report["revision"], 6);
+    assert_eq!(report["keyBits"], 256);
+    assert_eq!(report["algorithm"], "AES-256");
+    assert_eq!(report["encryptMetadata"], false);
+    assert_eq!(
+        report["inputBytes"].as_u64().unwrap() as usize,
+        minimal_pdf().len()
+    );
+    let bytes = std::fs::read(&output).expect("output");
+    assert_eq!(
+        report["outputBytes"].as_u64().unwrap() as usize,
+        bytes.len()
+    );
+    assert_eq!(report["permissions"]["allowPrinting"], false);
+    assert_eq!(report["permissions"]["allowHighQualityPrinting"], false);
+    assert_eq!(report["permissions"]["allowCopying"], false);
+    assert_eq!(report["permissions"]["allowModifying"], false);
+    assert_eq!(report["permissions"]["allowAnnotations"], false);
+    assert_eq!(report["permissions"]["allowFormFilling"], true);
+    assert_eq!(report["permissions"]["allowDocumentAssembly"], false);
+
+    let protected = PdfFile::from_bytes(bytes.clone());
+    assert!(protected.was_encrypted().expect("encrypted"));
+    assert!(protected.document_with_password(None).is_err());
+    let unlocked = protected
+        .document_with_password(Some("reader-pass"))
+        .expect("user password");
+    let state = unlocked.encryption_state.as_ref().expect("state");
+    assert_eq!(state.version(), 5);
+    assert_eq!(state.revision(), 6);
+    assert!(!state.encrypt_metadata());
+    assert!(!state
+        .permissions()
+        .contains(torcular_syntax::lopdf::Permissions::PRINTABLE));
+    assert!(!state
+        .permissions()
+        .contains(torcular_syntax::lopdf::Permissions::COPYABLE));
+    assert!(state
+        .permissions()
+        .contains(torcular_syntax::lopdf::Permissions::FILLABLE));
+    let page_id = *unlocked.get_pages().get(&1).unwrap();
+    assert!(unlocked
+        .get_page_content(page_id)
+        .windows(15)
+        .any(|window| window == b"protected hello"));
+
+    let info = run(&[
+        "info".as_ref(),
+        output.as_os_str(),
+        "--password".as_ref(),
+        "reader-pass".as_ref(),
+    ]);
+    assert!(
+        info.status.success(),
+        "{}",
+        String::from_utf8_lossy(&info.stderr)
+    );
+    let text = String::from_utf8_lossy(&info.stdout);
+    assert!(text.contains("encrypted: yes"), "{text}");
+}
+
+#[test]
+fn protect_rejects_missing_passwords_and_encrypted_input() {
+    let dir = work_dir("errors");
+    let input = dir.join("in.pdf");
+    let output = dir.join("out.pdf");
+    std::fs::write(&input, minimal_pdf()).expect("fixture");
+    let missing = run(&[
+        "protect".as_ref(),
+        input.as_os_str(),
+        "--out".as_ref(),
+        output.as_os_str(),
+    ]);
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("--user-password"));
+
+    let protected = run(&[
+        "protect".as_ref(),
+        input.as_os_str(),
+        "--out".as_ref(),
+        output.as_os_str(),
+        "--owner-password".as_ref(),
+        "owner-only".as_ref(),
+    ]);
+    assert!(
+        protected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&protected.stderr)
+    );
+    let again = run(&[
+        "protect".as_ref(),
+        output.as_os_str(),
+        "--out".as_ref(),
+        dir.join("again.pdf").as_os_str(),
+        "--user-password".as_ref(),
+        "next".as_ref(),
+    ]);
+    assert_eq!(again.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&again.stderr).contains("already encrypted"),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+}
+
+#[test]
+fn optimize_rejects_invalid_image_options() {
+    let dir = work_dir("image-options");
+    let input = dir.join("in.pdf");
+    std::fs::write(&input, minimal_pdf()).expect("fixture");
+    for bad in [["--image-quality", "10"], ["--max-image-dim", "0"]] {
+        let result = run(&[
+            "optimize".as_ref(),
+            input.as_os_str(),
+            "--out".as_ref(),
+            dir.join("out.pdf").as_os_str(),
+            "--images".as_ref(),
+            bad[0].as_ref(),
+            bad[1].as_ref(),
+        ]);
+        assert_eq!(result.status.code(), Some(2));
+    }
+}
