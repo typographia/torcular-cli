@@ -1212,14 +1212,41 @@ pub(crate) fn text_page_parts(
 
 
 pub(crate) fn extract_text(path: &str, page_number: Option<u32>, args: &[String]) -> ExitCode {
-    let json = args.iter().any(|arg| arg == "--json");
+    let json_only = args.iter().any(|arg| arg == "--json");
+    let jsonl = args.iter().any(|arg| arg == "--jsonl");
+    if json_only && jsonl {
+        eprintln!("torcular text: --json and --jsonl cannot be combined");
+        return ExitCode::from(2);
+    }
+    if std::path::Path::new(path).is_dir() {
+        let mut entries: Vec<std::path::PathBuf> = match std::fs::read_dir(path) {
+            Ok(entries) => entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|entry| entry.is_file())
+                .collect(),
+            Err(error) => {
+                eprintln!("torcular text: {path}: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        entries.sort();
+        for entry in entries {
+            let child = entry.to_string_lossy();
+            let code = extract_text(&child, page_number, args);
+            if code != ExitCode::SUCCESS {
+                return code;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+    let json = json_only || jsonl;
     let map = args.iter().any(|arg| arg == "--map");
     let blocks = args.iter().any(|arg| arg == "--blocks");
     let chunks = args.iter().any(|arg| arg == "--chunks");
     let markdown = args.iter().any(|arg| arg == "--markdown");
     let plain_output = !json && !map && !blocks && !chunks;
     if json && map || chunks && (json || map || blocks) {
-        eprintln!("torcular text: --json, --map and --chunks cannot be combined");
+        eprintln!("torcular text: --json, --jsonl, --map and --chunks cannot be combined");
         return ExitCode::from(2);
     }
     if markdown && (json || map || blocks || chunks) {
@@ -1371,6 +1398,8 @@ pub(crate) fn extract_text(path: &str, page_number: Option<u32>, args: &[String]
                         print_json_pretty(&v2_json.unwrap_or_default())
                     } else if map {
                         print_json_pretty(&map_out)
+                    } else if args.iter().any(|arg| arg == "--jsonl") {
+                        print_jsonl_records(&records, path)
                     } else {
                         print_json_pretty(&records)
                     };
@@ -1478,6 +1507,25 @@ pub(crate) fn extract_text(path: &str, page_number: Option<u32>, args: &[String]
     )
 }
 
+
+fn print_jsonl_records(records: &[serde_json::Value], path: &str) -> serde_json::Result<()> {
+    for record in records {
+        let line = match record.as_object() {
+            Some(object) => {
+                let mut object = object.clone();
+                object.insert(
+                    "file".to_string(),
+                    serde_json::Value::String(path.to_string()),
+                );
+                serde_json::Value::Object(object)
+            }
+            None => serde_json::json!({ "file": path, "record": record }),
+        };
+        let text = serde_json::to_string(&line)?;
+        println!("{text}");
+    }
+    Ok(())
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_text_pages(
@@ -1706,7 +1754,12 @@ pub(crate) fn emit_text_pages(
             }
         }
     } else if json {
-        match print_json_pretty(&records) {
+        let outcome = if args.iter().any(|arg| arg == "--jsonl") {
+            print_jsonl_records(&records, path)
+        } else {
+            print_json_pretty(&records)
+        };
+        match outcome {
             Ok(()) => {}
             Err(err) => {
                 eprintln!("torcular text: JSON: {err}");

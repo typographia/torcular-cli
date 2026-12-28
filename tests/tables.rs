@@ -74,3 +74,55 @@ fn text_markdown_outputs_tables_and_rejects_mode_conflicts() {
         .expect("run text --markdown --json");
     assert_eq!(conflict.status.code(), Some(2));
 }
+
+#[test]
+fn text_jsonl_and_directory_batch_emit_one_record_per_line() {
+    let basic = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../torcular-web/tests/fixtures/basicapi.pdf");
+    let output = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("text")
+        .arg(&basic)
+        .arg("--jsonl")
+        .output()
+        .expect("run text --jsonl");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let lines = String::from_utf8_lossy(&output.stdout);
+    let parsed: Vec<serde_json::Value> = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("json line"))
+        .collect();
+    assert!(!parsed.is_empty());
+    assert!(parsed.iter().all(|record| record["file"].as_str() == Some(basic.to_str().unwrap())));
+    assert!(parsed.iter().any(|record| record["text"].as_str() == Some("Table Of Content")));
+    let dir = std::env::temp_dir().join(format!("torcular-batch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(&basic, dir.join("a.pdf")).unwrap();
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../torcular-content/tests/fixtures/a11y_160f.pdf");
+    std::fs::copy(&fixture, dir.join("b.pdf")).unwrap();
+    let batch = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("text")
+        .arg(&dir)
+        .arg("--jsonl")
+        .output()
+        .expect("run text DIR --jsonl");
+    assert!(batch.status.success(), "{}", String::from_utf8_lossy(&batch.stderr));
+    let lines = String::from_utf8_lossy(&batch.stdout);
+    let files: std::collections::BTreeSet<String> = lines
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|record| record["file"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(files.len(), 2, "{files:?}");
+    assert!(files.iter().any(|path| path.ends_with("a.pdf")));
+    assert!(files.iter().any(|path| path.ends_with("b.pdf")));
+    let conflict = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("text")
+        .arg(&basic)
+        .arg("--json")
+        .arg("--jsonl")
+        .output()
+        .expect("run text --json --jsonl");
+    assert_eq!(conflict.status.code(), Some(2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
