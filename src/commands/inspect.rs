@@ -1193,6 +1193,19 @@ pub(crate) fn show_structure(path: &str, args: &[String]) -> ExitCode {
 }
 
 pub(crate) fn show_attachments(path: &str, args: &[String]) -> ExitCode {
+    if args.iter().any(|arg| arg == "--add" || arg == "--remove") {
+        #[cfg(feature = "edit")]
+        {
+            return crate::commands::edit_attachments(path, args);
+        }
+        #[cfg(not(feature = "edit"))]
+        {
+            eprintln!(
+                "torcular attachments: built without `edit` feature; rebuild with --features edit"
+            );
+            return ExitCode::from(2);
+        }
+    }
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) => {

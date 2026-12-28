@@ -60,6 +60,10 @@ Usage:
                                        create a PAdES-Basic signature incrementally
   torcular attachments <file>           list embedded files
                      [--json] [--save DIR]
+  torcular attachments <file> --add NAME --file PATH --out OUT.pdf
+                     [--description TEXT] [--mime TYPE] [--af-relationship VALUE]
+                     [--created DATE] [--modified DATE] [--incremental] [--json]
+  torcular attachments <file> --remove NAME... --out OUT.pdf [--incremental] [--json]
   torcular metadata <file>              show /Info merged with XMP
                      [--json]
                      --set Title=TEXT --set Author=TEXT ... --out PDF
@@ -343,7 +347,10 @@ fn main() -> ExitCode {
         Some("attachments") => match args.get(1) {
             Some(path) => show_attachments(path, &args),
             None => {
-                eprintln!("usage: torcular attachments <file> [--json] [--save DIR]");
+                eprintln!(
+                    "usage: torcular attachments <file> [--json] [--save DIR] | \
+                     --add NAME --file PATH --out OUT.pdf | --remove NAME --out OUT.pdf"
+                );
                 ExitCode::from(2)
             }
         },
