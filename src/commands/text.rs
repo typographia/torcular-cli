@@ -235,6 +235,164 @@ pub(crate) fn tables_cli(path: &str, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn emit_markdown(
+    path: &str,
+    page_number: Option<u32>,
+    page_filter: &Option<std::collections::BTreeSet<u32>>,
+    args: &[String],
+) -> ExitCode {
+    use std::fmt::Write as _;
+    let loaded = match torcular_engine::Document::open_path_with(path, &engine_options(args)) {
+        Ok(document) => document,
+        Err(error) => {
+            eprintln!("torcular text: {path}: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let document = match loaded.graph() {
+        Ok(graph) => graph,
+        Err(error) => {
+            eprintln!("torcular text: {path}: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let info = torcular_content::DocumentInfo {
+        version: loaded.version().to_string(),
+        pages: loaded.pages().to_vec(),
+        diagnostics: Vec::new(),
+    };
+    const PT: f64 = 1_000_000.0;
+    let mut body_size = 10.0f64;
+    let mut size_counts: std::collections::BTreeMap<i64, usize> = std::collections::BTreeMap::new();
+    let mut pages_layout = Vec::new();
+    for page in &info.pages {
+        if page_number.is_some_and(|number| page.index != number)
+            || page_filter
+                .as_ref()
+                .is_some_and(|filter| !filter.contains(&page.index))
+        {
+            continue;
+        }
+        let mut interpreter = torcular_content::Interpreter::for_page(
+            &document,
+            page.object_id,
+            page.index,
+            page.page_box.clone(),
+        );
+        if interpreter.run_page(&document, page.object_id).is_err() {
+            eprintln!("warning: page {}: cannot interpret page", page.index);
+            continue;
+        }
+        let (layout, display) = interpreter.finish_page();
+        let height_pt = (page.page_box.crop.top - page.page_box.crop.bottom) as f64 / PT;
+        let (paragraphs, _, source_lines) =
+            torcular_layout::build_paragraphs_full(&layout, height_pt);
+        for paragraph in &paragraphs {
+            if paragraph.class == torcular_layout::SemClass::Body {
+                let key = (paragraph.size_pt * 4.0).round() as i64;
+                *size_counts.entry(key).or_insert(0) += 1;
+            }
+        }
+        pages_layout.push((page.index, paragraphs, source_lines, torcular_content::page_rules(&display)));
+    }
+    if let Some((key, _)) = size_counts.iter().max_by_key(|(_, count)| **count) {
+        body_size = *key as f64 / 4.0;
+    }
+    let mut output = String::new();
+    let mut first_page = true;
+    for (page_index, paragraphs, source_lines, rules) in &pages_layout {
+        let mut page_out = String::new();
+        for (paragraph, lines) in paragraphs.iter().zip(source_lines) {
+            use torcular_layout::SemClass;
+            if matches!(
+                paragraph.class,
+                SemClass::Header | SemClass::Footer | SemClass::Abandon
+            ) {
+                continue;
+            }
+            if paragraph.line_anchored && lines.len() >= 2 {
+                let grid = torcular_layout::grid_from_rules_and_text(
+                    paragraph.region,
+                    rules,
+                    lines,
+                );
+                if let Some(cells) = grid
+                    .as_ref()
+                    .and_then(|grid| table_grid_cells(grid, lines))
+                    .or_else(|| table_cells_from_lines(lines))
+                {
+                    if !cells.is_empty() {
+                        let columns = cells.iter().map(Vec::len).max().unwrap_or(0);
+                        for (row_index, row) in cells.iter().enumerate() {
+                            let row_text: Vec<String> = (0..columns)
+                                .map(|column| {
+                                    row.get(column)
+                                        .map(|text| markdown_cell(text))
+                                        .unwrap_or_default()
+                                })
+                                .collect();
+                            let _ = writeln!(page_out, "| {} |", row_text.join(" | "));
+                            if row_index == 0 {
+                                let sep: Vec<&str> = (0..columns).map(|_| "---").collect();
+                                let _ = writeln!(page_out, "| {} |", sep.join(" | "));
+                            }
+                        }
+                        page_out.push('\n');
+                        continue;
+                    }
+                }
+            }
+            let text = paragraph.text.display_text();
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match paragraph.class {
+                SemClass::Heading => {
+                    let ratio = if body_size > 0.0 {
+                        paragraph.size_pt / body_size
+                    } else {
+                        1.0
+                    };
+                    let marker = if ratio >= 1.6 {
+                        "#"
+                    } else if ratio >= 1.25 {
+                        "##"
+                    } else {
+                        "###"
+                    };
+                    let _ = writeln!(page_out, "{marker} {trimmed}\n");
+                }
+                SemClass::ListItem => {
+                    let _ = writeln!(page_out, "- {trimmed}\n");
+                }
+                SemClass::Code => {
+                    let _ = writeln!(page_out, "```\n{trimmed}\n```\n");
+                }
+                SemClass::Caption => {
+                    let _ = writeln!(page_out, "*{}*\n", trimmed.replace('*', "\\*"));
+                }
+                SemClass::Formula => {
+                    let _ = writeln!(page_out, "$$ {trimmed} $$\n");
+                }
+                _ => {
+                    let _ = writeln!(page_out, "{trimmed}\n");
+                }
+            }
+        }
+        if page_out.trim().is_empty() {
+            continue;
+        }
+        if !first_page {
+            output.push_str("---\n\n");
+        }
+        first_page = false;
+        output.push_str(&page_out);
+    }
+    print!("{output}");
+    ExitCode::SUCCESS
+}
+
 fn table_grid_cells(
     grid: &torcular_layout::TableGrid,
     lines: &[torcular_layout::SourceLine],
@@ -1058,9 +1216,14 @@ pub(crate) fn extract_text(path: &str, page_number: Option<u32>, args: &[String]
     let map = args.iter().any(|arg| arg == "--map");
     let blocks = args.iter().any(|arg| arg == "--blocks");
     let chunks = args.iter().any(|arg| arg == "--chunks");
+    let markdown = args.iter().any(|arg| arg == "--markdown");
     let plain_output = !json && !map && !blocks && !chunks;
     if json && map || chunks && (json || map || blocks) {
         eprintln!("torcular text: --json, --map and --chunks cannot be combined");
+        return ExitCode::from(2);
+    }
+    if markdown && (json || map || blocks || chunks) {
+        eprintln!("torcular text: --markdown cannot be combined with other output modes");
         return ExitCode::from(2);
     }
     if blocks && !map {
@@ -1075,6 +1238,9 @@ pub(crate) fn extract_text(path: &str, page_number: Option<u32>, args: &[String]
             return ExitCode::from(2);
         }
     };
+    if markdown {
+        return emit_markdown(path, page_number, &page_filter, args);
+    }
     let order = match parse_text_order(args) {
         Ok(order) => order,
         Err(message) => {

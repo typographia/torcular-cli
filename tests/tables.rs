@@ -52,3 +52,25 @@ fn tables_json_csv_and_markdown_include_grid_cells() {
         .expect("run tables with conflicting formats");
     assert_eq!(conflict.status.code(), Some(2));
 }
+
+#[test]
+fn text_markdown_outputs_tables_and_rejects_mode_conflicts() {
+    let output = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("text")
+        .arg(fixture())
+        .arg("--markdown")
+        .output()
+        .expect("run text --markdown");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let markdown = String::from_utf8_lossy(&output.stdout);
+    assert!(markdown.contains("| --- |"), "{markdown}");
+    assert!(markdown.contains("code postal"), "{markdown}");
+    let conflict = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("text")
+        .arg(fixture())
+        .arg("--markdown")
+        .arg("--json")
+        .output()
+        .expect("run text --markdown --json");
+    assert_eq!(conflict.status.code(), Some(2));
+}
