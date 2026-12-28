@@ -811,6 +811,32 @@ pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
         },
         None => None,
     };
+    let tsa_key_path = flag_value(args, "--tsa-key");
+    let tsa_cert_path = flag_value(args, "--tsa-cert");
+    let (tsa_key_pkcs8_pem, tsa_cert_pem) = match (tsa_key_path, tsa_cert_path) {
+        (Some(key_path), Some(cert_path)) => {
+            let key = match std::fs::read_to_string(key_path) {
+                Ok(pem) => pem,
+                Err(error) => {
+                    eprintln!("torcular signatures: {key_path}: {error}");
+                    return ExitCode::from(2);
+                }
+            };
+            let cert = match std::fs::read_to_string(cert_path) {
+                Ok(pem) => pem,
+                Err(error) => {
+                    eprintln!("torcular signatures: {cert_path}: {error}");
+                    return ExitCode::from(2);
+                }
+            };
+            (Some(key), Some(cert))
+        }
+        (None, None) => (None, None),
+        _ => {
+            eprintln!("torcular signatures: --tsa-key and --tsa-cert must be supplied together");
+            return ExitCode::from(2);
+        }
+    };
     let request = torcular_engine::SignRequest {
         key_pkcs8_pem: key_pem,
         cert_pem,
@@ -820,6 +846,8 @@ pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
         field: flag_value(args, "--field").map(str::to_string),
         rect,
         name: flag_value(args, "--name").map(str::to_string),
+        tsa_key_pkcs8_pem,
+        tsa_cert_pem,
     };
     let document = match torcular_engine::Document::open_with(bytes, &engine_options(args)) {
         Ok(document) => document,

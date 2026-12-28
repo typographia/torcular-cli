@@ -151,3 +151,56 @@ fn signs_with_visible_widget_and_options() {
     assert_eq!(entry["contact_info"], "ops@example.org");
     std::fs::remove_file(&output_path).ok();
 }
+
+#[test]
+fn signs_with_local_timestamp_authority() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fixture = root.join("../torcular-content/tests/fixtures/a11y_160f.pdf");
+    let key = root.join("../torcular-write/tests/fixtures/sign_rsa_key.pem");
+    let cert = root.join("../torcular-write/tests/fixtures/sign_rsa_cert.pem");
+    let tsa_key = root.join("../torcular-write/tests/fixtures/sign_ec256_key.pem");
+    let tsa_cert = root.join("../torcular-write/tests/fixtures/sign_ec256_cert.pem");
+    let output_path = std::env::temp_dir().join(format!(
+        "torcular-signed-timestamp-{}.pdf",
+        std::process::id()
+    ));
+    let output = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("signatures")
+        .arg(&fixture)
+        .arg("--sign")
+        .arg(&key)
+        .arg("--cert")
+        .arg(&cert)
+        .arg("--tsa-key")
+        .arg(&tsa_key)
+        .arg("--tsa-cert")
+        .arg(&tsa_cert)
+        .arg("--out")
+        .arg(&output_path)
+        .output()
+        .expect("run torcular signatures --sign --tsa-key");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = signatures(&output_path);
+    assert_eq!(report["signatures"][0]["verified"], true);
+    assert_eq!(report["signatures"][0]["verification"]["status"], "verified");
+
+    let missing_cert = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("signatures")
+        .arg(&fixture)
+        .arg("--sign")
+        .arg(&key)
+        .arg("--cert")
+        .arg(&cert)
+        .arg("--tsa-key")
+        .arg(&tsa_key)
+        .arg("--out")
+        .arg(&output_path)
+        .output()
+        .expect("run torcular signatures with incomplete TSA options");
+    assert_eq!(missing_cert.status.code(), Some(2));
+    std::fs::remove_file(&output_path).ok();
+}

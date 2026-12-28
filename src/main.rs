@@ -59,6 +59,7 @@ Usage:
   torcular signatures <file> --sign KEY.pem [--cert CERT.pem] --out PDF
                     [--reason R] [--location L] [--contact C] [--field NAME]
                     [--name FIELD] [--rect L,B,R,T]
+                    [--tsa-key KEY.pem --tsa-cert CERT.pem]  (PAdES B-T)
   torcular preflight <file>             PDF/A-lite preflight and structural audit
                     [--profile audit|pdfa-1|pdfa-2|pdfa-3] [--json]
   torcular optimize <in> --out OUT.pdf  full rewrite/compaction (gc, stream dedupe,
