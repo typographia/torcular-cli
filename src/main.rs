@@ -22,7 +22,7 @@ Usage:
                      [--dylib LIB] [--threads N] [--out regions.json]
                      [--analysis-out analysis.json]
                      [--draw out.svg|out.png] [--pages N[-M],...]
-  torcular text <file> [page]           extract line text (M1)
+  torcular text <file|-> [page]        extract line text (M1)
                      [--json | --jsonl | --map [--blocks] | --chunks | --markdown] [--font-dir DIR] [--pages N[-M],...]
                      [--order pdfium|structure|pdfcraft] [--eager] [--xfa-no-wrap-fixed]
                      [--pubsec-key PEM|PFX] [--pubsec-key-password PASSWORD]

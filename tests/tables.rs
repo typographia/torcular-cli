@@ -126,3 +126,39 @@ fn text_jsonl_and_directory_batch_emit_one_record_per_line() {
     assert_eq!(conflict.status.code(), Some(2));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn text_reads_pdf_bytes_from_stdin() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let basic = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../torcular-web/tests/fixtures/basicapi.pdf");
+    let bytes = std::fs::read(&basic).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("text")
+        .arg("-")
+        .arg("--jsonl")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn torcular text -");
+    child.stdin.take().unwrap().write_all(&bytes).unwrap();
+    let output = child.wait_with_output().expect("wait torcular text -");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let lines = String::from_utf8_lossy(&output.stdout);
+    let parsed: Vec<serde_json::Value> = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("json line"))
+        .collect();
+    assert!(!parsed.is_empty());
+    assert!(parsed.iter().all(|record| record["file"] == "<stdin>"));
+    assert!(parsed.iter().any(|record| record["text"].as_str() == Some("Table Of Content")));
+    let markdown = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("text")
+        .arg("-")
+        .arg("--markdown")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run text - --markdown");
+    assert_eq!(markdown.status.code(), Some(2));
+}

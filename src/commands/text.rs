@@ -1265,6 +1265,42 @@ pub(crate) fn extract_text(path: &str, page_number: Option<u32>, args: &[String]
             return ExitCode::from(2);
         }
     };
+    if path == "-" {
+        if markdown {
+            eprintln!("torcular text: --markdown does not support stdin input");
+            return ExitCode::from(2);
+        }
+        let mut bytes = Vec::new();
+        if let Err(error) = std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut bytes) {
+            eprintln!("torcular text: <stdin>: {error}");
+            return ExitCode::from(1);
+        }
+        let document = match torcular_engine::Document::open_with(bytes, &engine_options(args)) {
+            Ok(document) => document,
+            Err(error) => {
+                eprintln!("torcular text: <stdin>: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        let graph = match document.graph() {
+            Ok(graph) => graph,
+            Err(error) => {
+                eprintln!("torcular text: <stdin>: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        return emit_text_pages(
+            "<stdin>",
+            &graph,
+            document.pages(),
+            page_number,
+            &page_filter,
+            json,
+            map,
+            blocks,
+            args,
+        );
+    }
     if markdown {
         return emit_markdown(path, page_number, &page_filter, args);
     }
