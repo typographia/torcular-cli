@@ -193,6 +193,10 @@ fn signs_with_local_timestamp_authority() {
     let report = signatures(&output_path);
     assert_eq!(report["signatures"][0]["verified"], true);
     assert_eq!(report["signatures"][0]["verification"]["status"], "verified");
+    assert_eq!(
+        report["signatures"][0]["verification"]["signature_timestamp_verified"],
+        true
+    );
 
     let missing_cert = Command::new(env!("CARGO_BIN_EXE_torcular"))
         .arg("signatures")

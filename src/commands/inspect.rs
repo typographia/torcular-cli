@@ -655,6 +655,9 @@ pub(crate) fn show_signatures(path: &str, args: &[String]) -> ExitCode {
                 "certificate_trusted": verification.certificate_trusted,
                 "trust_error": verification.trust_error,
                 "signer_sha256": verification.signer_sha256,
+                "signature_timestamp_verified": verification.signature_timestamp_verified,
+                "signature_timestamp_error": verification.signature_timestamp_error,
+                "signature_timestamp_signer_sha256": verification.signature_timestamp_signer_sha256,
             },
         })
     };
