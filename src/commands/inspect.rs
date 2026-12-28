@@ -693,6 +693,17 @@ pub(crate) fn show_signatures(path: &str, args: &[String]) -> ExitCode {
 }
 
 pub(crate) fn show_forms(path: &str, args: &[String]) -> ExitCode {
+    if flag_value(args, "--edit").is_some() {
+        #[cfg(feature = "edit")]
+        {
+            return crate::commands::edit_form_fields(path, args);
+        }
+        #[cfg(not(feature = "edit"))]
+        {
+            eprintln!("torcular forms: built without `edit` feature; rebuild with --features edit");
+            return ExitCode::from(2);
+        }
+    }
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) => {

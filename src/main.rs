@@ -45,7 +45,10 @@ Usage:
   torcular forms <file>                 list AcroForm fields and their /AA scripts
                      [--json] [--xfdf-out FILE | --xfdf-in FILE --out PDF]
                      [--rv-appearance --out PDF]
-                     [--json]
+                     --edit SPEC.json --out PDF [--flatten] [--incremental] [--json]
+                                        add/remove/update fields (flags, labels, /DA,
+                                        colors, choice items, captions, icons, actions)
+                                        and values from a JSON spec
   torcular signatures <file>            list signature fields and verify detached CMS
                     [--json] [--trust-store FILE] [--ocsp DER]...
                     [--trust-sha256 HASH]...
@@ -325,7 +328,9 @@ fn main() -> ExitCode {
         Some("forms") => match args.get(1) {
             Some(path) => show_forms(path, &args),
             None => {
-                eprintln!("usage: torcular forms <file> [--json] [--xfdf-out FILE | --xfdf-in FILE --out PDF]");
+                eprintln!(
+                    "usage: torcular forms <file> [--json] [--xfdf-out FILE | --xfdf-in FILE --out PDF] | --edit SPEC.json --out PDF"
+                );
                 ExitCode::from(2)
             }
         },
