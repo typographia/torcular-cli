@@ -60,6 +60,7 @@ Usage:
                     [--reason R] [--location L] [--contact C] [--field NAME]
                     [--name FIELD] [--rect L,B,R,T]
                     [--tsa-key KEY.pem --tsa-cert CERT.pem]  (PAdES B-T)
+                    [--dss-cert FILE]... [--dss-ocsp FILE]... [--dss-crl FILE]...
   torcular preflight <file>             PDF/A-lite preflight and structural audit
                     [--profile audit|pdfa-1|pdfa-2|pdfa-3] [--json]
   torcular optimize <in> --out OUT.pdf  full rewrite/compaction (gc, stream dedupe,

@@ -175,6 +175,8 @@ fn signs_with_local_timestamp_authority() {
         .arg(&tsa_key)
         .arg("--tsa-cert")
         .arg(&tsa_cert)
+        .arg("--dss-cert")
+        .arg(&tsa_cert)
         .arg("--out")
         .arg(&output_path)
         .output()
@@ -184,6 +186,10 @@ fn signs_with_local_timestamp_authority() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let signed = std::fs::read(&output_path).expect("signed");
+    let parsed = torcular_syntax::lopdf::Document::load_mem(&signed).expect("parse signed");
+    let catalog = parsed.catalog().expect("catalog");
+    assert!(catalog.get(b"DSS").is_ok(), "DSS missing");
     let report = signatures(&output_path);
     assert_eq!(report["signatures"][0]["verified"], true);
     assert_eq!(report["signatures"][0]["verification"]["status"], "verified");

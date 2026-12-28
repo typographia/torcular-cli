@@ -837,6 +837,33 @@ pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let read_dss_files = |flag: &str| -> Result<Vec<Vec<u8>>, String> {
+        flag_values(args, flag)
+            .into_iter()
+            .map(|path| std::fs::read(path).map_err(|error| format!("{path}: {error}")))
+            .collect()
+    };
+    let dss_certs = match read_dss_files("--dss-cert") {
+        Ok(files) => files,
+        Err(error) => {
+            eprintln!("torcular signatures: --dss-cert: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let dss_ocsps = match read_dss_files("--dss-ocsp") {
+        Ok(files) => files,
+        Err(error) => {
+            eprintln!("torcular signatures: --dss-ocsp: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let dss_crls = match read_dss_files("--dss-crl") {
+        Ok(files) => files,
+        Err(error) => {
+            eprintln!("torcular signatures: --dss-crl: {error}");
+            return ExitCode::from(2);
+        }
+    };
     let request = torcular_engine::SignRequest {
         key_pkcs8_pem: key_pem,
         cert_pem,
@@ -856,13 +883,34 @@ pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let signed = match document.sign(&request) {
+    let mut signed = match document.sign(&request) {
         Ok(signed) => signed,
         Err(error) => {
             eprintln!("torcular signatures: {path}: {error}");
             return ExitCode::from(2);
         }
     };
+    if !dss_certs.is_empty() || !dss_ocsps.is_empty() || !dss_crls.is_empty() {
+        let data = torcular_engine::ValidationData {
+            certs: dss_certs,
+            ocsps: dss_ocsps,
+            crls: dss_crls,
+        };
+        let signed_document = match torcular_engine::Document::open(signed.clone()) {
+            Ok(document) => document,
+            Err(error) => {
+                eprintln!("torcular signatures: {path}: {error}");
+                return ExitCode::from(2);
+            }
+        };
+        signed = match signed_document.embed_validation_data(&data) {
+            Ok(embedded) => embedded,
+            Err(error) => {
+                eprintln!("torcular signatures: {path}: {error}");
+                return ExitCode::from(2);
+            }
+        };
+    }
     if let Err(error) = std::fs::write(output_path, &signed) {
         eprintln!("torcular signatures: {output_path}: {error}");
         return ExitCode::from(2);
