@@ -576,6 +576,13 @@ pub(crate) fn show_signatures(path: &str, args: &[String]) -> ExitCode {
         }
     };
     let pinned = flag_values(args, "--trust-sha256");
+    let dss = match document.dss_validation_data() {
+        Ok(data) => data,
+        Err(error) => {
+            eprintln!("torcular signatures: {path}: DSS: {error}");
+            return ExitCode::from(1);
+        }
+    };
     let trust: Box<dyn torcular_content::SignatureTrustProvider> =
         if let Some(path) = flag_value(args, "--trust-store") {
             let pem = match std::fs::read_to_string(path) {
@@ -600,7 +607,14 @@ pub(crate) fn show_signatures(path: &str, args: &[String]) -> ExitCode {
                             }
                         }
                     }
-                    Box::new(store.with_ocsp(responses))
+                    let store = store.with_ocsp(responses);
+                    match store.with_dss(&dss) {
+                        Ok(store) => Box::new(store),
+                        Err(error) => {
+                            eprintln!("torcular signatures: {path}: DSS: {error}");
+                            return ExitCode::from(1);
+                        }
+                    }
                 }
                 Err(error) => {
                     eprintln!("torcular signatures: {path}: {error}");
@@ -648,6 +662,11 @@ pub(crate) fn show_signatures(path: &str, args: &[String]) -> ExitCode {
         let report = serde_json::json!({
             "schema": "torcular.signatures.v2",
             "file_len": file_len,
+            "dss": {
+                "certs": dss.certs.len(),
+                "ocsps": dss.ocsps.len(),
+                "crls": dss.crls.len(),
+            },
             "signatures": signatures.iter().map(entry).collect::<Vec<_>>(),
         });
         return match print_json_pretty(&report) {
