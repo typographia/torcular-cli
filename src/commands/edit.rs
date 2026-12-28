@@ -1114,6 +1114,7 @@ pub(crate) fn redact_command(args: &[String]) -> ExitCode {
             "pages_touched": report.pages_touched,
             "operations_removed": report.operations_removed,
             "annotations_removed": report.annotations_removed,
+            "vector_paths_removed": report.vector_paths_removed,
             "objects_removed": report.objects_removed,
             "saved_incrementally": report.saved_incrementally,
         });
@@ -1126,10 +1127,11 @@ pub(crate) fn redact_command(args: &[String]) -> ExitCode {
         }
     } else {
         println!(
-            "pages: {}  operations: {}  annotations: {}  objects: {}  save: {}",
+            "pages: {}  operations: {}  annotations: {}  paths: {}  objects: {}  save: {}",
             report.pages_touched,
             report.operations_removed,
             report.annotations_removed,
+            report.vector_paths_removed,
             report.objects_removed,
             if report.saved_incrementally {
                 "incremental"
