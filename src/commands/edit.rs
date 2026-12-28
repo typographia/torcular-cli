@@ -173,6 +173,7 @@ pub(crate) fn verify_output(path: &str, placements: &[serde_json::Value]) -> Res
     Ok(())
 }
 
+#[cfg(feature = "edit")]
 pub(crate) fn pages_usage() -> ExitCode {
     eprintln!("usage: torcular pages <in> --extract|--remove SPEC --out OUT.pdf");
     eprintln!("       torcular pages <in> --rotate DEG --pages SPEC --out OUT.pdf");
@@ -181,7 +182,7 @@ pub(crate) fn pages_usage() -> ExitCode {
     ExitCode::from(2)
 }
 
-
+#[cfg(feature = "edit")]
 pub(crate) fn pages_write(output: &str, bytes: Vec<u8>) -> ExitCode {
     match std::fs::write(output, bytes) {
         Ok(()) => ExitCode::SUCCESS,
@@ -192,17 +193,23 @@ pub(crate) fn pages_write(output: &str, bytes: Vec<u8>) -> ExitCode {
     }
 }
 
-
+#[cfg(feature = "edit")]
 pub(crate) fn pages_command(args: &[String]) -> ExitCode {
     let extract = flag_value(args, "--extract");
     let remove = flag_value(args, "--remove");
     let rotate = flag_value(args, "--rotate");
     let move_from = flag_value(args, "--move");
     let merge_at = args.iter().position(|arg| arg == "--merge");
-    let operations = [extract.is_some(), remove.is_some(), rotate.is_some(), move_from.is_some(), merge_at.is_some()]
-        .into_iter()
-        .filter(|present| *present)
-        .count();
+    let operations = [
+        extract.is_some(),
+        remove.is_some(),
+        rotate.is_some(),
+        move_from.is_some(),
+        merge_at.is_some(),
+    ]
+    .into_iter()
+    .filter(|present| *present)
+    .count();
     if operations != 1 {
         eprintln!("torcular pages: exactly one of --extract, --remove, --rotate, --move or --merge is required");
         return pages_usage();
@@ -247,7 +254,11 @@ pub(crate) fn pages_command(args: &[String]) -> ExitCode {
         };
     }
 
-    let Some(input) = args.get(1).map(String::as_str).filter(|arg| !arg.starts_with('-')) else {
+    let Some(input) = args
+        .get(1)
+        .map(String::as_str)
+        .filter(|arg| !arg.starts_with('-'))
+    else {
         eprintln!("torcular pages: missing input file");
         return pages_usage();
     };
@@ -264,7 +275,8 @@ pub(crate) fn pages_command(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        let document = match torcular_engine::Document::open_path_with(input, &engine_options(args)) {
+        let document = match torcular_engine::Document::open_path_with(input, &engine_options(args))
+        {
             Ok(document) => document,
             Err(error) => {
                 eprintln!("torcular pages: {input}: {error}");
@@ -288,7 +300,8 @@ pub(crate) fn pages_command(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        let document = match torcular_engine::Document::open_path_with(input, &engine_options(args)) {
+        let document = match torcular_engine::Document::open_path_with(input, &engine_options(args))
+        {
             Ok(document) => document,
             Err(error) => {
                 eprintln!("torcular pages: {input}: {error}");
@@ -324,7 +337,8 @@ pub(crate) fn pages_command(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        let document = match torcular_engine::Document::open_path_with(input, &engine_options(args)) {
+        let document = match torcular_engine::Document::open_path_with(input, &engine_options(args))
+        {
             Ok(document) => document,
             Err(error) => {
                 eprintln!("torcular pages: {input}: {error}");
@@ -360,7 +374,8 @@ pub(crate) fn pages_command(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        let document = match torcular_engine::Document::open_path_with(input, &engine_options(args)) {
+        let document = match torcular_engine::Document::open_path_with(input, &engine_options(args))
+        {
             Ok(document) => document,
             Err(error) => {
                 eprintln!("torcular pages: {input}: {error}");
@@ -380,7 +395,7 @@ pub(crate) fn pages_command(args: &[String]) -> ExitCode {
     pages_usage()
 }
 
-
+#[cfg(feature = "edit")]
 pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
     let Some(key_path) = flag_value(args, "--sign") else {
         eprintln!("torcular signatures: --sign KEY.pem is required");
@@ -470,6 +485,7 @@ pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[cfg(feature = "edit")]
 pub(crate) fn show_annotate(path: &str, args: &[String]) -> ExitCode {
     let Some(spec_path) = flag_value(args, "--json") else {
         eprintln!("torcular annotate: --json SPEC is required");
@@ -524,7 +540,7 @@ pub(crate) fn show_annotate(path: &str, args: &[String]) -> ExitCode {
     }
 }
 
-
+#[cfg(feature = "edit")]
 pub(crate) fn redact_command(args: &[String]) -> ExitCode {
     let Some(path) = args.get(1) else {
         eprintln!(
@@ -625,14 +641,20 @@ pub(crate) fn redact_command(args: &[String]) -> ExitCode {
             report.operations_removed,
             report.annotations_removed,
             report.objects_removed,
-            if report.saved_incrementally { "incremental" } else { "full" }
+            if report.saved_incrementally {
+                "incremental"
+            } else {
+                "full"
+            }
         );
     }
     ExitCode::SUCCESS
 }
 
-
-pub(crate) fn parse_redaction_region(spec: &str) -> Option<torcular_write::redact::RedactionRegion> {
+#[cfg(feature = "edit")]
+pub(crate) fn parse_redaction_region(
+    spec: &str,
+) -> Option<torcular_write::redact::RedactionRegion> {
     let (page, box_) = spec.split_once(':')?;
     let page = page.trim().parse::<u32>().ok()?;
     let values: Vec<f64> = box_
@@ -647,7 +669,6 @@ pub(crate) fn parse_redaction_region(spec: &str) -> Option<torcular_write::redac
         rect: [values[0], values[1], values[2], values[3]],
     })
 }
-
 
 pub(crate) fn metadata_command(args: &[String]) -> ExitCode {
     let Some(path) = args.get(1) else {
@@ -739,56 +760,67 @@ pub(crate) fn metadata_command(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let Some(out) = out else {
-        eprintln!("torcular metadata: --out PDF is required when writing");
-        return ExitCode::from(2);
-    };
-    let mut edits = torcular_write::metadata::InfoEdits::default();
-    for spec in &sets {
-        let Some((key, value)) = spec.split_once('=') else {
-            eprintln!("torcular metadata: --set expects Key=Value, got {spec:?}");
+    #[cfg(not(feature = "edit"))]
+    {
+        let _ = (&sets, &set_xmp_path, sync, out);
+        eprintln!(
+            "torcular metadata: writing metadata requires the `edit` feature; built without `edit` feature; rebuild with --features edit"
+        );
+        ExitCode::from(2)
+    }
+    #[cfg(feature = "edit")]
+    {
+        let Some(out) = out else {
+            eprintln!("torcular metadata: --out PDF is required when writing");
             return ExitCode::from(2);
         };
-        match key {
-            "Title" => edits.title = Some(value.to_string()),
-            "Author" => edits.author = Some(value.to_string()),
-            "Subject" => edits.subject = Some(value.to_string()),
-            "Keywords" => edits.keywords = Some(value.to_string()),
-            "Creator" => edits.creator = Some(value.to_string()),
-            "Producer" => edits.producer = Some(value.to_string()),
-            "CreationDate" => edits.creation_date = Some(value.to_string()),
-            "ModDate" | "ModificationDate" => edits.modification_date = Some(value.to_string()),
-            _ => {
-                edits.custom.insert(key.to_string(), value.to_string());
+        let mut edits = torcular_write::metadata::InfoEdits::default();
+        for spec in &sets {
+            let Some((key, value)) = spec.split_once('=') else {
+                eprintln!("torcular metadata: --set expects Key=Value, got {spec:?}");
+                return ExitCode::from(2);
+            };
+            match key {
+                "Title" => edits.title = Some(value.to_string()),
+                "Author" => edits.author = Some(value.to_string()),
+                "Subject" => edits.subject = Some(value.to_string()),
+                "Keywords" => edits.keywords = Some(value.to_string()),
+                "Creator" => edits.creator = Some(value.to_string()),
+                "Producer" => edits.producer = Some(value.to_string()),
+                "CreationDate" => edits.creation_date = Some(value.to_string()),
+                "ModDate" | "ModificationDate" => edits.modification_date = Some(value.to_string()),
+                _ => {
+                    edits.custom.insert(key.to_string(), value.to_string());
+                }
             }
         }
-    }
-    let xmp_text = match set_xmp_path {
-        Some(packet_path) => match std::fs::read_to_string(packet_path) {
-            Ok(text) => Some(text),
+        let xmp_text = match set_xmp_path {
+            Some(packet_path) => match std::fs::read_to_string(packet_path) {
+                Ok(text) => Some(text),
+                Err(error) => {
+                    eprintln!("torcular metadata: {packet_path}: {error}");
+                    return ExitCode::from(2);
+                }
+            },
+            None => None,
+        };
+        let written = document.apply_metadata(&torcular_engine::MetadataEdit {
+            info: &edits,
+            xmp: xmp_text.as_deref(),
+            sync_xmp: sync,
+        });
+        match written {
+            Ok(bytes) => match std::fs::write(out, bytes) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("torcular metadata: {out}: {error}");
+                    ExitCode::from(2)
+                }
+            },
             Err(error) => {
-                eprintln!("torcular metadata: {packet_path}: {error}");
-                return ExitCode::from(2);
-            }
-        },
-        None => None,
-    };
-    let written = document.apply_metadata(&torcular_engine::MetadataEdit {
-        info: &edits,
-        xmp: xmp_text.as_deref(),
-        sync_xmp: sync,
-    });
-    match written {
-        Ok(bytes) => match std::fs::write(out, bytes) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("torcular metadata: {out}: {error}");
+                eprintln!("torcular metadata: {error}");
                 ExitCode::from(2)
             }
-        },
-        Err(error) => {
-            eprintln!("torcular metadata: {error}");
-            ExitCode::from(2)
         }
     }
 }

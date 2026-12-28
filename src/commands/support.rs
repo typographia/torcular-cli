@@ -24,7 +24,10 @@ pub(crate) fn pubsec_recipient_key_password(args: &[String]) -> Option<String> {
 }
 
 fn decode_hex_id(text: &str) -> Option<Vec<u8>> {
-    let text = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
+    let text = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
     if text.is_empty() || text.len() % 2 != 0 {
         return None;
     }
@@ -70,6 +73,7 @@ pub(crate) fn engine_options(args: &[String]) -> torcular_engine::OpenOptions {
 }
 
 /// `Full` unless the caller asked for `--incremental`.
+#[cfg(feature = "edit")]
 pub(crate) fn save_mode(incremental: bool) -> torcular_engine::SaveMode {
     if incremental {
         torcular_engine::SaveMode::Incremental

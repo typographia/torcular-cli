@@ -138,9 +138,9 @@ matters more than peak memory.
 `render`, `write`, `pages`, `overlay`, `translate` and `translate-dual` are wired.
 ";
 
-mod layout_decoder;
 #[cfg(any(feature = "layout-head", test))]
 mod layout_args;
+mod layout_decoder;
 #[cfg(any(feature = "layout-head", test))]
 mod layout_draw;
 #[cfg(any(feature = "layout-head", test))]
@@ -285,7 +285,20 @@ fn main() -> ExitCode {
             }
         },
         Some("annotate") => match args.get(1) {
-            Some(path) => show_annotate(path, &args),
+            Some(path) => {
+                #[cfg(feature = "edit")]
+                {
+                    show_annotate(path, &args)
+                }
+                #[cfg(not(feature = "edit"))]
+                {
+                    let _ = path;
+                    eprintln!(
+                        "torcular annotate: built without `edit` feature; rebuild with --features edit"
+                    );
+                    ExitCode::from(2)
+                }
+            }
             None => {
                 eprintln!("usage: torcular annotate <file> --json SPEC --out PDF [--incremental]");
                 ExitCode::from(2)
@@ -299,7 +312,20 @@ fn main() -> ExitCode {
             }
         },
         Some("signatures") => match args.get(1) {
-            Some(path) if args.iter().any(|arg| arg == "--sign") => sign_pdf(path, &args),
+            Some(path) if args.iter().any(|arg| arg == "--sign") => {
+                #[cfg(feature = "edit")]
+                {
+                    sign_pdf(path, &args)
+                }
+                #[cfg(not(feature = "edit"))]
+                {
+                    let _ = path;
+                    eprintln!(
+                        "torcular signatures: built without `edit` feature; rebuild with --features edit to sign"
+                    );
+                    ExitCode::from(2)
+                }
+            }
             Some(path) => show_signatures(path, &args),
             None => {
                 eprintln!("usage: torcular signatures <file> [--json] [--sign KEY.pem --cert CERT.pem --out PDF]");
@@ -314,7 +340,20 @@ fn main() -> ExitCode {
             }
         },
         Some("metadata") => metadata_command(&args),
-        Some("redact") => redact_command(&args),
+        Some("redact") => {
+            #[cfg(feature = "edit")]
+            {
+                redact_command(&args)
+            }
+            #[cfg(not(feature = "edit"))]
+            {
+                let _ = &args;
+                eprintln!(
+                    "torcular redact: built without `edit` feature; rebuild with --features edit"
+                );
+                ExitCode::from(2)
+            }
+        }
         Some("structure") => match args.get(1) {
             Some(path) => show_structure(path, &args),
             None => {
@@ -409,7 +448,20 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
-        Some("pages") => pages_command(&args),
+        Some("pages") => {
+            #[cfg(feature = "edit")]
+            {
+                pages_command(&args)
+            }
+            #[cfg(not(feature = "edit"))]
+            {
+                let _ = &args;
+                eprintln!(
+                    "torcular pages: built without `edit` feature; rebuild with --features edit"
+                );
+                ExitCode::from(2)
+            }
+        }
         Some("export") => match args.get(1) {
             Some(path) => export_pages(path, &args),
             None => {

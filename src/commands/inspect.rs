@@ -630,75 +630,107 @@ pub(crate) fn show_forms(path: &str, args: &[String]) -> ExitCode {
     };
 
     if args.iter().any(|arg| arg == "--rv-appearance") {
-        let Some(output) = flag_value(args, "--out") else {
-            eprintln!("torcular forms: --rv-appearance requires --out <pdf>");
+        #[cfg(not(feature = "edit"))]
+        {
+            eprintln!(
+                "torcular forms: built without `edit` feature; rebuild with --features edit to refresh appearances"
+            );
             return ExitCode::from(2);
-        };
-        let incremental = args.iter().any(|arg| arg == "--incremental");
-        return match document.refresh_form_appearances(incremental) {
-            Ok(bytes) => match std::fs::write(output, bytes) {
-                Ok(()) => ExitCode::SUCCESS,
+        }
+        #[cfg(feature = "edit")]
+        {
+            let Some(output) = flag_value(args, "--out") else {
+                eprintln!("torcular forms: --rv-appearance requires --out <pdf>");
+                return ExitCode::from(2);
+            };
+            let incremental = args.iter().any(|arg| arg == "--incremental");
+            return match document.refresh_form_appearances(incremental) {
+                Ok(bytes) => match std::fs::write(output, bytes) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(error) => {
+                        eprintln!("torcular forms: {output}: {error}");
+                        ExitCode::from(1)
+                    }
+                },
+                Err(error) => {
+                    eprintln!("torcular forms: {error}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+    }
+
+    if let Some(output) = flag_value(args, "--xfdf-out") {
+        #[cfg(not(feature = "edit"))]
+        {
+            let _ = output;
+            eprintln!(
+                "torcular forms: built without `edit` feature; rebuild with --features edit to export XFDF"
+            );
+            return ExitCode::from(2);
+        }
+        #[cfg(feature = "edit")]
+        {
+            let xml = match document.export_xfdf() {
+                Ok(xml) => xml,
+                Err(error) => {
+                    eprintln!("torcular forms: {path}: {error}");
+                    return ExitCode::from(1);
+                }
+            };
+            if output == "-" {
+                print!("{xml}");
+            } else if let Err(error) = std::fs::write(output, xml) {
+                eprintln!("torcular forms: {output}: {error}");
+                return ExitCode::from(1);
+            }
+            return ExitCode::from(0);
+        }
+    }
+
+    if let Some(input) = flag_value(args, "--xfdf-in") {
+        #[cfg(not(feature = "edit"))]
+        {
+            let _ = input;
+            eprintln!(
+                "torcular forms: built without `edit` feature; rebuild with --features edit to import XFDF"
+            );
+            return ExitCode::from(2);
+        }
+        #[cfg(feature = "edit")]
+        {
+            let Some(output) = flag_value(args, "--out") else {
+                eprintln!("torcular forms: --xfdf-in requires --out <pdf>");
+                return ExitCode::from(2);
+            };
+            let xml = match std::fs::read_to_string(input) {
+                Ok(xml) => xml,
+                Err(error) => {
+                    eprintln!("torcular forms: {input}: {error}");
+                    return ExitCode::from(1);
+                }
+            };
+            let flatten = args.iter().any(|arg| arg == "--flatten");
+            let incremental = args.iter().any(|arg| arg == "--incremental");
+            let (filled, applied) = match document.import_xfdf(&xml, flatten, incremental) {
+                Ok(filled) => filled,
+                Err(error) => {
+                    eprintln!("torcular forms: {error}");
+                    return ExitCode::from(1);
+                }
+            };
+            let written = match std::fs::write(output, filled) {
+                Ok(()) => {
+                    println!("wrote {output} ({applied} field(s))");
+                    ExitCode::from(0)
+                }
                 Err(error) => {
                     eprintln!("torcular forms: {output}: {error}");
                     ExitCode::from(1)
                 }
-            },
-            Err(error) => {
-                eprintln!("torcular forms: {error}");
-                ExitCode::from(1)
-            }
-        };
-    }
-
-    if let Some(output) = flag_value(args, "--xfdf-out") {
-        let xml = match document.export_xfdf() {
-            Ok(xml) => xml,
-            Err(error) => {
-                eprintln!("torcular forms: {path}: {error}");
-                return ExitCode::from(1);
-            }
-        };
-        if output == "-" {
-            print!("{xml}");
-        } else if let Err(error) = std::fs::write(output, xml) {
-            eprintln!("torcular forms: {output}: {error}");
-            return ExitCode::from(1);
+            };
+            return written;
         }
-        return ExitCode::from(0);
-    }
-
-    if let Some(input) = flag_value(args, "--xfdf-in") {
-        let Some(output) = flag_value(args, "--out") else {
-            eprintln!("torcular forms: --xfdf-in requires --out <pdf>");
-            return ExitCode::from(2);
-        };
-        let xml = match std::fs::read_to_string(input) {
-            Ok(xml) => xml,
-            Err(error) => {
-                eprintln!("torcular forms: {input}: {error}");
-                return ExitCode::from(1);
-            }
-        };
-        let flatten = args.iter().any(|arg| arg == "--flatten");
-        let incremental = args.iter().any(|arg| arg == "--incremental");
-        let (filled, applied) = match document.import_xfdf(&xml, flatten, incremental) {
-            Ok(filled) => filled,
-            Err(error) => {
-                eprintln!("torcular forms: {error}");
-                return ExitCode::from(1);
-            }
-        };
-        let written = match std::fs::write(output, filled) {
-            Ok(()) => {
-                println!("wrote {output} ({applied} field(s))");
-                ExitCode::from(0)
-            }
-            Err(error) => {
-                eprintln!("torcular forms: {output}: {error}");
-                ExitCode::from(1)
-            }
-        };
-        return written;
     }
 
     forms_listing(&fields, args)
@@ -1669,40 +1701,51 @@ pub(crate) fn show_js(path: &str, args: &[String]) -> ExitCode {
             }
         }
         if let Some(output) = flag_value(args, "--out") {
-            let Ok(result) = &outcome else {
-                return ExitCode::from(1);
-            };
-            let mut assignments: Vec<torcular_write::formfill::FieldValue> = Vec::new();
-            if kind != torcular_js::ActionKind::Validate || result.accepted {
-                for update in &result.updates {
-                    assignments.push(torcular_write::formfill::FieldValue {
-                        name: update.name.clone(),
-                        value: update.value.as_field_string().unwrap_or_default(),
-                    });
-                }
-                if matches!(
-                    kind,
-                    torcular_js::ActionKind::Validate | torcular_js::ActionKind::Calculate
-                ) {
-                    if let Some(value) = result.value_string() {
+            #[cfg(not(feature = "edit"))]
+            {
+                let _ = output;
+                eprintln!(
+                    "torcular js: built without `edit` feature; rebuild with --features edit to write field values"
+                );
+                return ExitCode::from(2);
+            }
+            #[cfg(feature = "edit")]
+            {
+                let Ok(result) = &outcome else {
+                    return ExitCode::from(1);
+                };
+                let mut assignments: Vec<torcular_write::formfill::FieldValue> = Vec::new();
+                if kind != torcular_js::ActionKind::Validate || result.accepted {
+                    for update in &result.updates {
                         assignments.push(torcular_write::formfill::FieldValue {
-                            name: field.name.clone(),
-                            value,
+                            name: update.name.clone(),
+                            value: update.value.as_field_string().unwrap_or_default(),
                         });
                     }
+                    if matches!(
+                        kind,
+                        torcular_js::ActionKind::Validate | torcular_js::ActionKind::Calculate
+                    ) {
+                        if let Some(value) = result.value_string() {
+                            assignments.push(torcular_write::formfill::FieldValue {
+                                name: field.name.clone(),
+                                value,
+                            });
+                        }
+                    }
                 }
-            }
-            match document.fill_forms(&assignments, false, false) {
-                Ok(bytes) => {
-                    if let Err(error) = std::fs::write(output, bytes) {
-                        eprintln!("torcular js: {output}: {error}");
+                match document.fill_forms(&assignments, false, false) {
+                    Ok(bytes) => {
+                        if let Err(error) = std::fs::write(output, bytes) {
+                            eprintln!("torcular js: {output}: {error}");
+                            return ExitCode::from(1);
+                        }
+                        println!("wrote {output} ({} field value(s))", assignments.len());
+                    }
+                    Err(error) => {
+                        eprintln!("torcular js: {error}");
                         return ExitCode::from(1);
                     }
-                    println!("wrote {output} ({} field value(s))", assignments.len());
-                }
-                Err(error) => {
-                    eprintln!("torcular js: {error}");
-                    return ExitCode::from(1);
                 }
             }
         }
