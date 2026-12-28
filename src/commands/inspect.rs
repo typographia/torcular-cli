@@ -272,13 +272,99 @@ pub(crate) fn show_outlines(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let document = match torcular_engine::Document::open_with(bytes, &engine_options(args)) {
+    let document = match torcular_engine::Document::open_with(bytes.clone(), &engine_options(args)) {
         Ok(document) => document,
         Err(err) => {
             eprintln!("torcular outline: {path}: {err}");
             return ExitCode::from(1);
         }
     };
+    if let Some(spec_path) = flag_value(args, "--edit") {
+        #[cfg(not(feature = "edit"))]
+        {
+            let _ = spec_path;
+            eprintln!(
+                "torcular outline: editing bookmarks requires the `edit` feature; rebuild with --features edit"
+            );
+            return ExitCode::from(2);
+        }
+        #[cfg(feature = "edit")]
+        {
+            let Some(output) = flag_value(args, "--out") else {
+                eprintln!("torcular outline: --edit requires --out OUT.pdf");
+                return ExitCode::from(2);
+            };
+            let text = match std::fs::read_to_string(spec_path) {
+                Ok(text) => text,
+                Err(error) => {
+                    eprintln!("torcular outline: {spec_path}: {error}");
+                    return ExitCode::from(1);
+                }
+            };
+            let edits: Vec<torcular_engine::OutlineEdit> = match serde_json::from_str(&text) {
+                Ok(edits) => edits,
+                Err(error) => {
+                    eprintln!("torcular outline: {spec_path}: {error}");
+                    return ExitCode::from(1);
+                }
+            };
+            let incremental = args.iter().any(|arg| arg == "--incremental");
+            let (written, report) = match document.edit_outline(&edits, incremental) {
+                Ok(result) => result,
+                Err(error) => {
+                    eprintln!("torcular outline: {path}: {error}");
+                    return ExitCode::from(1);
+                }
+            };
+            if let Err(error) = std::fs::write(output, &written) {
+                eprintln!("torcular outline: {output}: {error}");
+                return ExitCode::from(1);
+            }
+            if args.iter().any(|arg| arg == "--json") {
+                if let Err(error) = print_json_pretty(&report) {
+                    eprintln!("torcular outline: JSON: {error}");
+                    return ExitCode::from(1);
+                }
+            } else {
+                println!(
+                    "wrote {output} ({} bytes; outline: {} added, {} updated, {} removed, {} moved, {} total)",
+                    written.len(),
+                    report.added,
+                    report.updated,
+                    report.removed,
+                    report.moved,
+                    report.total
+                );
+            }
+            return ExitCode::SUCCESS;
+        }
+    }
+    if args.iter().any(|arg| arg == "--entries") {
+        #[cfg(not(feature = "edit"))]
+        {
+            eprintln!(
+                "torcular outline: --entries requires the `edit` feature; rebuild with --features edit"
+            );
+            return ExitCode::from(2);
+        }
+        #[cfg(feature = "edit")]
+        {
+            let entries = match document.outline_entries() {
+                Ok(entries) => entries,
+                Err(error) => {
+                    eprintln!("torcular outline: {path}: {error}");
+                    return ExitCode::from(1);
+                }
+            };
+            return match print_json_pretty(&entries) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("torcular outline: JSON: {error}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+    }
     match document.outline() {
         Ok(outlines) => print_outlines(path, &outlines, args),
         Err(err) => {

@@ -32,7 +32,9 @@ Usage:
                      [--json] [--font-dir DIR] [--pages N[-M],...]
                      [--order pdfium|structure|pdfcraft]
   torcular outline <file>               list bookmarks/outlines
-                     [--json]
+                     [--json] [--entries]
+  torcular outline <file> --edit SPEC.json --out OUT.pdf
+                     [--incremental] [--json]
   torcular links <file>                 list link annotations
                      [--json]
   torcular annotate <file> --json SPEC --out PDF
