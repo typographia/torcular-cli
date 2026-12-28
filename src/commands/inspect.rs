@@ -1299,6 +1299,59 @@ pub(crate) fn print_a11y_node(node: &torcular_content::a11y::A11yNode, depth: us
 }
 
 #[cfg(feature = "edit")]
+pub(crate) fn auto_tag_command(path: &str, args: &[String]) -> ExitCode {
+    let Some(output_path) = flag_value(args, "--out") else {
+        eprintln!("torcular structure: --autotag requires --out OUT.pdf");
+        return ExitCode::from(2);
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("torcular structure: {path}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let document = match torcular_engine::Document::open(bytes) {
+        Ok(document) => document,
+        Err(error) => {
+            eprintln!("torcular structure: {path}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let incremental = args.iter().any(|arg| arg == "--incremental");
+    let (output, report) = match document.auto_tag(save_mode(incremental)) {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("torcular structure: {path}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(error) = std::fs::write(output_path, &output) {
+        eprintln!("torcular structure: {output_path}: {error}");
+        return ExitCode::from(2);
+    }
+    if args.iter().any(|arg| arg == "--json") {
+        let record = serde_json::json!({
+            "pages_tagged": report.pages_tagged,
+            "elements_created": report.elements_created,
+        });
+        match serde_json::to_string_pretty(&record) {
+            Ok(text) => println!("{text}"),
+            Err(error) => {
+                eprintln!("torcular structure: JSON: {error}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        println!(
+            "pages tagged: {}  elements created: {}",
+            report.pages_tagged, report.elements_created
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(feature = "edit")]
 fn parse_alt_target(spec: &str) -> Result<(u32, u32), String> {
     let Some((page, mcid)) = spec.split_once(':') else {
         return Err(format!("expected PAGE:MCID, got {spec:?}"));
@@ -1400,6 +1453,20 @@ pub(crate) fn alt_text_command(path: &str, args: &[String]) -> ExitCode {
 }
 
 pub(crate) fn show_structure(path: &str, args: &[String]) -> ExitCode {
+    if args.iter().any(|arg| arg == "--autotag") {
+        #[cfg(feature = "edit")]
+        {
+            return auto_tag_command(path, args);
+        }
+        #[cfg(not(feature = "edit"))]
+        {
+            let _ = (path, args);
+            eprintln!(
+                "torcular structure: built without `edit` feature; rebuild with --features edit"
+            );
+            return ExitCode::from(2);
+        }
+    }
     let edits_alt = args
         .iter()
         .any(|arg| arg == "--set-alt" || arg == "--remove-alt");

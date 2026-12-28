@@ -491,7 +491,7 @@ fn main() -> ExitCode {
         Some("structure") => match args.get(1) {
             Some(path) => show_structure(path, &args),
             None => {
-                eprintln!("usage: torcular structure <file> [--json] [--page N]");
+                eprintln!("usage: torcular structure <file> [--json] [--page N] | --autotag --out OUT.pdf [--incremental] [--json] | --set-alt PAGE:MCID=TEXT ... --out OUT.pdf");
                 ExitCode::from(2)
             }
         },

@@ -84,3 +84,65 @@ fn structure_command_sets_and_removes_alt_text() {
     assert_eq!(bad_spec.status.code(), Some(2));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn structure_autotag_adds_a_document_tree_to_an_untagged_pdf() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../torcular-web/tests/fixtures/basicapi.pdf");
+    let dir = std::env::temp_dir().join(format!("torcular-autotag-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tagged = dir.join("tagged.pdf");
+    let output = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("structure")
+        .arg(&fixture)
+        .arg("--autotag")
+        .arg("--out")
+        .arg(&tagged)
+        .arg("--json")
+        .output()
+        .expect("run structure --autotag");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("autotag report JSON");
+    assert!(report["pages_tagged"].as_u64().unwrap() >= 1);
+    let tree = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("structure")
+        .arg(&tagged)
+        .arg("--json")
+        .output()
+        .expect("run structure on tagged");
+    assert!(tree.status.success());
+    let tree_text = String::from_utf8_lossy(&tree.stdout);
+    assert!(tree_text.contains("\"type\": \"Document\""), "{tree_text}");
+    let a11y = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("a11y")
+        .arg(&tagged)
+        .arg("--json")
+        .output()
+        .expect("run a11y on tagged");
+    assert!(a11y.status.success(), "{}", String::from_utf8_lossy(&a11y.stderr));
+    let again = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("structure")
+        .arg(&tagged)
+        .arg("--autotag")
+        .arg("--out")
+        .arg(dir.join("again.pdf"))
+        .arg("--json")
+        .output()
+        .expect("run autotag again");
+    assert!(again.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&again.stdout).expect("JSON");
+    assert_eq!(report["pages_tagged"], 0);
+    let missing_out = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("structure")
+        .arg(&fixture)
+        .arg("--autotag")
+        .output()
+        .expect("run autotag without --out");
+    assert_eq!(missing_out.status.code(), Some(2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
