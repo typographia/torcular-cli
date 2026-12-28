@@ -8,6 +8,7 @@ torcular — a pure-Rust PDF engine
 
 Usage:
   torcular info <file>                 show the header, size and page count (M0)
+  torcular inspect <file>              quick triage; --look reports per-page text/image counts
   torcular display <file> [page]        dump the display IR (draw list) for debugging
                      [--json | --hash | --stats] [--depth N]
   torcular layout dump <file> [page]    dump the layout IR as JSON (M1)
@@ -228,6 +229,13 @@ fn main() -> ExitCode {
             Some(path) => info(path, &args),
             None => {
                 eprintln!("torcular info: missing file");
+                ExitCode::from(2)
+            }
+        },
+        Some("inspect") => match args.get(1) {
+            Some(path) => inspect(path, &args),
+            None => {
+                eprintln!("usage: torcular inspect <file> [--look] [--json]");
                 ExitCode::from(2)
             }
         },

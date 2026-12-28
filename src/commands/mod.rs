@@ -3,6 +3,7 @@
 pub(crate) mod support;
 pub(crate) mod render;
 pub(crate) mod inspect;
+pub(crate) mod inspect_look;
 pub(crate) mod text;
 pub(crate) mod edit;
 #[cfg(feature = "edit")]
@@ -19,6 +20,7 @@ pub(crate) mod xfa;
 pub(crate) use support::*;
 pub(crate) use render::*;
 pub(crate) use inspect::*;
+pub(crate) use inspect_look::*;
 pub(crate) use text::*;
 pub(crate) use edit::*;
 #[cfg(feature = "edit")]
