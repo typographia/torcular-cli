@@ -108,6 +108,12 @@ Usage:
   torcular pages <in> --remove 4 --out OUT.pdf [--incremental]
   torcular pages <in> --rotate 90 --pages 1-3 --out OUT.pdf [--incremental]
   torcular pages <in> --move 7 --to 1 --out OUT.pdf [--incremental]
+  torcular pages <in> --insert-blank [--before N] [--width W] [--height H] --out OUT.pdf
+  torcular pages <in> --import FILE [--pages 1-2] --out OUT.pdf [--incremental]
+  torcular pages <in> --set-labels FILE.json --out OUT.pdf [--incremental]
+  torcular pages <in> --tab-order R|C|S --page N --out OUT.pdf [--incremental]
+  torcular pages <in> --page-action open|close --page N --script JS|--clear-action --out OUT.pdf
+  torcular pages <in> --transition Dissolve|none [--duration S] [--pages SPEC] --out OUT.pdf
   torcular pages --merge a.pdf b.pdf c.pdf --out OUT.pdf
                                          page operations; specs are 1-based
                                          (1-3,7); extract/merge write a new file

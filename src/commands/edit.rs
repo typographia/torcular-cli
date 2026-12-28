@@ -178,6 +178,12 @@ pub(crate) fn pages_usage() -> ExitCode {
     eprintln!("usage: torcular pages <in> --extract|--remove SPEC --out OUT.pdf");
     eprintln!("       torcular pages <in> --rotate DEG --pages SPEC --out OUT.pdf");
     eprintln!("       torcular pages <in> --move SPEC --to N --out OUT.pdf");
+    eprintln!("       torcular pages <in> --insert-blank [--before N] [--width W] [--height H] --out OUT.pdf");
+    eprintln!("       torcular pages <in> --import FILE [--pages SPEC] --out OUT.pdf");
+    eprintln!("       torcular pages <in> --set-labels FILE.json --out OUT.pdf");
+    eprintln!("       torcular pages <in> --tab-order R|C|S --page N --out OUT.pdf");
+    eprintln!("       torcular pages <in> --page-action open|close --page N [--script JS | --clear-action] --out OUT.pdf");
+    eprintln!("       torcular pages <in> --transition TYPE [--duration SEC] [--trans-duration SEC] [--pages SPEC] --out OUT.pdf");
     eprintln!("       torcular pages --merge a.pdf b.pdf [c.pdf ...] --out OUT.pdf");
     ExitCode::from(2)
 }
@@ -200,18 +206,32 @@ pub(crate) fn pages_command(args: &[String]) -> ExitCode {
     let rotate = flag_value(args, "--rotate");
     let move_from = flag_value(args, "--move");
     let merge_at = args.iter().position(|arg| arg == "--merge");
+    let insert_blank = args.iter().any(|arg| arg == "--insert-blank");
+    let import = flag_value(args, "--import");
+    let labels_file = flag_value(args, "--set-labels");
+    let tab_order = flag_value(args, "--tab-order");
+    let page_action = flag_value(args, "--page-action");
+    let transition = flag_value(args, "--transition");
     let operations = [
         extract.is_some(),
         remove.is_some(),
         rotate.is_some(),
         move_from.is_some(),
         merge_at.is_some(),
+        insert_blank,
+        import.is_some(),
+        labels_file.is_some(),
+        tab_order.is_some(),
+        page_action.is_some(),
+        transition.is_some(),
     ]
     .into_iter()
     .filter(|present| *present)
     .count();
     if operations != 1 {
-        eprintln!("torcular pages: exactly one of --extract, --remove, --rotate, --move or --merge is required");
+        eprintln!(
+            "torcular pages: exactly one page operation is required (--extract, --remove, --rotate, --move, --merge, --insert-blank, --import, --set-labels, --tab-order, --page-action or --transition)"
+        );
         return pages_usage();
     }
     let Some(output) = flag_value(args, "--out") else {
@@ -384,6 +404,278 @@ pub(crate) fn pages_command(args: &[String]) -> ExitCode {
         };
         let written = document.move_pages(&indices, to_index, save_mode(incremental));
         return match written {
+            Ok(bytes) => pages_write(output, bytes),
+            Err(error) => {
+                eprintln!("torcular pages: {error}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    if insert_blank {
+        let before = match flag_value(args, "--before") {
+            Some(value) => match value.parse::<u32>() {
+                Ok(page) if page >= 1 => page as i32 - 1,
+                _ => {
+                    eprintln!("torcular pages: --before: invalid 1-based page {value:?}");
+                    return ExitCode::from(2);
+                }
+            },
+            None => -1,
+        };
+        let width = match flag_value(args, "--width") {
+            Some(value) => match value.parse::<f64>() {
+                Ok(width) if width.is_finite() && width > 0.0 => width,
+                _ => {
+                    eprintln!("torcular pages: --width must be a positive number");
+                    return ExitCode::from(2);
+                }
+            },
+            None => 612.0,
+        };
+        let height = match flag_value(args, "--height") {
+            Some(value) => match value.parse::<f64>() {
+                Ok(height) if height.is_finite() && height > 0.0 => height,
+                _ => {
+                    eprintln!("torcular pages: --height must be a positive number");
+                    return ExitCode::from(2);
+                }
+            },
+            None => 792.0,
+        };
+        let document = match torcular_engine::Document::open_path_with(input, &engine_options(args))
+        {
+            Ok(document) => document,
+            Err(error) => {
+                eprintln!("torcular pages: {input}: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        return match document.insert_blank_page(before, width, height, save_mode(incremental)) {
+            Ok((bytes, page)) => {
+                let status = pages_write(output, bytes);
+                if status == ExitCode::SUCCESS {
+                    println!("inserted page {page}");
+                }
+                status
+            }
+            Err(error) => {
+                eprintln!("torcular pages: {error}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    if let Some(source_path) = import {
+        let selection = match flag_value(args, "--pages") {
+            Some(spec) => match parse_page_indices(spec) {
+                Ok(indices) => {
+                    let contiguous = indices
+                        .iter()
+                        .enumerate()
+                        .all(|(position, page)| *page == indices[0] + position as u32);
+                    if !contiguous {
+                        eprintln!(
+                            "torcular pages: --import needs a contiguous page range when using --pages"
+                        );
+                        return ExitCode::from(2);
+                    }
+                    torcular_engine::PageSelection::Indices(indices)
+                }
+                Err(message) => {
+                    eprintln!("torcular pages: --pages: {message}");
+                    return ExitCode::from(2);
+                }
+            },
+            None => torcular_engine::PageSelection::All,
+        };
+        let document = match torcular_engine::Document::open_path_with(input, &engine_options(args))
+        {
+            Ok(document) => document,
+            Err(error) => {
+                eprintln!("torcular pages: {input}: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        let source = match torcular_engine::Document::open_path_with(source_path, &engine_options(args))
+        {
+            Ok(document) => document,
+            Err(error) => {
+                eprintln!("torcular pages: {source_path}: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        return match document.import_pages(&source, selection, save_mode(incremental)) {
+            Ok((bytes, imported)) => {
+                let status = pages_write(output, bytes);
+                if status == ExitCode::SUCCESS {
+                    println!("imported pages {imported:?}");
+                }
+                status
+            }
+            Err(error) => {
+                eprintln!("torcular pages: {error}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    if let Some(path) = labels_file {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) => {
+                eprintln!("torcular pages: {path}: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        let labels: Vec<String> = match serde_json::from_str(&text) {
+            Ok(labels) => labels,
+            Err(error) => {
+                eprintln!("torcular pages: {path}: invalid JSON string array: {error}");
+                return ExitCode::from(2);
+            }
+        };
+        let document = match torcular_engine::Document::open_path_with(input, &engine_options(args))
+        {
+            Ok(document) => document,
+            Err(error) => {
+                eprintln!("torcular pages: {input}: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        return match document.set_page_labels(&labels, save_mode(incremental)) {
+            Ok(bytes) => pages_write(output, bytes),
+            Err(error) => {
+                eprintln!("torcular pages: {error}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    if let Some(order) = tab_order {
+        let Some(page) = flag_value(args, "--page").and_then(|value| value.parse::<u32>().ok())
+        else {
+            eprintln!("torcular pages: --tab-order needs --page N");
+            return ExitCode::from(2);
+        };
+        let document = match torcular_engine::Document::open_path_with(input, &engine_options(args))
+        {
+            Ok(document) => document,
+            Err(error) => {
+                eprintln!("torcular pages: {input}: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        return match document.set_page_tab_order(page, order, save_mode(incremental)) {
+            Ok(bytes) => pages_write(output, bytes),
+            Err(error) => {
+                eprintln!("torcular pages: {error}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    if let Some(trigger) = page_action {
+        let Some(page) = flag_value(args, "--page").and_then(|value| value.parse::<u32>().ok())
+        else {
+            eprintln!("torcular pages: --page-action needs --page N");
+            return ExitCode::from(2);
+        };
+        let clear = args.iter().any(|arg| arg == "--clear-action");
+        let script = flag_value(args, "--script").unwrap_or("");
+        if !clear && script.is_empty() {
+            eprintln!("torcular pages: --page-action needs --script JS or --clear-action");
+            return ExitCode::from(2);
+        }
+        let document = match torcular_engine::Document::open_path_with(input, &engine_options(args))
+        {
+            Ok(document) => document,
+            Err(error) => {
+                eprintln!("torcular pages: {input}: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        return match document.set_page_action(
+            page,
+            trigger,
+            script,
+            clear,
+            save_mode(incremental),
+        ) {
+            Ok(bytes) => pages_write(output, bytes),
+            Err(error) => {
+                eprintln!("torcular pages: {error}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    if let Some(transition) = transition {
+        let remove = matches!(transition, "none" | "Replace");
+        let duration = match flag_value(args, "--duration") {
+            Some(value) => match value.parse::<f64>() {
+                Ok(duration) if duration.is_finite() => duration,
+                _ => {
+                    eprintln!("torcular pages: --duration must be a finite number");
+                    return ExitCode::from(2);
+                }
+            },
+            None => 3.0,
+        };
+        let trans_duration = match flag_value(args, "--trans-duration") {
+            Some(value) => match value.parse::<f64>() {
+                Ok(duration) if duration.is_finite() && duration >= 0.0 => duration,
+                _ => {
+                    eprintln!("torcular pages: --trans-duration must be a non-negative number");
+                    return ExitCode::from(2);
+                }
+            },
+            None => 1.0,
+        };
+        let document = match torcular_engine::Document::open_path_with(input, &engine_options(args))
+        {
+            Ok(document) => document,
+            Err(error) => {
+                eprintln!("torcular pages: {input}: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        let range = match flag_value(args, "--pages") {
+            Some(spec) => match parse_page_indices(spec) {
+                Ok(indices) if !indices.is_empty() => {
+                    let contiguous = indices
+                        .iter()
+                        .enumerate()
+                        .all(|(position, page)| *page == indices[0] + position as u32);
+                    if !contiguous {
+                        eprintln!(
+                            "torcular pages: --transition needs a contiguous page range when using --pages"
+                        );
+                        return ExitCode::from(2);
+                    }
+                    (indices[0] - 1, indices[indices.len() - 1] - 1)
+                }
+                Ok(_) => {
+                    eprintln!("torcular pages: --pages is empty");
+                    return ExitCode::from(2);
+                }
+                Err(message) => {
+                    eprintln!("torcular pages: --pages: {message}");
+                    return ExitCode::from(2);
+                }
+            },
+            None => (0, document.page_count().saturating_sub(1) as u32),
+        };
+        let effective_duration = if remove { -1.0 } else { duration };
+        return match document.set_page_transitions(
+            range.0,
+            range.1,
+            remove,
+            effective_duration,
+            transition,
+            trans_duration,
+            save_mode(incremental),
+        ) {
             Ok(bytes) => pages_write(output, bytes),
             Err(error) => {
                 eprintln!("torcular pages: {error}");
