@@ -162,3 +162,51 @@ fn text_reads_pdf_bytes_from_stdin() {
         .expect("run text - --markdown");
     assert_eq!(markdown.status.code(), Some(2));
 }
+
+#[test]
+fn text_directory_jsonl_supports_parallel_jobs() {
+    let basic = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../torcular-web/tests/fixtures/basicapi.pdf");
+    let tagged = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../torcular-content/tests/fixtures/a11y_160f.pdf");
+    let dir = std::env::temp_dir().join(format!("torcular-jobs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(&basic, dir.join("a.pdf")).unwrap();
+    std::fs::copy(&tagged, dir.join("b.pdf")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("text")
+        .arg(&dir)
+        .arg("--jsonl")
+        .arg("--jobs")
+        .arg("2")
+        .output()
+        .expect("run text dir --jsonl --jobs 2");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let mut files = std::collections::BTreeSet::new();
+    let mut seen_b = false;
+    for line in &lines {
+        let record: serde_json::Value = serde_json::from_str(line).expect("json line");
+        let file = record["file"].as_str().expect("file field").to_string();
+        if file.ends_with("a.pdf") {
+            assert!(!seen_b, "parallel output lost sorted file order");
+        } else {
+            seen_b = true;
+        }
+        files.insert(file);
+    }
+    assert_eq!(files.len(), 2, "{files:?}");
+    let invalid = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("text")
+        .arg(&dir)
+        .arg("--jsonl")
+        .arg("--jobs")
+        .arg("0")
+        .output()
+        .expect("run text --jobs 0");
+    assert_eq!(invalid.status.code(), Some(2));
+    let _ = std::fs::remove_dir_all(&dir);
+}

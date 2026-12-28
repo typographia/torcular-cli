@@ -23,7 +23,7 @@ Usage:
                      [--analysis-out analysis.json]
                      [--draw out.svg|out.png] [--pages N[-M],...]
   torcular text <file|-> [page]        extract line text (M1)
-                     [--json | --jsonl | --map [--blocks] | --chunks | --markdown] [--font-dir DIR] [--pages N[-M],...]
+                     [--json | --jsonl | --map [--blocks] | --chunks | --markdown] [--jobs N] [--font-dir DIR] [--pages N[-M],...]
                      [--order pdfium|structure|pdfcraft] [--eager] [--xfa-no-wrap-fixed]
                      [--pubsec-key PEM|PFX] [--pubsec-key-password PASSWORD]
                      [--pubsec-recipient-key PEM|PFX] [--pubsec-recipient-key-password PASSWORD]

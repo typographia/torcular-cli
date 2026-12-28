@@ -1230,6 +1230,21 @@ pub(crate) fn extract_text(path: &str, page_number: Option<u32>, args: &[String]
             }
         };
         entries.sort();
+        if jsonl {
+            let jobs = match flag_value(args, "--jobs") {
+                Some(value) => match value.parse::<usize>() {
+                    Ok(value) if value >= 1 => value.min(256),
+                    _ => {
+                        eprintln!("torcular text: --jobs must be a positive integer");
+                        return ExitCode::from(2);
+                    }
+                },
+                None => 1,
+            };
+            if jobs > 1 && entries.len() > 1 {
+                return emit_directory_jsonl_parallel(&entries, page_number, args, jobs);
+            }
+        }
         for entry in entries {
             let child = entry.to_string_lossy();
             let code = extract_text(&child, page_number, args);
@@ -1543,6 +1558,102 @@ pub(crate) fn extract_text(path: &str, page_number: Option<u32>, args: &[String]
     )
 }
 
+
+fn collect_jsonl_lines(
+    path: &str,
+    page_number: Option<u32>,
+    args: &[String],
+) -> Result<Vec<String>, String> {
+    let document = torcular_engine::Document::open_path_with(path, &engine_options(args))
+        .map_err(|error| error.to_string())?;
+    let graph = document.graph().map_err(|error| error.to_string())?;
+    let order = parse_text_order(args)?;
+    let page_filter = parse_page_range(flag_value(args, "--pages"))?;
+    let search = font_search(args);
+    let mut font_cache = torcular_content::FontCache::new();
+    let mut records = Vec::new();
+    for page in document.pages() {
+        if page_number.is_some_and(|number| page.index != number)
+            || page_filter
+                .as_ref()
+                .is_some_and(|filter| !filter.contains(&page.index))
+        {
+            continue;
+        }
+        let parts = text_page_parts(
+            &graph,
+            page,
+            order,
+            &search,
+            &mut font_cache,
+            args,
+            false,
+        )?;
+        records.extend(parts.records);
+    }
+    let mut lines = Vec::with_capacity(records.len());
+    for record in records {
+        let line = match record.as_object() {
+            Some(object) => {
+                let mut object = object.clone();
+                object.insert(
+                    "file".to_string(),
+                    serde_json::Value::String(path.to_string()),
+                );
+                serde_json::Value::Object(object)
+            }
+            None => serde_json::json!({ "file": path, "record": record }),
+        };
+        lines.push(serde_json::to_string(&line).map_err(|error| error.to_string())?);
+    }
+    Ok(lines)
+}
+
+fn emit_directory_jsonl_parallel(
+    entries: &[std::path::PathBuf],
+    page_number: Option<u32>,
+    args: &[String],
+    jobs: usize,
+) -> ExitCode {
+    let worker_count = jobs.min(entries.len());
+    let results: Vec<Result<Vec<String>, String>> = std::thread::scope(|scope| {
+        let chunk_size = entries.len().div_ceil(worker_count);
+        let mut handles = Vec::new();
+        for chunk in entries.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                chunk
+                    .iter()
+                    .map(|entry| {
+                        let child = entry.to_string_lossy();
+                        collect_jsonl_lines(&child, page_number, args)
+                    })
+                    .collect::<Vec<_>>()
+            }));
+        }
+        let mut collected = Vec::new();
+        for handle in handles {
+            match handle.join() {
+                Ok(chunk) => collected.extend(chunk),
+                Err(_) => collected.push(Err("worker thread panicked".to_string())),
+            }
+        }
+        collected
+    });
+    for result in results {
+        match result {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+            Err(error) => {
+                eprintln!("torcular text: {error}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
 
 fn print_jsonl_records(records: &[serde_json::Value], path: &str) -> serde_json::Result<()> {
     for record in records {
