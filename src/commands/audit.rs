@@ -82,7 +82,7 @@ pub(crate) fn optimize_command(args: &[String]) -> ExitCode {
     let Some(input) = args.get(1) else {
         eprintln!(
             "usage: torcular optimize <in> --out OUT.pdf [--no-gc] [--no-dedupe] \
-             [--no-compress] [--no-object-streams] [--allow-growth] [--json]"
+             [--no-compress] [--no-object-streams] [--linearize] [--allow-growth] [--json]"
         );
         return ExitCode::from(2);
     };
@@ -95,6 +95,7 @@ pub(crate) fn optimize_command(args: &[String]) -> ExitCode {
         deduplicate_streams: !has_flag(args, "--no-dedupe"),
         compress_streams: !has_flag(args, "--no-compress"),
         object_streams: !has_flag(args, "--no-object-streams"),
+        linearize: has_flag(args, "--linearize"),
         keep_original_if_larger: !has_flag(args, "--allow-growth"),
     };
     let document = match torcular_engine::Document::open_path_with(input, &engine_options(args)) {
@@ -123,15 +124,22 @@ pub(crate) fn optimize_command(args: &[String]) -> ExitCode {
     } else {
         let saved = report.input_bytes.saturating_sub(report.output_bytes);
         println!(
-            "wrote {output} ({} bytes, saved {} bytes; removed {} objects, deduplicated {} streams, compressed {} streams{}{}{})",
+            "wrote {output} ({} bytes, saved {} bytes; removed {} objects, deduplicated {} streams, compressed {} streams{}{}{}{})",
             report.output_bytes,
             saved,
             report.removed_objects,
             report.deduplicated_objects,
             report.compressed_streams,
-            if report.object_streams { ", object streams" } else { "" },
-            if report.linearized_input { ", linearization dropped" } else { "" },
-            if report.kept_original { ", kept original" } else { "" }
+            if report.linearized_output {
+                ", linearized"
+            } else if report.object_streams {
+                ", object streams"
+            } else {
+                ""
+            },
+            if report.linearized_input && !report.linearized_output { ", linearization dropped" } else { "" },
+            if report.kept_original { ", kept original" } else { "" },
+            ""
         );
     }
     ExitCode::SUCCESS

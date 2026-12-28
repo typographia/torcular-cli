@@ -54,7 +54,7 @@ Usage:
   torcular optimize <in> --out OUT.pdf  full rewrite/compaction (gc, stream dedupe,
                     Flate compression, object streams; never grows by default)
                     [--no-gc] [--no-dedupe] [--no-compress]
-                    [--no-object-streams] [--allow-growth] [--json]
+                    [--no-object-streams] [--linearize] [--allow-growth] [--json]
                                        create a PAdES-Basic signature incrementally
   torcular attachments <file>           list embedded files
                      [--json] [--save DIR]

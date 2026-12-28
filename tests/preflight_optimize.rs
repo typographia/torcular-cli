@@ -241,6 +241,41 @@ fn optimize_disable_flags_keep_report_zeroed() {
 }
 
 #[test]
+fn optimize_linearize_emits_a_linearized_pdf_with_hints() {
+    let dir = work_dir("linearize");
+    let original = heavy_pdf();
+    let input = write_fixture(&dir, "in.pdf", &original);
+    let output = dir.join("linear.pdf");
+    let result = run(&[
+        "optimize".as_ref(),
+        input.as_os_str(),
+        "--out".as_ref(),
+        output.as_os_str(),
+        "--linearize".as_ref(),
+        "--allow-growth".as_ref(),
+        "--json".as_ref(),
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).expect("optimize JSON");
+    assert_eq!(report["linearizedOutput"], true);
+    assert_eq!(report["keptOriginal"], false);
+    let bytes = std::fs::read(&output).expect("linearized bytes");
+    let linearization = torcular_syntax::linearization(&bytes).expect("linearization hints");
+    assert_eq!(linearization.page_count, 1);
+    assert_eq!(linearization.file_length, bytes.len() as u64);
+    assert!(!linearization.needed_ranges().is_empty());
+    let parsed = Document::load_mem(&bytes).expect("linearized output parses");
+    assert_eq!(parsed.get_pages().len(), 1);
+    let page_id = *parsed.get_pages().get(&1).unwrap();
+    let content = parsed.get_page_content(page_id);
+    assert!(content.windows(15).any(|window| window == b"Hello optimize)"));
+}
+
+#[test]
 fn optimize_preserves_rendered_pages_and_never_grows_a_real_pdf() {
     let dir = work_dir("render-gate");
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tricky.pdf");
