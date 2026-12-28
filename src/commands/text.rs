@@ -1368,6 +1368,8 @@ pub(crate) fn search_text(path: &str, query: &str, args: &[String]) -> ExitCode 
         whole_word: args.iter().any(|arg| arg == "--whole-word"),
         page_range: None,
         max_hits: None,
+        diacritics: args.iter().any(|arg| arg == "--ignore-diacritics"),
+        alternatives: args.iter().any(|arg| arg == "--any"),
     };
     let needle = query;
     let search = font_search(args);

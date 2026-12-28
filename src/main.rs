@@ -44,6 +44,7 @@ Usage:
                                       existing ones (SPEC `edits` array, --edit)
   torcular forms <file>                 list AcroForm fields and their /AA scripts
                      [--json] [--xfdf-out FILE | --xfdf-in FILE --out PDF]
+                     [--xfdf-in ... [--flatten] [--incremental]]
                      [--rv-appearance --out PDF]
                      --edit SPEC.json --out PDF [--flatten] [--incremental] [--json]
                                         add/remove/update fields (flags, labels, /DA,
@@ -293,7 +294,7 @@ fn main() -> ExitCode {
         Some("search") => match (args.get(1), args.get(2)) {
             (Some(path), Some(query)) => search_text(path, query, &args),
             _ => {
-                eprintln!("usage: torcular search <file> <query> [--json] [--pages N[-M],...] [--match-case] [--whole-word]");
+                eprintln!("usage: torcular search <file> <query> [--json] [--pages N[-M],...] [--match-case] [--whole-word] [--ignore-diacritics] [--any]");
                 ExitCode::from(2)
             }
         },

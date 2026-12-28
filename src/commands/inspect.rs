@@ -692,6 +692,8 @@ pub(crate) fn show_signatures(path: &str, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// List AcroForm fields, export/import XFDF (field values plus supported
+/// annotations), or dispatch to the form-edit spec path.
 pub(crate) fn show_forms(path: &str, args: &[String]) -> ExitCode {
     if flag_value(args, "--edit").is_some() {
         #[cfg(feature = "edit")]
