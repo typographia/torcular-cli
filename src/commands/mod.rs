@@ -11,6 +11,8 @@ pub(crate) mod audit;
 pub(crate) mod attachments;
 #[cfg(feature = "edit")]
 pub(crate) mod forms_edit;
+#[cfg(feature = "edit")]
+pub(crate) mod js_edit;
 pub(crate) mod translate;
 pub(crate) mod xfa;
 
@@ -25,4 +27,6 @@ pub(crate) use audit::*;
 pub(crate) use attachments::*;
 #[cfg(feature = "edit")]
 pub(crate) use forms_edit::*;
+#[cfg(feature = "edit")]
+pub(crate) use js_edit::*;
 pub(crate) use translate::*;

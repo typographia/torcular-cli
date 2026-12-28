@@ -85,6 +85,10 @@ Usage:
   torcular js <file>                    list field JavaScript actions
                      [--json] [--field NAME --run calculate|format|validate|keystroke]
                      [--out FILE] [--actions [--json]] [--run open]
+                     --set-action TRIGGER --script JS --out PDF [--incremental]
+                     --remove-action TRIGGER --out PDF [--incremental]
+                     --set-script NAME --script JS --out PDF [--incremental]
+                     --remove-script NAME --out PDF [--incremental]
                                         (--run needs the js-qjs cargo feature)
   torcular xfa <file>                   read static XFA packets and data
                      [--json] [--packet NAME]
@@ -452,6 +456,27 @@ fn main() -> ExitCode {
             }
         },
         Some("js") => match args.get(1) {
+            Some(path)
+                if args.iter().any(|arg| {
+                    matches!(
+                        arg.as_str(),
+                        "--set-action" | "--remove-action" | "--set-script" | "--remove-script"
+                    )
+                }) =>
+            {
+                #[cfg(feature = "edit")]
+                {
+                    edit_js(path, &args)
+                }
+                #[cfg(not(feature = "edit"))]
+                {
+                    let _ = path;
+                    eprintln!(
+                        "torcular js: built without `edit` feature; rebuild with --features edit"
+                    );
+                    ExitCode::from(2)
+                }
+            }
             Some(path) => show_js(path, &args),
             None => {
                 eprintln!(
