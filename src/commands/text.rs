@@ -62,6 +62,12 @@ pub(crate) fn font_search(args: &[String]) -> torcular_content::FontSearch {
 /// `translate-dual --cell-grid` then applies the grid.
 pub(crate) fn tables_cli(path: &str, args: &[String]) -> ExitCode {
     let json = args.iter().any(|arg| arg == "--json");
+    let csv = args.iter().any(|arg| arg == "--csv");
+    let markdown = args.iter().any(|arg| arg == "--markdown");
+    if [json, csv, markdown].iter().filter(|flag| **flag).count() > 1 {
+        eprintln!("torcular tables: --json, --csv and --markdown are mutually exclusive");
+        return ExitCode::from(2);
+    }
     let page_filter = match parse_page_range(flag_value(args, "--pages")) {
         Ok(filter) => filter,
         Err(message) => {
@@ -90,6 +96,8 @@ pub(crate) fn tables_cli(path: &str, args: &[String]) -> ExitCode {
     };
     const PT: f64 = 1_000_000.0;
     let mut pages_json: Vec<serde_json::Value> = Vec::new();
+    let mut csv_tables: Vec<Vec<Vec<String>>> = Vec::new();
+    let mut markdown_tables: Vec<(u32, Vec<Vec<String>>)> = Vec::new();
     for page in &info.pages {
         if page_filter
             .as_ref()
@@ -106,7 +114,8 @@ pub(crate) fn tables_cli(path: &str, args: &[String]) -> ExitCode {
         if interpreter.run_page(&document, page.object_id).is_err() {
             continue;
         }
-        let layout = interpreter.finish();
+        let (layout, display) = interpreter.finish_page();
+        let rules = torcular_content::page_rules(&display);
         let height_pt = (page.page_box.crop.top - page.page_box.crop.bottom) as f64 / PT;
         let (paragraphs, _, source_lines) =
             torcular_layout::build_paragraphs_full(&layout, height_pt);
@@ -116,7 +125,12 @@ pub(crate) fn tables_cli(path: &str, args: &[String]) -> ExitCode {
                 continue;
             }
             let round = |value: i64| ((value as f64 / PT) * 100.0).round() / 100.0;
-            tables.push(serde_json::json!({
+            let grid = torcular_layout::grid_from_rules_and_text(paragraph.region, &rules, lines);
+            let grid_cells = grid
+                .as_ref()
+                .and_then(|grid| table_grid_cells(grid, lines))
+                .or_else(|| table_cells_from_lines(lines));
+            let mut record = serde_json::json!({
                 "box": [
                     round(paragraph.region.left),
                     round(paragraph.region.bottom),
@@ -131,7 +145,21 @@ pub(crate) fn tables_cli(path: &str, args: &[String]) -> ExitCode {
                     .chars()
                     .take(48)
                     .collect::<String>(),
-            }));
+            });
+            if let Some(cells) = &grid_cells {
+                record["grid"] = serde_json::json!({
+                    "rows": cells.len(),
+                    "columns": cells.first().map_or(0, Vec::len),
+                    "cells": cells,
+                });
+                if csv {
+                    csv_tables.push(cells.clone());
+                }
+                if markdown {
+                    markdown_tables.push((page.index, cells.clone()));
+                }
+            }
+            tables.push(record);
         }
         if !tables.is_empty() {
             pages_json.push(serde_json::json!({ "page": page.index, "tables": tables }));
@@ -146,6 +174,45 @@ pub(crate) fn tables_cli(path: &str, args: &[String]) -> ExitCode {
             "{}",
             serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
         );
+    } else if csv {
+        for table in &csv_tables {
+            for row in table {
+                println!(
+                    "{}",
+                    row.iter()
+                        .map(|cell| csv_field(cell))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+            }
+            println!();
+        }
+    } else if markdown {
+        for (page, table) in &markdown_tables {
+            if table.is_empty() {
+                continue;
+            }
+            println!("Table (page {page})");
+            println!();
+            let columns = table.iter().map(Vec::len).max().unwrap_or(0);
+            for (row_index, row) in table.iter().enumerate() {
+                let cells: Vec<String> = (0..columns)
+                    .map(|column| {
+                        row.get(column)
+                            .map(|text| markdown_cell(text))
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                println!("| {} |", cells.join(" | "));
+                if row_index == 0 {
+                    println!(
+                        "|{}|",
+                        (0..columns).map(|_| " --- ").collect::<Vec<_>>().join("|")
+                    );
+                }
+            }
+            println!();
+        }
     } else {
         for page in &pages_json {
             let number = page.get("page").and_then(|page| page.as_u64()).unwrap_or(0);
@@ -168,6 +235,262 @@ pub(crate) fn tables_cli(path: &str, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn table_grid_cells(
+    grid: &torcular_layout::TableGrid,
+    lines: &[torcular_layout::SourceLine],
+) -> Option<Vec<Vec<String>>> {
+    if grid.cells.is_empty() {
+        return None;
+    }
+    const PT: f64 = 1_000_000.0;
+    let mut tops: Vec<i64> = grid.cells.iter().map(|cell| cell.top).collect();
+    tops.sort_unstable_by(|a, b| b.cmp(a));
+    tops.dedup();
+    let mut lefts: Vec<i64> = grid.cells.iter().map(|cell| cell.left).collect();
+    lefts.sort_unstable();
+    lefts.dedup();
+    if tops.is_empty() || lefts.is_empty() {
+        return None;
+    }
+    let mut cells: Vec<Vec<(i64, i64, String)>> = vec![Vec::new(); tops.len() * lefts.len()];
+    let mut any_text = false;
+    for line in lines {
+        for run in &line.runs_typography {
+            if run.text.trim().is_empty() {
+                continue;
+            }
+            let baseline = if run.baseline_pt > 0.0 {
+                run.baseline_pt
+            } else {
+                line.baseline_pt
+            };
+            let y = (baseline * PT).round() as i64;
+            let x = (run.x_pt * PT).round() as i64;
+            let Some((row_index, column_index, _, _)) = grid
+                .cells
+                .iter()
+                .filter(|cell| cell.bottom - 1_000 <= y && y <= cell.top + 1_000)
+                .map(|cell| {
+                    let distance = if x < cell.left {
+                        cell.left - x
+                    } else if x > cell.right {
+                        x - cell.right
+                    } else {
+                        0
+                    };
+                    let row = tops.iter().position(|top| *top == cell.top).unwrap_or(0);
+                    let column = lefts
+                        .iter()
+                        .position(|left| *left == cell.left)
+                        .unwrap_or(0);
+                    (row, column, distance, (cell.right - cell.left).max(1))
+                })
+                .min_by_key(|(_, _, distance, _)| *distance)
+                .filter(|(_, _, distance, width)| *distance * 5 <= *width * 3)
+            else {
+                continue;
+            };
+            cells[row_index * lefts.len() + column_index].push((y, x, run.text.clone()));
+            any_text = true;
+        }
+    }
+    if !any_text {
+        return None;
+    }
+    let mut out = Vec::with_capacity(tops.len());
+    for row in 0..tops.len() {
+        let mut out_row = Vec::with_capacity(lefts.len());
+        for column in 0..lefts.len() {
+            let mut runs = std::mem::take(&mut cells[row * lefts.len() + column]);
+            runs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let mut text = String::new();
+            let mut last_y: Option<i64> = None;
+            for (y, _, run_text) in runs {
+                if last_y.is_some_and(|last| (last - y).abs() > 1_000) {
+                    text.push('\n');
+                } else if !text.is_empty() && !text.ends_with('\n') {
+                    text.push(' ');
+                }
+                text.push_str(run_text.trim());
+                last_y = Some(y);
+            }
+            out_row.push(text.trim().to_string());
+        }
+        out.push(out_row);
+    }
+    Some(out)
+}
+
+/// Ruleless fallback: group lines into rows by baseline and cluster their
+/// segment/run x intervals into columns, then fill rows x columns.
+fn table_cells_from_lines(lines: &[torcular_layout::SourceLine]) -> Option<Vec<Vec<String>>> {
+    struct Piece {
+        baseline: f64,
+        x: f64,
+        width: f64,
+        text: String,
+    }
+    let mut pieces = Vec::new();
+    for line in lines {
+        if !line.segments.is_empty() {
+            for segment in &line.segments {
+                let text = segment.text.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                pieces.push(Piece {
+                    baseline: line.baseline_pt,
+                    x: segment.x_pt,
+                    width: segment.width_pt.max(1.0),
+                    text: text.to_string(),
+                });
+            }
+        } else {
+            for run in &line.runs_typography {
+                let baseline = if run.baseline_pt > 0.0 {
+                    run.baseline_pt
+                } else {
+                    line.baseline_pt
+                };
+                let size = if run.size_pt > 0.0 {
+                    run.size_pt
+                } else if line.size_pt > 0.0 {
+                    line.size_pt
+                } else {
+                    10.0
+                };
+                let mut glyphs = run.glyphs.clone();
+                glyphs.sort_by(|a, b| {
+                    a.x_pt
+                        .partial_cmp(&b.x_pt)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let mut x_start = f64::NAN;
+                let mut x_end = f64::NAN;
+                let mut text = String::new();
+                let flush = |pieces: &mut Vec<Piece>,
+                             x_start: &mut f64,
+                             x_end: &mut f64,
+                             text: &mut String| {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() && x_start.is_finite() {
+                        pieces.push(Piece {
+                            baseline,
+                            x: *x_start,
+                            width: (*x_end - *x_start).max(1.0),
+                            text: trimmed.to_string(),
+                        });
+                    }
+                    *x_start = f64::NAN;
+                    *x_end = f64::NAN;
+                    text.clear();
+                };
+                for glyph in &glyphs {
+                    if glyph.x_pt.is_finite() && glyph.x_pt >= 0.0 {
+                        if x_end.is_finite() && glyph.x_pt - x_end > (size * 1.2).max(2.0) {
+                            flush(&mut pieces, &mut x_start, &mut x_end, &mut text);
+                        }
+                        if !x_start.is_finite() {
+                            x_start = glyph.x_pt;
+                        }
+                        x_end = x_end.max(glyph.x_pt + glyph.advance_pt);
+                        text.push_str(&glyph.text);
+                    }
+                }
+                if glyphs.is_empty() {
+                    let trimmed = run.text.trim();
+                    if !trimmed.is_empty() {
+                        pieces.push(Piece {
+                            baseline,
+                            x: run.x_pt,
+                            width: run.advance_pt.max(1.0),
+                            text: trimmed.to_string(),
+                        });
+                    }
+                } else {
+                    flush(&mut pieces, &mut x_start, &mut x_end, &mut text);
+                }
+            }
+        }
+    }
+    if pieces.len() < 2 {
+        return None;
+    }
+    let mut baselines: Vec<f64> = pieces.iter().map(|piece| piece.baseline).collect();
+    baselines.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    let mut rows: Vec<f64> = Vec::new();
+    for baseline in baselines {
+        if rows.last().is_none_or(|last| (last - baseline).abs() > 3.0) {
+            rows.push(baseline);
+        }
+    }
+    if rows.len() < 2 {
+        return None;
+    }
+    let mut intervals: Vec<(f64, f64)> = pieces
+        .iter()
+        .map(|piece| (piece.x, piece.x + piece.width))
+        .collect();
+    intervals.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut columns: Vec<(f64, f64)> = Vec::new();
+    for (left, right) in intervals {
+        match columns.last_mut() {
+            Some((_, column_right)) if left <= *column_right + 2.0 => {
+                *column_right = column_right.max(right);
+            }
+            _ => columns.push((left, right)),
+        }
+    }
+    if columns.len() < 2 {
+        return None;
+    }
+    let mut grid = vec![vec![String::new(); columns.len()]; rows.len()];
+    let mut occupied = 0usize;
+    for piece in pieces {
+        let row = rows
+            .iter()
+            .position(|baseline| (baseline - piece.baseline).abs() <= 3.0)
+            .unwrap_or(0);
+        let center = piece.x + piece.width / 2.0;
+        let column = columns
+            .iter()
+            .position(|(left, right)| center >= *left && center <= *right)
+            .or_else(|| {
+                columns
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| {
+                        let da = (center - (a.0 + a.1) / 2.0).abs();
+                        let db = (center - (b.0 + b.1) / 2.0).abs();
+                        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|(index, _)| index)
+            })
+            .unwrap_or(0);
+        let cell = &mut grid[row][column];
+        if !cell.is_empty() {
+            cell.push(' ');
+        }
+        cell.push_str(&piece.text);
+        occupied += 1;
+    }
+    if occupied < 2 {
+        return None;
+    }
+    Some(grid)
+}
+
+fn csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+fn markdown_cell(value: &str) -> String {
+    value.replace('|', "\\|").replace('\n', "<br>")
+}
 
 /// Loads a `torcular-cell-grid-v1` JSON (written by `tools/slanet-cells.py`):
 /// per page (1-based `page`), the detected tables and their cells.  All
