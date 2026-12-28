@@ -37,6 +37,10 @@ pub struct Region {
     pub x1: f64,
     pub y1: f64,
     pub read_order: i64,
+    /// Four `(x, y)` corners in page points (top-left origin), clockwise from
+    /// top-left. `None` for detector exports that only carry an axis-aligned
+    /// box (PP-DocLayoutV3's 6/7-column rows).
+    pub corners: Option<[[f64; 2]; 4]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,6 +142,7 @@ pub fn rows_to_regions(
             x1: f64::from(row.x1) / pixels_per_point,
             y1: f64::from(row.y1) / pixels_per_point,
             read_order: row.read_order,
+            corners: None,
         });
     }
     regions.sort_by(|a, b| {
@@ -269,6 +274,7 @@ pub fn detector_json_to_analysis(
                         .get("read_order")
                         .and_then(serde_json::Value::as_i64)
                         .unwrap_or(region_index as i64),
+                    corners: None,
                 });
             }
         }
@@ -293,6 +299,407 @@ pub fn detector_json_to_analysis(
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn max_class_id(rows: &[RawDetection]) -> Option<usize> {
     rows.iter().map(|row| row.class_id).max()
+}
+
+
+/// Page-level geometry predicted by PP-DocLayoutV4's deformation head.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageWarp {
+    /// Rectifying roll in degrees, `[-180, 180)`.
+    pub roll_deg: f64,
+    /// Confidence of the roll quadrant; rectification is skipped below 0.9.
+    pub quadrant_confidence: f64,
+    /// Shear in degrees.
+    pub shear_deg: f64,
+    /// Horizontal perspective (keystone) coefficient.
+    pub perspective_x: f64,
+    /// Vertical perspective (keystone) coefficient.
+    pub perspective_y: f64,
+}
+
+/// Decodes PP-DocLayoutV4's postprocessed ONNX outputs.
+///
+/// `quads` is `[class, score, x1, y1, ..., x4, y4]` per detection in rendered
+/// pixels (already scaled by the model's `scale_factor` input),
+/// `query_indices` maps each detection back to its decoder query, and the two
+/// `[num_queries, num_queries]` matrices are the D²RO relative and successor
+/// logits.  Returns page-point regions sorted by reading order.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_v4(
+    quads: &[f32],
+    query_indices: &[i64],
+    count: usize,
+    relative: &[f32],
+    successor: &[f32],
+    num_queries: usize,
+    labels: &[String],
+    dpi: f32,
+    score_threshold: f32,
+) -> Vec<Region> {
+    let pixels_per_point = f64::from(dpi) / 72.0;
+    let kept_count = count
+        .min(quads.len() / 10)
+        .min(query_indices.len())
+        .min(num_queries.max(1));
+    if kept_count == 0 || num_queries == 0 {
+        return Vec::new();
+    }
+
+    struct Kept {
+        query: usize,
+        class: usize,
+        score: f32,
+        corners: [[f64; 2]; 4],
+    }
+
+    let mut kept: Vec<Kept> = Vec::new();
+    for index in 0..kept_count {
+        let base = index * 10;
+        let score = quads[base + 1];
+        if !(score >= score_threshold) {
+            continue;
+        }
+        let query = query_indices[index];
+        if query < 0 {
+            continue;
+        }
+        let query = query as usize;
+        if query >= num_queries {
+            continue;
+        }
+        let mut corners = [[0.0f64; 2]; 4];
+        for corner in 0..4 {
+            corners[corner] = [
+                f64::from(quads[base + 2 + corner * 2]) / pixels_per_point,
+                f64::from(quads[base + 3 + corner * 2]) / pixels_per_point,
+            ];
+        }
+        kept.push(Kept {
+            query,
+            class: quads[base].max(0.0) as usize,
+            score,
+            corners,
+        });
+    }
+    if kept.is_empty() {
+        return Vec::new();
+    }
+
+    // The pairwise matrices are indexed by decoder query, not by detection:
+    // one query may appear under several labels.  Restrict them to the
+    // queries that survived the score threshold, in ascending order, matching
+    // `torch.unique` in the reference postprocess.
+    let mut unique_queries: Vec<usize> = kept.iter().map(|item| item.query).collect();
+    unique_queries.sort_unstable();
+    unique_queries.dedup();
+    let sub_len = unique_queries.len();
+    let mut sub_relative = vec![0.0f32; sub_len * sub_len];
+    let mut sub_successor = vec![0.0f32; sub_len * sub_len];
+    for row in 0..sub_len {
+        for column in 0..sub_len {
+            let source = unique_queries[row] * num_queries + unique_queries[column];
+            sub_relative[row * sub_len + column] = relative.get(source).copied().unwrap_or(0.0);
+            sub_successor[row * sub_len + column] = successor.get(source).copied().unwrap_or(0.0);
+        }
+    }
+    let ranks = decode_reading_order(&sub_relative, &sub_successor, sub_len);
+
+    let mut ordered: Vec<(i64, usize, Kept)> = kept
+        .into_iter()
+        .map(|item| {
+            let local = unique_queries
+                .binary_search(&item.query)
+                .expect("query was collected above");
+            (ranks[local] as i64, item.query, item)
+        })
+        .collect();
+    ordered.sort_by_key(|(rank, _, _)| *rank);
+
+    ordered
+        .into_iter()
+        .map(|(rank, _, item)| {
+            let x0 = item.corners.iter().map(|corner| corner[0]).fold(f64::INFINITY, f64::min);
+            let x1 = item
+                .corners
+                .iter()
+                .map(|corner| corner[0])
+                .fold(f64::NEG_INFINITY, f64::max);
+            let y0 = item.corners.iter().map(|corner| corner[1]).fold(f64::INFINITY, f64::min);
+            let y1 = item
+                .corners
+                .iter()
+                .map(|corner| corner[1])
+                .fold(f64::NEG_INFINITY, f64::max);
+            Region {
+                class: labels
+                    .get(item.class)
+                    .cloned()
+                    .unwrap_or_else(|| item.class.to_string()),
+                score: item.score,
+                x0,
+                y0,
+                x1,
+                y1,
+                read_order: rank,
+                corners: Some(item.corners),
+            }
+        })
+        .collect()
+}
+
+/// Decodes the D²RO reading order (PaddleX's successor/relative decoder).
+///
+/// `successor[i * n + j] > 0` means `j` directly follows `i`;
+/// `relative[i * n + j] > 0` means `i` is read before `j`.  The successor
+/// graph is made acyclic by dropping the weakest edge of the first DFS cycle,
+/// split into connected components, sorted topologically inside each, and the
+/// components are ordered by their mean relative-order vote.
+pub fn decode_reading_order(relative: &[f32], successor: &[f32], n: usize) -> Vec<usize> {
+    if n <= 1 {
+        return vec![0; n];
+    }
+    let mut edges: Vec<((usize, usize), f32)> = Vec::new();
+    for row in 0..n {
+        for column in 0..n {
+            let value = successor[row * n + column];
+            if row != column && value > 0.0 {
+                edges.push(((row, column), value));
+            }
+        }
+    }
+    let dag = remove_cycles(n, edges);
+    let components = connected_components(n, &dag);
+
+    let mut relative_scores = vec![0.0f64; n * n];
+    for row in 0..n {
+        for column in 0..n {
+            relative_scores[row * n + column] = if row == column {
+                0.0
+            } else {
+                sigmoid(f64::from(relative[row * n + column]))
+            };
+        }
+    }
+    let mut node_votes = vec![0.0f64; n];
+    for column in 0..n {
+        for row in 0..n {
+            node_votes[column] += relative_scores[row * n + column];
+        }
+    }
+
+    let mut component_orders: Vec<(f64, Vec<usize>)> = Vec::new();
+    for component in components {
+        if component.len() == 1 {
+            component_orders.push((node_votes[component[0]], component));
+            continue;
+        }
+        let mut nodes = component;
+        nodes.sort_unstable();
+        let mut local_index = vec![usize::MAX; n];
+        for (local, node) in nodes.iter().enumerate() {
+            local_index[*node] = local;
+        }
+        let local_edges: Vec<(usize, usize)> = dag
+            .iter()
+            .filter(|(a, b)| local_index[*a] != usize::MAX && local_index[*b] != usize::MAX)
+            .map(|(a, b)| (local_index[*a], local_index[*b]))
+            .collect();
+        let local_scores: Vec<f64> = {
+            let mut scores = vec![0.0f64; nodes.len() * nodes.len()];
+            for (row, node) in nodes.iter().enumerate() {
+                for (column, other) in nodes.iter().enumerate() {
+                    scores[row * nodes.len() + column] = relative_scores[node * n + other];
+                }
+            }
+            scores
+        };
+        let local_order = topological_sort(nodes.len(), &local_edges, &local_scores);
+        let order: Vec<usize> = local_order.iter().map(|local| nodes[*local]).collect();
+        let mean = order.iter().map(|node| node_votes[*node]).sum::<f64>() / order.len() as f64;
+        component_orders.push((mean, order));
+    }
+    // Python's `sort` is stable, so equal means keep discovery order.
+    component_orders.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut ranks = vec![0usize; n];
+    let mut rank = 0;
+    for (_, order) in component_orders {
+        for node in order {
+            ranks[node] = rank;
+            rank += 1;
+        }
+    }
+    ranks
+}
+
+/// Parses the five deformation values into [`PageWarp`].
+pub fn decode_warp(values: &[f32]) -> Option<PageWarp> {
+    if values.len() < 5 {
+        return None;
+    }
+    Some(PageWarp {
+        roll_deg: f64::from(values[0]),
+        quadrant_confidence: f64::from(values[1]),
+        shear_deg: f64::from(values[2]),
+        perspective_x: f64::from(values[3]),
+        perspective_y: f64::from(values[4]),
+    })
+}
+
+fn sigmoid(value: f64) -> f64 {
+    if value >= 0.0 {
+        1.0 / (1.0 + (-value).exp())
+    } else {
+        let exponential = value.exp();
+        exponential / (1.0 + exponential)
+    }
+}
+
+fn remove_cycles(n: usize, mut edges: Vec<((usize, usize), f32)>) -> Vec<(usize, usize)> {
+    while let Some(cycle) = find_cycle(n, &edges) {
+        let mut weakest_index = 0;
+        let mut weakest = f32::INFINITY;
+        for step in 0..cycle.len() {
+            let edge = (cycle[step], cycle[(step + 1) % cycle.len()]);
+            let value = edges
+                .iter()
+                .find(|(key, _)| *key == edge)
+                .map(|(_, value)| *value)
+                .unwrap_or(f32::INFINITY);
+            if value < weakest {
+                weakest = value;
+                weakest_index = step;
+            }
+        }
+        let drop = (cycle[weakest_index], cycle[(weakest_index + 1) % cycle.len()]);
+        edges.retain(|(key, _)| *key != drop);
+    }
+    edges.into_iter().map(|(key, _)| key).collect()
+}
+
+fn find_cycle(n: usize, edges: &[((usize, usize), f32)]) -> Option<Vec<usize>> {
+    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for ((from, to), _) in edges {
+        adjacency[*from].push(*to);
+    }
+    let mut visited = vec![false; n];
+    let mut on_path = vec![false; n];
+    for node in 0..n {
+        if visited[node] {
+            continue;
+        }
+        let mut path = Vec::new();
+        if let Some(cycle) = visit(node, &adjacency, &mut visited, &mut on_path, &mut path) {
+            return Some(cycle);
+        }
+    }
+    None
+}
+
+fn visit(
+    node: usize,
+    adjacency: &[Vec<usize>],
+    visited: &mut [bool],
+    on_path: &mut [bool],
+    path: &mut Vec<usize>,
+) -> Option<Vec<usize>> {
+    visited[node] = true;
+    on_path[node] = true;
+    path.push(node);
+    for &neighbor in &adjacency[node] {
+        if !visited[neighbor] {
+            if let Some(cycle) = visit(neighbor, adjacency, visited, on_path, path) {
+                return Some(cycle);
+            }
+        } else if on_path[neighbor] {
+            let start = path.iter().position(|&item| item == neighbor)?;
+            return Some(path[start..].to_vec());
+        }
+    }
+    path.pop();
+    on_path[node] = false;
+    None
+}
+
+fn connected_components(n: usize, edges: &[(usize, usize)]) -> Vec<Vec<usize>> {
+    let mut parent: Vec<usize> = (0..n).collect();
+    for (from, to) in edges {
+        union(&mut parent, *from, *to);
+    }
+    let mut root_component = vec![usize::MAX; n];
+    let mut components: Vec<Vec<usize>> = Vec::new();
+    for node in 0..n {
+        let root = find_root(&mut parent, node);
+        if root_component[root] == usize::MAX {
+            root_component[root] = components.len();
+            components.push(Vec::new());
+        }
+        components[root_component[root]].push(node);
+    }
+    components
+}
+
+fn find_root(parent: &mut [usize], node: usize) -> usize {
+    if parent[node] != node {
+        let root = find_root(parent, parent[node]);
+        parent[node] = root;
+    }
+    parent[node]
+}
+
+fn union(parent: &mut [usize], left: usize, right: usize) {
+    let left_root = find_root(parent, left);
+    let right_root = find_root(parent, right);
+    if left_root != right_root {
+        parent[right_root] = left_root;
+    }
+}
+
+fn topological_sort(n: usize, edges: &[(usize, usize)], scores: &[f64]) -> Vec<usize> {
+    let mut in_degree = vec![0usize; n];
+    let mut graph: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (from, to) in edges {
+        graph[*from].push(*to);
+        in_degree[*to] += 1;
+    }
+    let mut candidates: Vec<usize> = (0..n).filter(|&node| in_degree[node] == 0).collect();
+    let mut order = Vec::with_capacity(n);
+    while !candidates.is_empty() {
+        let best = if candidates.len() == 1 {
+            candidates[0]
+        } else {
+            let mut best = candidates[0];
+            let mut best_score = -1.0f64;
+            for &candidate in &candidates {
+                let score: f64 = candidates
+                    .iter()
+                    .filter(|&&other| other != candidate)
+                    .map(|&other| scores[candidate * n + other])
+                    .sum();
+                if score > best_score || (score == best_score && candidate < best) {
+                    best_score = score;
+                    best = candidate;
+                }
+            }
+            best
+        };
+        candidates.retain(|&candidate| candidate != best);
+        order.push(best);
+        for &neighbor in &graph[best] {
+            in_degree[neighbor] = in_degree[neighbor].saturating_sub(1);
+            if in_degree[neighbor] == 0 {
+                candidates.push(neighbor);
+            }
+        }
+    }
+    if order.len() < n {
+        for node in 0..n {
+            if !order.contains(&node) {
+                order.push(node);
+            }
+        }
+    }
+    order
 }
 
 #[cfg(test)]
@@ -341,6 +748,7 @@ mod tests {
                 x1: 110.0,
                 y1: 40.0,
                 read_order: 0,
+                corners: None,
             },
             Region {
                 class: "text".to_string(),
@@ -350,6 +758,7 @@ mod tests {
                 x1: 250.0,
                 y1: 120.0,
                 read_order: -1,
+                corners: None,
             },
         ];
         let input = [AnalysisPageInput {
@@ -478,5 +887,109 @@ mod tests {
                 row_width: 7
             })
         );
+    }
+
+    #[test]
+    fn reading_order_follows_a_successor_chain() {
+        let n = 3;
+        let mut successor = vec![0.0f32; n * n];
+        successor[1] = 2.0; // 0 -> 1
+        successor[1 * n + 2] = 2.0; // 1 -> 2
+        let relative = vec![0.0f32; n * n];
+        assert_eq!(decode_reading_order(&relative, &successor, n), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn reading_order_drops_the_weakest_edge_of_the_first_cycle() {
+        let n = 3;
+        let mut successor = vec![0.0f32; n * n];
+        successor[1] = 3.0; // 0 -> 1
+        successor[1 * n + 2] = 1.0; // 1 -> 2 (weakest)
+        successor[2 * n] = 2.0; // 2 -> 0
+        let relative = vec![0.0f32; n * n];
+        // 1 -> 2 is removed, leaving 2 -> 0 -> 1.
+        assert_eq!(decode_reading_order(&relative, &successor, n), vec![1, 2, 0]);
+    }
+
+    #[test]
+    fn reading_order_orders_components_by_relative_votes() {
+        let n = 4;
+        let mut successor = vec![0.0f32; n * n];
+        successor[1] = 1.0; // 0 -> 1
+        successor[2 * n + 3] = 1.0; // 2 -> 3
+        let mut relative = vec![0.0f32; n * n];
+        for row in [2, 3] {
+            for column in [0, 1] {
+                relative[row * n + column] = 10.0;
+            }
+        }
+        // Component {2, 3} has the lower mean vote, so it is read first.
+        assert_eq!(decode_reading_order(&relative, &successor, n), vec![2, 3, 0, 1]);
+    }
+
+    #[test]
+    fn decode_v4_orders_detections_and_keeps_quadrilaterals() {
+        let n = 2;
+        let labels: Vec<String> = ["text", "title"].iter().map(|s| (*s).to_string()).collect();
+        // [class, score, x1, y1, x2, y2, x3, y3, x4, y4] in pixels at 72 dpi.
+        let quads = vec![
+            0.0, 0.9, 10.0, 10.0, 110.0, 10.0, 110.0, 40.0, 10.0, 40.0, //
+            1.0, 0.8, 10.0, 50.0, 110.0, 50.0, 110.0, 80.0, 10.0, 80.0,
+        ];
+        let query_indices = vec![0i64, 1i64];
+        let mut successor = vec![0.0f32; n * n];
+        successor[0 * n + 1] = 5.0; // query 0 -> query 1
+        let relative = vec![0.0f32; n * n];
+        let regions = decode_v4(
+            &quads,
+            &query_indices,
+            n,
+            &relative,
+            &successor,
+            n,
+            &labels,
+            72.0,
+            0.5,
+        );
+        assert_eq!(regions.len(), 2);
+        assert_eq!(regions[0].class, "text");
+        assert_eq!(regions[0].read_order, 0);
+        assert_eq!(regions[0].corners.unwrap()[0], [10.0, 10.0]);
+        assert_eq!(regions[0].x0, 10.0);
+        assert_eq!(regions[0].y1, 40.0);
+        assert_eq!(regions[1].class, "title");
+        assert_eq!(regions[1].read_order, 1);
+    }
+
+    #[test]
+    fn decode_v4_filters_low_scores_and_bad_queries() {
+        let labels: Vec<String> = vec!["text".to_string()];
+        let quads = vec![
+            0.0, 0.4, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, //
+            0.0, 0.9, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0,
+        ];
+        let query_indices = vec![0i64, 7i64];
+        let relative = vec![0.0f32; 4];
+        let successor = vec![0.0f32; 4];
+        let regions = decode_v4(
+            &quads,
+            &query_indices,
+            2,
+            &relative,
+            &successor,
+            2,
+            &labels,
+            72.0,
+            0.5,
+        );
+        assert!(regions.is_empty(), "low score and out-of-range query drop out");
+    }
+
+    #[test]
+    fn warp_params_decode_in_order() {
+        let warp = decode_warp(&[-6.9, 1.0, -1.96, 0.00098, 0.0087]).unwrap();
+        assert!((warp.roll_deg + 6.9).abs() < 1e-5);
+        assert_eq!(warp.quadrant_confidence, 1.0);
+        assert!((warp.shear_deg + 1.96).abs() < 1e-5);
     }
 }

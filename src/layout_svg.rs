@@ -143,6 +143,7 @@ mod tests {
             x1,
             y1,
             read_order: order,
+            corners: None,
         }
     }
 

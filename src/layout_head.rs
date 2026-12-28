@@ -17,7 +17,7 @@ use std::path::Path;
 use torcular_render::{render, Viewport};
 
 use crate::layout_args::{DetectArgs, DrawFormat, DrawTarget, Ep};
-use crate::layout_decoder::{self, decode_rows, rows_to_regions, Region};
+use crate::layout_decoder::{self, decode_rows, decode_v4, decode_warp, rows_to_regions, PageWarp, Region};
 use crate::layout_draw;
 use crate::layout_labels;
 use crate::layout_svg;
@@ -383,6 +383,7 @@ struct PageResult {
     height_px: u32,
     rgba: Option<Vec<u8>>,
     regions: Vec<Region>,
+    warp: Option<PageWarp>,
 }
 
 fn detect_page(
@@ -468,24 +469,85 @@ fn detect_page(
         .run(inputs)
         .map_err(|error| format!("inference failed: {error}"))?;
 
-    let Some((_, boxes)) = outputs.iter().next() else {
-        return Err("model produced no outputs".to_string());
-    };
-    let (shape, data) = boxes
+    let mut outputs_iter = outputs.iter();
+    let (_, first) = outputs_iter
+        .next()
+        .ok_or_else(|| "model produced no outputs".to_string())?;
+    let (shape, data) = first
         .try_extract_tensor::<f32>()
         .map_err(|error| format!("box tensor extract failed: {error}"))?;
-    let mut rows = decode_rows(shape, data).map_err(|error| error.to_string())?;
-    // PaddleDetection exports also emit `num_object`; when present it trims
-    // the padded query rows.  Shape-only decoding still works without it.
-    for (_, value) in outputs.iter().skip(1) {
-        if let Ok((_, counts)) = value.try_extract_tensor::<i64>() {
-            if let Some(count) = counts.first() {
-                rows.truncate((*count).max(0) as usize);
+
+    // PP-DocLayoutV4's ONNX export postprocesses inside the graph: the first
+    // output is `[label, score, x1, y1, ..., x4, y4]` in rendered pixels, the
+    // second the detection count, the third the decoder query index of each
+    // detection, then the D²RO relative/successor matrices and the page warp.
+    // V3 exports keep the rectangular `[class, score, box, order]` rows.
+    let (regions, warp) = if shape.last().copied() == Some(10) {
+        let (_, count_value) = outputs_iter
+            .next()
+            .ok_or_else(|| "model output 1 (count) missing".to_string())?;
+        let count = count_value
+            .try_extract_tensor::<i32>()
+            .map(|(_, counts)| counts.first().copied().unwrap_or(0))
+            .or_else(|_| {
+                count_value
+                    .try_extract_tensor::<i64>()
+                    .map(|(_, counts)| counts.first().copied().unwrap_or(0) as i32)
+            })
+            .map_err(|error| format!("count tensor: {error}"))?
+            .max(0) as usize;
+        let (_, queries_value) = outputs_iter
+            .next()
+            .ok_or_else(|| "model output 2 (query index) missing".to_string())?;
+        let (_, queries) = queries_value
+            .try_extract_tensor::<i64>()
+            .map_err(|error| format!("query index tensor: {error}"))?;
+        let (_, relative_value) = outputs_iter
+            .next()
+            .ok_or_else(|| "model output 3 (relative order) missing".to_string())?;
+        let (relative_shape, relative) = relative_value
+            .try_extract_tensor::<f32>()
+            .map_err(|error| format!("relative order tensor: {error}"))?;
+        let (_, successor_value) = outputs_iter
+            .next()
+            .ok_or_else(|| "model output 4 (successor order) missing".to_string())?;
+        let (_, successor) = successor_value
+            .try_extract_tensor::<f32>()
+            .map_err(|error| format!("successor order tensor: {error}"))?;
+        let num_queries = relative_shape.get(1).copied().unwrap_or(0).max(0) as usize;
+        let regions = decode_v4(
+            data,
+            queries,
+            count,
+            relative,
+            successor,
+            num_queries,
+            labels,
+            dpi,
+            score_threshold,
+        );
+        let warp = match outputs_iter.next() {
+            Some((_, value)) => match value.try_extract_tensor::<f32>() {
+                Ok((_, values)) => decode_warp(values),
+                Err(_) => None,
+            },
+            None => None,
+        };
+        (regions, warp)
+    } else {
+        let mut rows = decode_rows(shape, data).map_err(|error| error.to_string())?;
+        // PaddleDetection exports also emit `num_object`; when present it trims
+        // the padded query rows.  Shape-only decoding still works without it.
+        for (_, value) in outputs_iter {
+            if let Ok((_, counts)) = value.try_extract_tensor::<i64>() {
+                if let Some(count) = counts.first() {
+                    rows.truncate((*count).max(0) as usize);
+                }
+                break;
             }
-            break;
         }
-    }
-    let regions = rows_to_regions(&rows, labels, dpi, score_threshold);
+        (rows_to_regions(&rows, labels, dpi, score_threshold), None)
+    };
     let pixels_per_point = f64::from(dpi) / 72.0;
     Ok(PageResult {
         page: page_info.index,
@@ -495,6 +557,7 @@ fn detect_page(
         height_px: pixmap.height(),
         rgba,
         regions,
+        warp,
     })
 }
 
@@ -530,15 +593,21 @@ fn regions_json(regions: &[Region]) -> Vec<serde_json::Value> {
     regions
         .iter()
         .map(|region| {
-            serde_json::json!({
-                "class": region.class,
-                "score": region.score,
-                "x0": region.x0,
-                "y0": region.y0,
-                "x1": region.x1,
-                "y1": region.y1,
-                "read_order": region.read_order,
-            })
+            {
+                let mut value = serde_json::json!({
+                    "class": region.class,
+                    "score": region.score,
+                    "x0": region.x0,
+                    "y0": region.y0,
+                    "x1": region.x1,
+                    "y1": region.y1,
+                    "read_order": region.read_order,
+                });
+                if let Some(corners) = region.corners {
+                    value["corners"] = serde_json::json!(corners);
+                }
+                value
+            }
         })
         .collect()
 }

@@ -164,6 +164,7 @@ mod tests {
             x1,
             y1,
             read_order: 0,
+            corners: None,
         }
     }
 
