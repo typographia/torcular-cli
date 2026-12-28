@@ -1069,6 +1069,21 @@ pub(crate) fn show_a11y(path: &str, args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     };
     let strict = args.iter().any(|arg| arg == "--strict");
+    if let Some(html_path) = flag_value(args, "--html") {
+        let html = a11y_report_html(path, &report);
+        match std::fs::write(html_path, html) {
+            Ok(()) => {
+                if strict && !report.issues.is_empty() {
+                    return ExitCode::from(1);
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("torcular a11y: {html_path}: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
     if args.iter().any(|arg| arg == "--json") {
         let nodes = report.nodes.iter().map(a11y_node_json).collect::<Vec<_>>();
         let issues: Vec<serde_json::Value> = report
@@ -1138,6 +1153,119 @@ pub(crate) fn show_a11y(path: &str, args: &[String]) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn a11y_node_html(node: &torcular_content::a11y::A11yNode, out: &mut String) {
+    use std::fmt::Write as _;
+    let _ = write!(out, "<li><strong>{}</strong>", html_escape(&node.role));
+    if let Some(page) = node.page {
+        let _ = write!(out, " <span class=\"page\">page {}</span>", page + 1);
+    }
+    if let Some(mcid) = node.mcid {
+        let _ = write!(out, " <span class=\"mcid\">MCID {mcid}</span>");
+    }
+    if let Some(alt) = node.alt.as_deref() {
+        let _ = write!(out, " <span class=\"alt\">alt: {}</span>", html_escape(alt));
+    }
+    if let Some(actual) = node.actual_text.as_deref() {
+        let _ = write!(
+            out,
+            " <span class=\"actual\">actual: {}</span>",
+            html_escape(actual)
+        );
+    }
+    if let Some(title) = node.title.as_deref() {
+        let _ = write!(
+            out,
+            " <span class=\"title\">title: {}</span>",
+            html_escape(title)
+        );
+    }
+    if let Some(lang) = node.lang.as_deref() {
+        let _ = write!(out, " <span class=\"lang\">{}</span>", html_escape(lang));
+    }
+    if !node.kids.is_empty() {
+        out.push_str("<ul>");
+        for kid in &node.kids {
+            a11y_node_html(kid, out);
+        }
+        out.push_str("</ul>");
+    }
+    out.push_str("</li>");
+}
+
+fn a11y_report_html(path: &str, report: &torcular_content::a11y::A11yReport) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let title = report.title.as_deref().unwrap_or(path);
+    out.push_str("<!doctype html>\n<html lang=\"");
+    out.push_str(&html_escape(report.language.as_deref().unwrap_or("und")));
+    out.push_str("\"><head><meta charset=\"utf-8\"><title>Accessibility report: ");
+    out.push_str(&html_escape(title));
+    out.push_str("</title><style>body{font-family:system-ui,sans-serif;margin:2rem;line-height:1.4}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:.35rem .6rem;text-align:left}ul{list-style:none;padding-left:1.2rem}li{margin:.15rem 0}.error{color:#b00020;font-weight:600}.warning{color:#8a5a00}.info{color:#555}.meta{color:#555}</style></head><body>\n");
+    let _ = writeln!(out, "<h1>Accessibility report</h1>");
+    let _ = writeln!(out, "<p class=\"meta\">File: {}</p>", html_escape(path));
+    let _ = writeln!(out, "<table><tbody>");
+    let _ = writeln!(
+        out,
+        "<tr><th>Language</th><td>{}</td></tr>",
+        html_escape(report.language.as_deref().unwrap_or("(missing)"))
+    );
+    let _ = writeln!(
+        out,
+        "<tr><th>Title</th><td>{}</td></tr>",
+        html_escape(report.title.as_deref().unwrap_or("(missing)"))
+    );
+    let _ = writeln!(out, "<tr><th>Score</th><td>{}/100</td></tr>", report.score);
+    let _ = writeln!(
+        out,
+        "<tr><th>Figures without alt</th><td>{}</td></tr>",
+        report.figures_without_alt
+    );
+    let _ = writeln!(
+        out,
+        "<tr><th>Issues</th><td>{}</td></tr>",
+        report.issues.len()
+    );
+    out.push_str("</tbody></table>\n");
+    out.push_str("<h2>Issues</h2>\n");
+    if report.issues.is_empty() {
+        out.push_str("<p>No issues found.</p>\n");
+    } else {
+        out.push_str("<table><thead><tr><th>Severity</th><th>Page</th><th>Code</th><th>Role</th><th>Message</th></tr></thead><tbody>\n");
+        for issue in &report.issues {
+            let severity = issue.severity.as_str();
+            let page = issue
+                .page
+                .map(|page| (page + 1).to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let _ = writeln!(
+                out,
+                "<tr class=\"{}\"><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                severity,
+                severity,
+                page,
+                html_escape(&issue.code),
+                html_escape(issue.role.as_deref().unwrap_or("-")),
+                html_escape(&issue.message)
+            );
+        }
+        out.push_str("</tbody></table>\n");
+    }
+    out.push_str("<h2>Structure tree</h2>\n<ul>\n");
+    for node in &report.nodes {
+        a11y_node_html(node, &mut out);
+    }
+    out.push_str("</ul>\n</body></html>\n");
+    out
 }
 
 pub(crate) fn a11y_node_json(node: &torcular_content::a11y::A11yNode) -> serde_json::Value {

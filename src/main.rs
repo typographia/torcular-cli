@@ -498,7 +498,7 @@ fn main() -> ExitCode {
         Some("a11y") => match args.get(1) {
             Some(path) => show_a11y(path, &args),
             None => {
-                eprintln!("usage: torcular a11y <file> [--json] [--strict]");
+                eprintln!("usage: torcular a11y <file> [--json] [--html OUT.html] [--strict]");
                 ExitCode::from(2)
             }
         },
