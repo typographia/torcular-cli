@@ -210,3 +210,49 @@ fn signs_with_local_timestamp_authority() {
     assert_eq!(missing_cert.status.code(), Some(2));
     std::fs::remove_file(&output_path).ok();
 }
+
+#[test]
+fn adds_document_timestamp_to_signed_pdf() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fixture = root.join("../torcular-content/tests/fixtures/a11y_160f.pdf");
+    let tsa_key = root.join("../torcular-write/tests/fixtures/sign_ec256_key.pem");
+    let tsa_cert = root.join("../torcular-write/tests/fixtures/sign_ec256_cert.pem");
+    let output_path = std::env::temp_dir().join(format!(
+        "torcular-doc-timestamp-{}.pdf",
+        std::process::id()
+    ));
+    let output = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("signatures")
+        .arg(&fixture)
+        .arg("--document-timestamp")
+        .arg("--tsa-key")
+        .arg(&tsa_key)
+        .arg("--tsa-cert")
+        .arg(&tsa_cert)
+        .arg("--out")
+        .arg(&output_path)
+        .output()
+        .expect("run torcular signatures --document-timestamp");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = signatures(&output_path);
+    let signatures = report["signatures"].as_array().unwrap();
+    assert_eq!(signatures.len(), 1);
+    assert_eq!(signatures[0]["name"], "DocumentTimestamp1");
+    assert_eq!(signatures[0]["verified"], true);
+    assert_eq!(signatures[0]["sub_filter"], "ETSI.RFC3161");
+
+    let missing = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("signatures")
+        .arg(&fixture)
+        .arg("--document-timestamp")
+        .arg("--out")
+        .arg(&output_path)
+        .output()
+        .expect("run torcular signatures without TSA args");
+    assert_eq!(missing.status.code(), Some(2));
+    std::fs::remove_file(&output_path).ok();
+}

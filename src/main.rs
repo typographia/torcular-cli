@@ -61,6 +61,8 @@ Usage:
                     [--name FIELD] [--rect L,B,R,T]
                     [--tsa-key KEY.pem --tsa-cert CERT.pem]  (PAdES B-T)
                     [--dss-cert FILE]... [--dss-ocsp FILE]... [--dss-crl FILE]...
+  torcular signatures <file> --document-timestamp --tsa-key KEY.pem
+                    --tsa-cert CERT.pem --out PDF   add PAdES B-LTA timestamp
   torcular preflight <file>             PDF/A-lite preflight and structural audit
                     [--profile audit|pdfa-1|pdfa-2|pdfa-3] [--json]
   torcular optimize <in> --out OUT.pdf  full rewrite/compaction (gc, stream dedupe,
@@ -359,7 +361,11 @@ fn main() -> ExitCode {
             }
         },
         Some("signatures") => match args.get(1) {
-            Some(path) if args.iter().any(|arg| arg == "--sign") => {
+            Some(path)
+                if args
+                    .iter()
+                    .any(|arg| arg == "--sign" || arg == "--document-timestamp") =>
+            {
                 #[cfg(feature = "edit")]
                 {
                     sign_pdf(path, &args)

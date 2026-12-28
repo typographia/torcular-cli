@@ -769,10 +769,12 @@ pub(crate) fn pages_command(args: &[String]) -> ExitCode {
 
 #[cfg(feature = "edit")]
 pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
-    let Some(key_path) = flag_value(args, "--sign") else {
-        eprintln!("torcular signatures: --sign KEY.pem is required");
+    let document_timestamp = args.iter().any(|arg| arg == "--document-timestamp");
+    let key_path = flag_value(args, "--sign");
+    if key_path.is_none() && !document_timestamp {
+        eprintln!("torcular signatures: --sign KEY.pem or --document-timestamp is required");
         return ExitCode::from(2);
-    };
+    }
     let Some(output_path) = flag_value(args, "--out") else {
         eprintln!("torcular signatures: --out PDF is required when signing");
         return ExitCode::from(2);
@@ -784,12 +786,15 @@ pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let key_pem = match std::fs::read_to_string(key_path) {
-        Ok(pem) => pem,
-        Err(error) => {
-            eprintln!("torcular signatures: {key_path}: {error}");
-            return ExitCode::from(2);
-        }
+    let key_pem = match key_path {
+        Some(key_path) => match std::fs::read_to_string(key_path) {
+            Ok(pem) => pem,
+            Err(error) => {
+                eprintln!("torcular signatures: {key_path}: {error}");
+                return ExitCode::from(2);
+            }
+        },
+        None => String::new(),
     };
     let cert_pem = match flag_value(args, "--cert") {
         Some(cert_path) => match std::fs::read_to_string(cert_path) {
@@ -813,7 +818,7 @@ pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
     };
     let tsa_key_path = flag_value(args, "--tsa-key");
     let tsa_cert_path = flag_value(args, "--tsa-cert");
-    let (tsa_key_pkcs8_pem, tsa_cert_pem) = match (tsa_key_path, tsa_cert_path) {
+    let tsa_pair = match (tsa_key_path, tsa_cert_path) {
         (Some(key_path), Some(cert_path)) => {
             let key = match std::fs::read_to_string(key_path) {
                 Ok(pem) => pem,
@@ -829,14 +834,20 @@ pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            (Some(key), Some(cert))
+            Some((key, cert))
         }
-        (None, None) => (None, None),
+        (None, None) => None,
         _ => {
             eprintln!("torcular signatures: --tsa-key and --tsa-cert must be supplied together");
             return ExitCode::from(2);
         }
     };
+    if document_timestamp && tsa_pair.is_none() {
+        eprintln!(
+            "torcular signatures: --document-timestamp needs --tsa-key and --tsa-cert"
+        );
+        return ExitCode::from(2);
+    }
     let read_dss_files = |flag: &str| -> Result<Vec<Vec<u8>>, String> {
         flag_values(args, flag)
             .into_iter()
@@ -864,31 +875,35 @@ pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let request = torcular_engine::SignRequest {
-        key_pkcs8_pem: key_pem,
-        cert_pem,
-        reason: flag_value(args, "--reason").map(str::to_string),
-        location: flag_value(args, "--location").map(str::to_string),
-        contact: flag_value(args, "--contact").map(str::to_string),
-        field: flag_value(args, "--field").map(str::to_string),
-        rect,
-        name: flag_value(args, "--name").map(str::to_string),
-        tsa_key_pkcs8_pem,
-        tsa_cert_pem,
-    };
-    let document = match torcular_engine::Document::open_with(bytes, &engine_options(args)) {
+    let document = match torcular_engine::Document::open_with(bytes.clone(), &engine_options(args)) {
         Ok(document) => document,
         Err(error) => {
             eprintln!("torcular signatures: {path}: {error}");
             return ExitCode::from(2);
         }
     };
-    let mut signed = match document.sign(&request) {
-        Ok(signed) => signed,
-        Err(error) => {
-            eprintln!("torcular signatures: {path}: {error}");
-            return ExitCode::from(2);
+    let mut signed = if key_path.is_some() {
+        let request = torcular_engine::SignRequest {
+            key_pkcs8_pem: key_pem,
+            cert_pem,
+            reason: flag_value(args, "--reason").map(str::to_string),
+            location: flag_value(args, "--location").map(str::to_string),
+            contact: flag_value(args, "--contact").map(str::to_string),
+            field: flag_value(args, "--field").map(str::to_string),
+            rect,
+            name: flag_value(args, "--name").map(str::to_string),
+            tsa_key_pkcs8_pem: tsa_pair.as_ref().map(|(key, _)| key.clone()),
+            tsa_cert_pem: tsa_pair.as_ref().map(|(_, cert)| cert.clone()),
+        };
+        match document.sign(&request) {
+            Ok(signed) => signed,
+            Err(error) => {
+                eprintln!("torcular signatures: {path}: {error}");
+                return ExitCode::from(2);
+            }
         }
+    } else {
+        bytes
     };
     if !dss_certs.is_empty() || !dss_ocsps.is_empty() || !dss_crls.is_empty() {
         let data = torcular_engine::ValidationData {
@@ -905,6 +920,23 @@ pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
         };
         signed = match signed_document.embed_validation_data(&data) {
             Ok(embedded) => embedded,
+            Err(error) => {
+                eprintln!("torcular signatures: {path}: {error}");
+                return ExitCode::from(2);
+            }
+        };
+    }
+    if document_timestamp {
+        let (tsa_key, tsa_cert) = tsa_pair.as_ref().expect("validated above");
+        let timestamped_document = match torcular_engine::Document::open(signed.clone()) {
+            Ok(document) => document,
+            Err(error) => {
+                eprintln!("torcular signatures: {path}: {error}");
+                return ExitCode::from(2);
+            }
+        };
+        signed = match timestamped_document.add_document_timestamp(tsa_key, tsa_cert) {
+            Ok(stamped) => stamped,
             Err(error) => {
                 eprintln!("torcular signatures: {path}: {error}");
                 return ExitCode::from(2);
