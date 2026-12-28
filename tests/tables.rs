@@ -210,3 +210,39 @@ fn text_directory_jsonl_supports_parallel_jobs() {
     assert_eq!(invalid.status.code(), Some(2));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tables_reads_pdf_bytes_from_stdin() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../torcular-content/tests/fixtures/a11y_160f.pdf");
+    let bytes = std::fs::read(&fixture).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("tables")
+        .arg("-")
+        .arg("--json")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn torcular tables -");
+    child.stdin.take().unwrap().write_all(&bytes).unwrap();
+    let output = child.wait_with_output().expect("wait torcular tables -");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let payload: serde_json::Value = serde_json::from_slice(&output.stdout).expect("tables JSON");
+    let text = payload.to_string();
+    assert!(text.contains("code postal"), "{text}");
+    assert!(text.contains("\"grid\""), "{text}");
+    let mut broken = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("tables")
+        .arg("-")
+        .arg("--json")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn torcular tables - broken");
+    broken.stdin.take().unwrap().write_all(b"not a pdf").unwrap();
+    let broken = broken.wait_with_output().expect("wait broken stdin");
+    assert_eq!(broken.status.code(), Some(1));
+}

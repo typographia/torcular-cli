@@ -75,17 +75,32 @@ pub(crate) fn tables_cli(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let loaded = match torcular_engine::Document::open_path_with(path, &engine_options(args)) {
-        Ok(document) => document,
-        Err(error) => {
-            eprintln!("torcular tables: {path}: {error}");
+    let loaded = if path == "-" {
+        let mut bytes = Vec::new();
+        if let Err(error) = std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut bytes) {
+            eprintln!("torcular tables: <stdin>: {error}");
             return ExitCode::from(1);
+        }
+        match torcular_engine::Document::open_with(bytes, &engine_options(args)) {
+            Ok(document) => document,
+            Err(error) => {
+                eprintln!("torcular tables: <stdin>: {error}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        match torcular_engine::Document::open_path_with(path, &engine_options(args)) {
+            Ok(document) => document,
+            Err(error) => {
+                eprintln!("torcular tables: {path}: {error}");
+                return ExitCode::from(1);
+            }
         }
     };
     let document = match loaded.graph() {
         Ok(graph) => graph,
         Err(error) => {
-            eprintln!("torcular tables: {path}: {error}");
+            eprintln!("torcular tables: {}: {error}", if path == "-" { "<stdin>" } else { path });
             return ExitCode::from(1);
         }
     };

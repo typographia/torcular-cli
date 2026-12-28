@@ -585,7 +585,7 @@ fn main() -> ExitCode {
         Some("tables") => match args.get(1) {
             Some(input) => tables_cli(input, &args),
             _ => {
-                eprintln!("usage: torcular tables <file> [--pages N[-M],...] [--json|--csv|--markdown]");
+                eprintln!("usage: torcular tables <file|-> [--pages N[-M],...] [--json|--csv|--markdown]");
                 ExitCode::from(2)
             }
         },
