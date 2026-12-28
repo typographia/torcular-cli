@@ -326,3 +326,103 @@ fn page_property_argument_errors_exit_2() {
 
     assert!(!out.exists());
 }
+
+#[test]
+fn page_box_edit_round_trips_and_validates() {
+    let dir = work_dir("boxes");
+    let input = write_file(&dir, "in.pdf", &fixture(3));
+    let out1 = dir.join("timmed.pdf");
+    let result = run(&[
+        "pages".as_ref(),
+        input.as_os_str(),
+        "--set-box".as_ref(),
+        "trim".as_ref(),
+        "--rect".as_ref(),
+        "10,10,600,780".as_ref(),
+        "--pages".as_ref(),
+        "1-2".as_ref(),
+        "--out".as_ref(),
+        out1.as_os_str(),
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let trimmed = std::fs::read(&out1).unwrap();
+    for page in 1..=2 {
+        let dict = page_dict(&trimmed, page);
+        let rect = dict.get(b"TrimBox").unwrap().as_array().unwrap();
+        assert_eq!(rect[0].as_float().unwrap(), 10.0);
+        assert_eq!(rect[2].as_float().unwrap(), 600.0);
+        assert_eq!(rect[3].as_float().unwrap(), 780.0);
+    }
+    assert!(page_dict(&trimmed, 3).get(b"TrimBox").is_err());
+
+    let out2 = dir.join("cropped.pdf");
+    let result = run(&[
+        "pages".as_ref(),
+        out1.as_os_str(),
+        "--set-box".as_ref(),
+        "CropBox".as_ref(),
+        "--rect".as_ref(),
+        "20,20,580,760".as_ref(),
+        "--out".as_ref(),
+        out2.as_os_str(),
+        "--incremental".as_ref(),
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let cropped = std::fs::read(&out2).unwrap();
+    assert!(cropped.starts_with(&trimmed));
+    for page in 1..=3 {
+        let dict = page_dict(&cropped, page);
+        assert_eq!(
+            dict.get(b"CropBox").unwrap().as_array().unwrap()[0]
+                .as_float()
+                .unwrap(),
+            20.0
+        );
+    }
+
+    let invalid_rect = run(&[
+        "pages".as_ref(),
+        input.as_os_str(),
+        "--set-box".as_ref(),
+        "media".as_ref(),
+        "--rect".as_ref(),
+        "10,10,10,20".as_ref(),
+        "--out".as_ref(),
+        out2.as_os_str(),
+    ]);
+    assert_eq!(invalid_rect.status.code(), Some(2));
+
+    let unknown_box = run(&[
+        "pages".as_ref(),
+        input.as_os_str(),
+        "--set-box".as_ref(),
+        "bogus".as_ref(),
+        "--rect".as_ref(),
+        "0,0,100,100".as_ref(),
+        "--out".as_ref(),
+        out2.as_os_str(),
+    ]);
+    assert!(!unknown_box.status.success());
+
+    let non_contiguous = run(&[
+        "pages".as_ref(),
+        input.as_os_str(),
+        "--set-box".as_ref(),
+        "crop".as_ref(),
+        "--rect".as_ref(),
+        "0,0,100,100".as_ref(),
+        "--pages".as_ref(),
+        "1,3".as_ref(),
+        "--out".as_ref(),
+        out2.as_os_str(),
+    ]);
+    assert_eq!(non_contiguous.status.code(), Some(2));
+}

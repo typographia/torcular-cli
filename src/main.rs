@@ -117,6 +117,7 @@ Usage:
   torcular pages <in> --tab-order R|C|S --page N --out OUT.pdf [--incremental]
   torcular pages <in> --page-action open|close --page N --script JS|--clear-action --out OUT.pdf
   torcular pages <in> --transition Dissolve|none [--duration S] [--pages SPEC] --out OUT.pdf
+  torcular pages <in> --set-box media|crop|trim|bleed|art --rect L,B,R,T [--pages SPEC] --out OUT.pdf
   torcular pages --merge a.pdf b.pdf c.pdf --out OUT.pdf
                                          page operations; specs are 1-based
                                          (1-3,7); extract/merge write a new file

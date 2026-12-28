@@ -184,8 +184,30 @@ pub(crate) fn pages_usage() -> ExitCode {
     eprintln!("       torcular pages <in> --tab-order R|C|S --page N --out OUT.pdf");
     eprintln!("       torcular pages <in> --page-action open|close --page N [--script JS | --clear-action] --out OUT.pdf");
     eprintln!("       torcular pages <in> --transition TYPE [--duration SEC] [--trans-duration SEC] [--pages SPEC] --out OUT.pdf");
+    eprintln!("       torcular pages <in> --set-box media|crop|trim|bleed|art --rect L,B,R,T [--pages SPEC] --out OUT.pdf");
     eprintln!("       torcular pages --merge a.pdf b.pdf [c.pdf ...] --out OUT.pdf");
     ExitCode::from(2)
+}
+
+#[cfg(feature = "edit")]
+fn parse_box_rect(spec: &str) -> Result<[f64; 4], String> {
+    let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err("rect needs four numbers L,B,R,T".to_string());
+    }
+    let mut rect = [0.0f64; 4];
+    for (slot, part) in rect.iter_mut().zip(&parts) {
+        *slot = part
+            .parse::<f64>()
+            .map_err(|_| format!("invalid rect number {part:?}"))?;
+        if !slot.is_finite() {
+            return Err("rect numbers must be finite".to_string());
+        }
+    }
+    if rect[2] <= rect[0] || rect[3] <= rect[1] {
+        return Err("rect must have right > left and top > bottom".to_string());
+    }
+    Ok(rect)
 }
 
 #[cfg(feature = "edit")]
@@ -212,6 +234,7 @@ pub(crate) fn pages_command(args: &[String]) -> ExitCode {
     let tab_order = flag_value(args, "--tab-order");
     let page_action = flag_value(args, "--page-action");
     let transition = flag_value(args, "--transition");
+    let set_box = flag_value(args, "--set-box");
     let operations = [
         extract.is_some(),
         remove.is_some(),
@@ -224,13 +247,14 @@ pub(crate) fn pages_command(args: &[String]) -> ExitCode {
         tab_order.is_some(),
         page_action.is_some(),
         transition.is_some(),
+        set_box.is_some(),
     ]
     .into_iter()
     .filter(|present| *present)
     .count();
     if operations != 1 {
         eprintln!(
-            "torcular pages: exactly one page operation is required (--extract, --remove, --rotate, --move, --merge, --insert-blank, --import, --set-labels, --tab-order, --page-action or --transition)"
+            "torcular pages: exactly one page operation is required (--extract, --remove, --rotate, --move, --merge, --insert-blank, --import, --set-labels, --tab-order, --page-action, --transition or --set-box)"
         );
         return pages_usage();
     }
@@ -676,6 +700,62 @@ pub(crate) fn pages_command(args: &[String]) -> ExitCode {
             trans_duration,
             save_mode(incremental),
         ) {
+            Ok(bytes) => pages_write(output, bytes),
+            Err(error) => {
+                eprintln!("torcular pages: {error}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    if let Some(box_name) = set_box {
+        let Some(rect_spec) = flag_value(args, "--rect") else {
+            eprintln!("torcular pages: --set-box needs --rect L,B,R,T");
+            return ExitCode::from(2);
+        };
+        let rect = match parse_box_rect(rect_spec) {
+            Ok(rect) => rect,
+            Err(message) => {
+                eprintln!("torcular pages: --rect: {message}");
+                return ExitCode::from(2);
+            }
+        };
+        let document = match torcular_engine::Document::open_path_with(input, &engine_options(args))
+        {
+            Ok(document) => document,
+            Err(error) => {
+                eprintln!("torcular pages: {input}: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        let range = match flag_value(args, "--pages") {
+            Some(spec) => match parse_page_indices(spec) {
+                Ok(indices) if !indices.is_empty() => {
+                    let contiguous = indices
+                        .iter()
+                        .enumerate()
+                        .all(|(position, page)| *page == indices[0] + position as u32);
+                    if !contiguous {
+                        eprintln!(
+                            "torcular pages: --set-box needs a contiguous page range when using --pages"
+                        );
+                        return ExitCode::from(2);
+                    }
+                    (indices[0] - 1, indices[indices.len() - 1] - 1)
+                }
+                Ok(_) => {
+                    eprintln!("torcular pages: --pages is empty");
+                    return ExitCode::from(2);
+                }
+                Err(message) => {
+                    eprintln!("torcular pages: --pages: {message}");
+                    return ExitCode::from(2);
+                }
+            },
+            None => (0, document.page_count().saturating_sub(1) as u32),
+        };
+        return match document.set_page_box(box_name, range.0, range.1, rect, save_mode(incremental))
+        {
             Ok(bytes) => pages_write(output, bytes),
             Err(error) => {
                 eprintln!("torcular pages: {error}");
