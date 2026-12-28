@@ -2035,3 +2035,64 @@ mod tagged_mcid_tests {
         assert_eq!(eligible_mcid(&layout, &[&stored[0]]), None);
     }
 }
+
+/// Faux-redaction audit: prints JSON findings and exits 1 when any are found.
+pub(crate) fn audit_command(path: &str, args: &[String]) -> ExitCode {
+    let document = match torcular_engine::Document::open_path_with(path, &engine_options(args)) {
+        Ok(document) => document,
+        Err(error) => {
+            eprintln!("torcular audit: {path}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let findings = match document.audit_redactions() {
+        Ok(findings) => findings,
+        Err(error) => {
+            eprintln!("torcular audit: {path}: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let pages = document.pages();
+    let items: Vec<serde_json::Value> = findings
+        .iter()
+        .map(|finding| {
+            let view_rect = pages
+                .iter()
+                .find(|page| page.index == finding.page)
+                .map(|page| {
+                    let crop = page.page_box.crop;
+                    let left = crop.left as f64 / 1_000_000.0;
+                    let top = crop.top as f64 / 1_000_000.0;
+                    let round = |value: f64| (value * 1000.0).round() / 1000.0;
+                    [
+                        round(finding.rect[0] - left),
+                        round(top - finding.rect[3]),
+                        round(finding.rect[2] - left),
+                        round(top - finding.rect[1]),
+                    ]
+                })
+                .unwrap_or(finding.rect);
+            serde_json::json!({
+                "page": finding.page,
+                "kind": finding.kind.id(),
+                "rect": view_rect,
+                "covered_text": finding.covered_text,
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "file": path,
+        "findings": items,
+        "count": items.len(),
+    });
+    if let Err(error) = print_json_pretty(&payload) {
+        eprintln!("torcular audit: {error}");
+        return ExitCode::from(1);
+    }
+    if items.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("audit: {} faux redaction(s) found", items.len());
+        ExitCode::from(1)
+    }
+}

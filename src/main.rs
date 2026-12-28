@@ -93,6 +93,9 @@ Usage:
                      [--json] [--page N]
   torcular a11y <file>                  accessibility report and static checks
                      [--json] [--strict]
+  torcular audit <file>                 find faux redactions (opaque covers over
+                                        still-extractable text); JSON, exit 1
+                                        when any are found
   torcular manifest <file>              canonical content hash manifest
                      [--json]
   torcular js <file>                    list field JavaScript actions
@@ -488,6 +491,13 @@ fn main() -> ExitCode {
             Some(path) => show_a11y(path, &args),
             None => {
                 eprintln!("usage: torcular a11y <file> [--json] [--strict]");
+                ExitCode::from(2)
+            }
+        },
+        Some("audit") => match args.get(1) {
+            Some(path) => audit_command(path, &args),
+            None => {
+                eprintln!("usage: torcular audit <file> [--password PW]");
                 ExitCode::from(2)
             }
         },
