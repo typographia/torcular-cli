@@ -175,7 +175,7 @@ pub(crate) fn optimize_command(args: &[String]) -> ExitCode {
 pub(crate) fn protect_command(args: &[String]) -> ExitCode {
     let Some(input) = args.get(1) else {
         eprintln!(
-            "usage: torcular protect <in> --out OUT.pdf --user-password PW | --owner-password PW \
+            "usage: torcular protect <in> --out OUT.pdf --user-password PW | --owner-password PW [--password INPUT_PW] \
              [--no-print] [--no-high-quality-print] [--no-copy] [--no-modify] [--no-annotate] \
              [--no-form-fill] [--no-assemble] [--no-encrypt-metadata] [--json]"
         );

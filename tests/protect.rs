@@ -182,11 +182,20 @@ fn protect_rejects_missing_passwords_and_encrypted_input() {
         "--user-password".as_ref(),
         "next".as_ref(),
     ]);
-    assert_eq!(again.status.code(), Some(1));
     assert!(
-        String::from_utf8_lossy(&again.stderr).contains("already encrypted"),
+        again.status.success(),
         "{}",
         String::from_utf8_lossy(&again.stderr)
+    );
+    let reprotected = PdfFile::from_bytes(std::fs::read(dir.join("again.pdf")).expect("again"));
+    assert!(reprotected.document_with_password(None).is_err());
+    assert_eq!(
+        reprotected
+            .document_with_password(Some("next"))
+            .expect("new password")
+            .get_pages()
+            .len(),
+        1
     );
 }
 
@@ -207,4 +216,58 @@ fn optimize_rejects_invalid_image_options() {
         ]);
         assert_eq!(result.status.code(), Some(2));
     }
+}
+
+#[test]
+fn protect_can_decrypt_and_reprotect_an_encrypted_input() {
+    let dir = work_dir("reprotect");
+    let input = dir.join("in.pdf");
+    let first = dir.join("first.pdf");
+    let second = dir.join("second.pdf");
+    std::fs::write(&input, minimal_pdf()).expect("fixture");
+    let first_result = run(&[
+        "protect".as_ref(),
+        input.as_os_str(),
+        "--out".as_ref(),
+        first.as_os_str(),
+        "--user-password".as_ref(),
+        "old-pass".as_ref(),
+        "--owner-password".as_ref(),
+        "old-owner".as_ref(),
+    ]);
+    assert!(first_result.status.success(), "{}", String::from_utf8_lossy(&first_result.stderr));
+    let second_result = run(&[
+        "protect".as_ref(),
+        first.as_os_str(),
+        "--password".as_ref(),
+        "old-pass".as_ref(),
+        "--out".as_ref(),
+        second.as_os_str(),
+        "--user-password".as_ref(),
+        "new-pass".as_ref(),
+        "--owner-password".as_ref(),
+        "new-owner".as_ref(),
+        "--no-copy".as_ref(),
+        "--json".as_ref(),
+    ]);
+    assert!(
+        second_result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second_result.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&second_result.stdout).expect("reprotect JSON");
+    assert_eq!(report["version"], 5);
+    assert_eq!(report["permissions"]["allowCopying"], false);
+    let bytes = std::fs::read(&second).expect("second output");
+    let protected = PdfFile::from_bytes(bytes);
+    assert!(protected.document_with_password(Some("old-pass")).is_err());
+    let unlocked = protected
+        .document_with_password(Some("new-pass"))
+        .expect("new password");
+    assert_eq!(unlocked.get_pages().len(), 1);
+    let page_id = *unlocked.get_pages().get(&1).unwrap();
+    assert!(unlocked
+        .get_page_content(page_id)
+        .starts_with(b"BT 12 Tf 72 720 Td (protected hello) Tj ET"));
 }
