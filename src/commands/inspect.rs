@@ -272,7 +272,8 @@ pub(crate) fn show_outlines(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let document = match torcular_engine::Document::open_with(bytes.clone(), &engine_options(args)) {
+    let document = match torcular_engine::Document::open_with(bytes.clone(), &engine_options(args))
+    {
         Ok(document) => document,
         Err(err) => {
             eprintln!("torcular outline: {path}: {err}");
@@ -1169,7 +1170,125 @@ pub(crate) fn print_a11y_node(node: &torcular_content::a11y::A11yNode, depth: us
     }
 }
 
+#[cfg(feature = "edit")]
+fn parse_alt_target(spec: &str) -> Result<(u32, u32), String> {
+    let Some((page, mcid)) = spec.split_once(':') else {
+        return Err(format!("expected PAGE:MCID, got {spec:?}"));
+    };
+    let page = page
+        .parse::<u32>()
+        .map_err(|_| format!("invalid page in {spec:?}"))?;
+    let mcid = mcid
+        .parse::<u32>()
+        .map_err(|_| format!("invalid mcid in {spec:?}"))?;
+    if page == 0 {
+        return Err("page numbers are 1-based".to_string());
+    }
+    Ok((page, mcid))
+}
+
+#[cfg(feature = "edit")]
+pub(crate) fn alt_text_command(path: &str, args: &[String]) -> ExitCode {
+    let Some(output_path) = flag_value(args, "--out") else {
+        eprintln!("torcular structure: --set-alt/--remove-alt requires --out OUT.pdf");
+        return ExitCode::from(2);
+    };
+    let mut edits = Vec::new();
+    for spec in flag_values(args, "--set-alt") {
+        let Some((target, text)) = spec.split_once('=') else {
+            eprintln!("torcular structure: --set-alt expects PAGE:MCID=TEXT, got {spec:?}");
+            return ExitCode::from(2);
+        };
+        let (page, mcid) = match parse_alt_target(target) {
+            Ok(value) => value,
+            Err(message) => {
+                eprintln!("torcular structure: --set-alt: {message}");
+                return ExitCode::from(2);
+            }
+        };
+        edits.push(torcular_engine::AltTextEdit {
+            page,
+            mcid,
+            alt: Some(text.to_string()),
+        });
+    }
+    for spec in flag_values(args, "--remove-alt") {
+        let (page, mcid) = match parse_alt_target(spec) {
+            Ok(value) => value,
+            Err(message) => {
+                eprintln!("torcular structure: --remove-alt: {message}");
+                return ExitCode::from(2);
+            }
+        };
+        edits.push(torcular_engine::AltTextEdit {
+            page,
+            mcid,
+            alt: None,
+        });
+    }
+    if edits.is_empty() {
+        eprintln!("torcular structure: no --set-alt or --remove-alt edits");
+        return ExitCode::from(2);
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("torcular structure: {path}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let document = match torcular_engine::Document::open(bytes) {
+        Ok(document) => document,
+        Err(error) => {
+            eprintln!("torcular structure: {path}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let incremental = args.iter().any(|arg| arg == "--incremental");
+    let (output, report) = match document.set_alt_texts(&edits, save_mode(incremental)) {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("torcular structure: {path}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(error) = std::fs::write(output_path, &output) {
+        eprintln!("torcular structure: {output_path}: {error}");
+        return ExitCode::from(2);
+    }
+    if args.iter().any(|arg| arg == "--json") {
+        let record = serde_json::json!({ "updated": report.updated });
+        match serde_json::to_string_pretty(&record) {
+            Ok(text) => println!("{text}"),
+            Err(error) => {
+                eprintln!("torcular structure: JSON: {error}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        println!("updated: {}", report.updated);
+    }
+    ExitCode::SUCCESS
+}
+
 pub(crate) fn show_structure(path: &str, args: &[String]) -> ExitCode {
+    let edits_alt = args
+        .iter()
+        .any(|arg| arg == "--set-alt" || arg == "--remove-alt");
+    if edits_alt {
+        #[cfg(feature = "edit")]
+        {
+            return alt_text_command(path, args);
+        }
+        #[cfg(not(feature = "edit"))]
+        {
+            let _ = (path, args);
+            eprintln!(
+                "torcular structure: built without `edit` feature; rebuild with --features edit"
+            );
+            return ExitCode::from(2);
+        }
+    }
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) => {
