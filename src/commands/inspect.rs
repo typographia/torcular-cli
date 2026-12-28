@@ -1001,31 +1001,76 @@ pub(crate) fn show_a11y(path: &str, args: &[String]) -> ExitCode {
         eprintln!("torcular a11y: {path}: document has no /StructTreeRoot");
         return ExitCode::from(1);
     };
+    let strict = args.iter().any(|arg| arg == "--strict");
     if args.iter().any(|arg| arg == "--json") {
         let nodes = report.nodes.iter().map(a11y_node_json).collect::<Vec<_>>();
+        let issues: Vec<serde_json::Value> = report
+            .issues
+            .iter()
+            .map(|issue| {
+                serde_json::json!({
+                    "code": issue.code,
+                    "severity": issue.severity.as_str(),
+                    "message": issue.message,
+                    "page": issue.page,
+                    "role": issue.role,
+                })
+            })
+            .collect();
         let json = serde_json::json!({
             "language": report.language,
+            "title": report.title,
+            "score": report.score,
             "figuresWithoutAlt": report.figures_without_alt,
+            "issues": issues,
             "nodes": nodes,
         });
-        return match print_json_pretty(&json) {
-            Ok(()) => ExitCode::SUCCESS,
+        let status = match print_json_pretty(&json) {
+            Ok(()) => {
+                if strict && !report.issues.is_empty() {
+                    ExitCode::from(1)
+                } else {
+                    ExitCode::SUCCESS
+                }
+            }
             Err(err) => {
                 eprintln!("torcular a11y: JSON: {err}");
                 ExitCode::from(1)
             }
         };
+        return status;
     }
     if let Some(language) = &report.language {
         println!("lang: {language}");
     }
+    if let Some(title) = &report.title {
+        println!("title: {title}");
+    }
+    println!("score: {}", report.score);
     if report.figures_without_alt > 0 {
         println!("figures without alt: {}", report.figures_without_alt);
+    }
+    for issue in &report.issues {
+        let mut location = String::new();
+        if let Some(page) = issue.page {
+            location.push_str(&format!(" page {page}"));
+        }
+        println!(
+            "[{}]{} {}: {}",
+            issue.severity.as_str(),
+            location,
+            issue.code,
+            issue.message
+        );
     }
     for node in &report.nodes {
         print_a11y_node(node, 0);
     }
-    ExitCode::SUCCESS
+    if strict && !report.issues.is_empty() {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 pub(crate) fn a11y_node_json(node: &torcular_content::a11y::A11yNode) -> serde_json::Value {

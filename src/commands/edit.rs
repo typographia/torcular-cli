@@ -1206,3 +1206,64 @@ pub(crate) fn metadata_command(args: &[String]) -> ExitCode {
         }
     }
 }
+
+#[cfg(feature = "edit")]
+pub(crate) fn flatten_command(args: &[String]) -> ExitCode {
+    let Some(input) = args.get(1) else {
+        eprintln!(
+            "usage: torcular flatten <in> --out OUT.pdf [--pages SPEC] [--incremental] [--json]"
+        );
+        return ExitCode::from(2);
+    };
+    let Some(output) = flag_value(args, "--out") else {
+        eprintln!("torcular flatten: --out PDF is required");
+        return ExitCode::from(2);
+    };
+    let pages = match flag_value(args, "--pages") {
+        Some(spec) => match parse_page_indices(spec) {
+            Ok(pages) => torcular_engine::PageSelection::Indices(pages),
+            Err(message) => {
+                eprintln!("torcular flatten: --pages: {message}");
+                return ExitCode::from(2);
+            }
+        },
+        None => torcular_engine::PageSelection::All,
+    };
+    let incremental = args.iter().any(|arg| arg == "--incremental");
+    let document = match torcular_engine::Document::open_path_with(input, &engine_options(args)) {
+        Ok(document) => document,
+        Err(error) => {
+            eprintln!("torcular flatten: {input}: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let (bytes, flattened) = match document.flatten_annotations(pages, save_mode(incremental)) {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("torcular flatten: {input}: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(error) = std::fs::write(output, &bytes) {
+        eprintln!("torcular flatten: {output}: {error}");
+        return ExitCode::from(1);
+    }
+    if args.iter().any(|arg| arg == "--json") {
+        let report = serde_json::json!({
+            "outputBytes": bytes.len(),
+            "flattened": flattened,
+            "incremental": incremental,
+        });
+        if let Err(error) = print_json_pretty(&report) {
+            eprintln!("torcular flatten: {error}");
+            return ExitCode::from(1);
+        }
+    } else {
+        println!(
+            "wrote {output} ({} bytes, {flattened} annotation appearance(s) flattened{})",
+            bytes.len(),
+            if incremental { ", incremental" } else { "" }
+        );
+    }
+    ExitCode::SUCCESS
+}

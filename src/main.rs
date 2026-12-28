@@ -37,6 +37,9 @@ Usage:
                      [--incremental] [--json]
   torcular links <file>                 list link annotations
                      [--json]
+  torcular flatten <in> --out OUT.pdf [--pages SPEC] [--incremental] [--json]
+                                        burn visible annotation appearances into page
+                                        content and remove them (widgets prune fields)
   torcular annotate <file> --json SPEC --out PDF
                     [--incremental]   create Ink/Caret/Stamp/Highlight/Text/
                                       Underline/StrikeOut/Squiggly/Square/Circle/
@@ -71,7 +74,7 @@ Usage:
                                        and advisory viewer permissions
   torcular sanitize <in> --out OUT.pdf  remove metadata and hidden data
                     [--keep-metadata] [--keep-embedded-files] [--keep-xfa]
-                    [--keep-javascript] [--remove-annotations] [--json]
+                    [--keep-javascript] [--remove-annotations] [--keep-thumbnails] [--json]
   torcular attachments <file>           list embedded files
                      [--json] [--save DIR]
   torcular attachments <file> --add NAME --file PATH --out OUT.pdf
@@ -88,8 +91,8 @@ Usage:
                                         /Info
   torcular structure <file>             dump the Tagged PDF structure tree
                      [--json] [--page N]
-  torcular a11y <file>                  accessibility report over the structure tree
-                     [--json]
+  torcular a11y <file>                  accessibility report and static checks
+                     [--json] [--strict]
   torcular manifest <file>              canonical content hash manifest
                      [--json]
   torcular js <file>                    list field JavaScript actions
@@ -371,6 +374,20 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("flatten") => {
+            #[cfg(feature = "edit")]
+            {
+                flatten_command(&args)
+            }
+            #[cfg(not(feature = "edit"))]
+            {
+                let _ = &args;
+                eprintln!(
+                    "torcular flatten: built without `edit` feature; rebuild with --features edit"
+                );
+                ExitCode::from(2)
+            }
+        }
         Some("attachments") => match args.get(1) {
             Some(path) => show_attachments(path, &args),
             None => {
@@ -470,7 +487,7 @@ fn main() -> ExitCode {
         Some("a11y") => match args.get(1) {
             Some(path) => show_a11y(path, &args),
             None => {
-                eprintln!("usage: torcular a11y <file> [--json]");
+                eprintln!("usage: torcular a11y <file> [--json] [--strict]");
                 ExitCode::from(2)
             }
         },

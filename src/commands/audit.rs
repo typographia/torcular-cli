@@ -265,7 +265,7 @@ pub(crate) fn sanitize_command(args: &[String]) -> ExitCode {
         eprintln!(
             "usage: torcular sanitize <in> --out OUT.pdf \
              [--keep-metadata] [--keep-embedded-files] [--keep-xfa] \
-             [--keep-javascript] [--remove-annotations] [--json]"
+             [--keep-javascript] [--remove-annotations] [--keep-thumbnails] [--json]"
         );
         return ExitCode::from(2);
     };
@@ -280,6 +280,7 @@ pub(crate) fn sanitize_command(args: &[String]) -> ExitCode {
         xfa: defaults.xfa && !has_flag(args, "--keep-xfa"),
         javascript: defaults.javascript && !has_flag(args, "--keep-javascript"),
         annotations: has_flag(args, "--remove-annotations"),
+        thumbnails: defaults.thumbnails && !has_flag(args, "--keep-thumbnails"),
     };
     let document = match torcular_engine::Document::open_path_with(input, &engine_options(args)) {
         Ok(document) => document,
@@ -306,14 +307,15 @@ pub(crate) fn sanitize_command(args: &[String]) -> ExitCode {
         }
     } else {
         println!(
-            "wrote {output} ({} bytes; removed {} objects, {} metadata entries, {} embedded-file entries, {} XFA entries, {} JavaScript entries, {} annotations)",
+            "wrote {output} ({} bytes; removed {} objects, {} metadata entries, {} embedded-file entries, {} XFA entries, {} JavaScript entries, {} annotations, {} thumbnails)",
             report.output_bytes,
             report.removed_objects,
             report.removed_metadata,
             report.removed_embedded_files,
             report.removed_xfa,
             report.removed_javascript,
-            report.removed_annotations
+            report.removed_annotations,
+            report.removed_thumbnails
         );
     }
     ExitCode::SUCCESS
