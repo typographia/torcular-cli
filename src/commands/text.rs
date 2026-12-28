@@ -62,11 +62,38 @@ pub(crate) fn font_search(args: &[String]) -> torcular_content::FontSearch {
 /// `translate-dual --cell-grid` then applies the grid.
 pub(crate) fn tables_cli(path: &str, args: &[String]) -> ExitCode {
     let json = args.iter().any(|arg| arg == "--json");
+    let jsonl = args.iter().any(|arg| arg == "--jsonl");
     let csv = args.iter().any(|arg| arg == "--csv");
     let markdown = args.iter().any(|arg| arg == "--markdown");
-    if [json, csv, markdown].iter().filter(|flag| **flag).count() > 1 {
-        eprintln!("torcular tables: --json, --csv and --markdown are mutually exclusive");
+    if [json, jsonl, csv, markdown]
+        .iter()
+        .filter(|flag| **flag)
+        .count()
+        > 1
+    {
+        eprintln!("torcular tables: --json, --jsonl, --csv and --markdown are mutually exclusive");
         return ExitCode::from(2);
+    }
+    if std::path::Path::new(path).is_dir() {
+        let mut entries: Vec<std::path::PathBuf> = match std::fs::read_dir(path) {
+            Ok(entries) => entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|entry| entry.is_file())
+                .collect(),
+            Err(error) => {
+                eprintln!("torcular tables: {path}: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        entries.sort();
+        for entry in entries {
+            let child = entry.to_string_lossy();
+            let code = tables_cli(&child, args);
+            if code != ExitCode::SUCCESS {
+                return code;
+            }
+        }
+        return ExitCode::SUCCESS;
     }
     let page_filter = match parse_page_range(flag_value(args, "--pages")) {
         Ok(filter) => filter,
@@ -189,6 +216,27 @@ pub(crate) fn tables_cli(path: &str, args: &[String]) -> ExitCode {
             "{}",
             serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
         );
+    } else if jsonl {
+        let file_label = if path == "-" { "<stdin>" } else { path };
+        for page in &pages_json {
+            let page_number = page.get("page").cloned().unwrap_or_default();
+            if let Some(tables) = page.get("tables").and_then(|tables| tables.as_array()) {
+                for table in tables {
+                    let line = serde_json::json!({
+                        "file": file_label,
+                        "page": page_number,
+                        "table": table,
+                    });
+                    match serde_json::to_string(&line) {
+                        Ok(text) => println!("{text}"),
+                        Err(error) => {
+                            eprintln!("torcular tables: JSON: {error}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
+            }
+        }
     } else if csv {
         for table in &csv_tables {
             for row in table {

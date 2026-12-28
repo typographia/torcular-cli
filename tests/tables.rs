@@ -246,3 +246,43 @@ fn tables_reads_pdf_bytes_from_stdin() {
     let broken = broken.wait_with_output().expect("wait broken stdin");
     assert_eq!(broken.status.code(), Some(1));
 }
+
+#[test]
+fn tables_directory_jsonl_batches_files_and_rejects_conflicts() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../torcular-content/tests/fixtures/a11y_160f.pdf");
+    let dir = std::env::temp_dir().join(format!("torcular-tables-batch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(&fixture, dir.join("a.pdf")).unwrap();
+    std::fs::copy(&fixture, dir.join("b.pdf")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("tables")
+        .arg(&dir)
+        .arg("--jsonl")
+        .output()
+        .expect("run tables dir --jsonl");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("json line"))
+        .collect();
+    assert!(!lines.is_empty());
+    let files: std::collections::BTreeSet<String> = lines
+        .iter()
+        .filter_map(|record| record["file"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(files.len(), 2, "{files:?}");
+    assert!(lines.iter().all(|record| record["page"].as_u64() == Some(1)));
+    assert!(lines
+        .iter()
+        .any(|record| record["table"]["grid"]["cells"].to_string().contains("code postal")));
+    let conflict = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("tables")
+        .arg(&fixture)
+        .arg("--jsonl")
+        .arg("--csv")
+        .output()
+        .expect("run tables --jsonl --csv");
+    assert_eq!(conflict.status.code(), Some(2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
