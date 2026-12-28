@@ -628,9 +628,33 @@ pub(crate) fn show_signatures(path: &str, args: &[String]) -> ExitCode {
                 pinned.into_iter().map(str::to_string),
             ))
         };
+    let archive_chain = match document.archive_timestamp_chain(trust.as_ref()) {
+        Ok(chain) => chain,
+        Err(error) => {
+            eprintln!("torcular signatures: {path}: archive timestamps: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let dss_present = !dss.is_empty();
     let entry = |signature: &torcular_content::SignatureField| {
         let covered = torcular_content::byte_range_covers_document(&signature.byte_range, file_len);
         let verification = signature.verify_with_trust(&bytes, trust.as_ref());
+        let archive_valid = !archive_chain.timestamps.is_empty() && archive_chain.valid;
+        let level = if !verification.verified {
+            "invalid"
+        } else if archive_valid {
+            "B-LTA"
+        } else if dss_present && verification.signature_timestamp_verified != Some(false) {
+            "B-LT"
+        } else if verification.signature_timestamp_verified == Some(true) {
+            "B-T"
+        } else {
+            "B-B"
+        };
+        let ltv_ready = verification.verified
+            && verification.certificate_trusted
+            && matches!(level, "B-LTA" | "B-LT")
+            && (level != "B-LTA" || archive_valid);
         serde_json::json!({
             "name": signature.name,
             "signed": signature.signed,
@@ -658,6 +682,13 @@ pub(crate) fn show_signatures(path: &str, args: &[String]) -> ExitCode {
                 "signature_timestamp_verified": verification.signature_timestamp_verified,
                 "signature_timestamp_error": verification.signature_timestamp_error,
                 "signature_timestamp_signer_sha256": verification.signature_timestamp_signer_sha256,
+                "timestamp_time": verification.timestamp_time,
+            },
+            "ltv": {
+                "level": level,
+                "ready": ltv_ready,
+                "dss_present": dss_present,
+                "archive_chain_valid": archive_valid,
             },
         })
     };
@@ -669,6 +700,19 @@ pub(crate) fn show_signatures(path: &str, args: &[String]) -> ExitCode {
                 "certs": dss.certs.len(),
                 "ocsps": dss.ocsps.len(),
                 "crls": dss.crls.len(),
+            },
+            "archive_timestamps": {
+                "present": !archive_chain.timestamps.is_empty(),
+                "chain_valid": archive_chain.valid,
+                "error": archive_chain.error,
+                "entries": archive_chain.timestamps.iter().map(|entry| serde_json::json!({
+                    "name": entry.name,
+                    "verified": entry.verified,
+                    "time": entry.time,
+                    "coverage_end": entry.coverage_end,
+                    "signer_sha256": entry.signer_sha256,
+                    "error": entry.error,
+                })).collect::<Vec<_>>(),
             },
             "signatures": signatures.iter().map(entry).collect::<Vec<_>>(),
         });

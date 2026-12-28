@@ -248,6 +248,9 @@ fn adds_document_timestamp_to_signed_pdf() {
     assert_eq!(signatures[0]["name"], "DocumentTimestamp1");
     assert_eq!(signatures[0]["verified"], true);
     assert_eq!(signatures[0]["sub_filter"], "ETSI.RFC3161");
+    assert_eq!(report["archive_timestamps"]["present"], true);
+    assert_eq!(report["archive_timestamps"]["chain_valid"], true);
+    assert_eq!(report["signatures"][0]["ltv"]["level"], "B-LTA");
 
     let missing = Command::new(env!("CARGO_BIN_EXE_torcular"))
         .arg("signatures")
