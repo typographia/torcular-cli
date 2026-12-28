@@ -49,6 +49,12 @@ Usage:
                     [--trust-sha256 HASH]...
   torcular signatures <file> --sign KEY.pem [--cert CERT.pem] --out PDF
                     [--reason R] [--location L] [--field NAME]
+  torcular preflight <file>             PDF/A-lite preflight and structural audit
+                    [--profile audit|pdfa-1|pdfa-2|pdfa-3] [--json]
+  torcular optimize <in> --out OUT.pdf  full rewrite/compaction (gc, stream dedupe,
+                    Flate compression, object streams; never grows by default)
+                    [--no-gc] [--no-dedupe] [--no-compress]
+                    [--no-object-streams] [--allow-growth] [--json]
                                        create a PAdES-Basic signature incrementally
   torcular attachments <file>           list embedded files
                      [--json] [--save DIR]
@@ -339,6 +345,42 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("preflight") => match args.get(1) {
+            Some(path) => {
+                #[cfg(feature = "edit")]
+                {
+                    preflight_command(path, &args)
+                }
+                #[cfg(not(feature = "edit"))]
+                {
+                    let _ = path;
+                    eprintln!(
+                        "torcular preflight: built without `edit` feature; rebuild with --features edit"
+                    );
+                    ExitCode::from(2)
+                }
+            }
+            None => {
+                eprintln!(
+                    "usage: torcular preflight <file> [--profile audit|pdfa-1|pdfa-2|pdfa-3] [--json]"
+                );
+                ExitCode::from(2)
+            }
+        },
+        Some("optimize") => {
+            #[cfg(feature = "edit")]
+            {
+                optimize_command(&args)
+            }
+            #[cfg(not(feature = "edit"))]
+            {
+                let _ = &args;
+                eprintln!(
+                    "torcular optimize: built without `edit` feature; rebuild with --features edit"
+                );
+                ExitCode::from(2)
+            }
+        }
         Some("metadata") => metadata_command(&args),
         Some("redact") => {
             #[cfg(feature = "edit")]
