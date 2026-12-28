@@ -801,15 +801,25 @@ pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
         },
         None => None,
     };
+    let rect = match flag_value(args, "--rect") {
+        Some(spec) => match parse_box_rect(spec) {
+            Ok(rect) => Some(rect),
+            Err(message) => {
+                eprintln!("torcular signatures: --rect: {message}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
     let request = torcular_engine::SignRequest {
         key_pkcs8_pem: key_pem,
         cert_pem,
         reason: flag_value(args, "--reason").map(str::to_string),
         location: flag_value(args, "--location").map(str::to_string),
-        contact: None,
+        contact: flag_value(args, "--contact").map(str::to_string),
         field: flag_value(args, "--field").map(str::to_string),
-        rect: None,
-        name: None,
+        rect,
+        name: flag_value(args, "--name").map(str::to_string),
     };
     let document = match torcular_engine::Document::open_with(bytes, &engine_options(args)) {
         Ok(document) => document,

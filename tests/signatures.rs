@@ -68,3 +68,86 @@ fn verifies_a_signed_pdf_and_detects_mutated_bytes() {
         "{error}"
     );
 }
+
+#[test]
+fn signs_with_visible_widget_and_options() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fixture = root.join("../torcular-content/tests/fixtures/a11y_160f.pdf");
+    let key = root.join("../torcular-write/tests/fixtures/sign_rsa_key.pem");
+    let cert = root.join("../torcular-write/tests/fixtures/sign_rsa_cert.pem");
+    let output_path = std::env::temp_dir().join(format!(
+        "torcular-signed-visible-{}.pdf",
+        std::process::id()
+    ));
+    let output = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("signatures")
+        .arg(&fixture)
+        .arg("--sign")
+        .arg(&key)
+        .arg("--cert")
+        .arg(&cert)
+        .arg("--reason")
+        .arg("review")
+        .arg("--location")
+        .arg("desk")
+        .arg("--contact")
+        .arg("ops@example.org")
+        .arg("--name")
+        .arg("Approval")
+        .arg("--rect")
+        .arg("10,10,110,50")
+        .arg("--out")
+        .arg(&output_path)
+        .output()
+        .expect("run torcular signatures --sign");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let signed = std::fs::read(&output_path).expect("signed");
+    let original = std::fs::read(&fixture).expect("fixture");
+    assert!(signed.starts_with(&original));
+    let parsed = torcular_syntax::lopdf::Document::load_mem(&signed).expect("parse signed");
+    let page_one = parsed.get_pages()[&1];
+    let page = parsed.get_dictionary(page_one).unwrap();
+    let annots = match page.get(b"Annots").unwrap() {
+        torcular_syntax::Object::Array(array) => array.clone(),
+        torcular_syntax::Object::Reference(id) => {
+            parsed.get_object(*id).unwrap().as_array().unwrap().clone()
+        }
+        other => panic!("annots: {other:?}"),
+    };
+    let widget = annots
+        .iter()
+        .filter_map(|item| item.as_reference().ok())
+        .map(|id| parsed.get_dictionary(id).unwrap().clone())
+        .find(|dict| {
+            dict.get(b"FT").ok().and_then(|value| value.as_name().ok()) == Some(b"Sig".as_slice())
+                && dict.get(b"T").ok().and_then(|value| value.as_str().ok())
+                    == Some(b"Approval".as_slice())
+        })
+        .expect("signature widget");
+    let rect = widget
+        .get(b"Rect")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_float().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(rect, vec![10.0, 10.0, 110.0, 50.0]);
+    let report = signatures(&output_path);
+    let entry = report["signatures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "Approval")
+        .expect("Approval signature");
+    assert_eq!(entry["signed"], true);
+    assert_eq!(entry["verified"], true);
+    assert_eq!(entry["reason"], "review");
+    assert_eq!(entry["location"], "desk");
+    assert_eq!(entry["contact_info"], "ops@example.org");
+    std::fs::remove_file(&output_path).ok();
+}

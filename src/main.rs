@@ -53,7 +53,8 @@ Usage:
                     [--json] [--trust-store FILE] [--ocsp DER]...
                     [--trust-sha256 HASH]...
   torcular signatures <file> --sign KEY.pem [--cert CERT.pem] --out PDF
-                    [--reason R] [--location L] [--field NAME]
+                    [--reason R] [--location L] [--contact C] [--field NAME]
+                    [--name FIELD] [--rect L,B,R,T]
   torcular preflight <file>             PDF/A-lite preflight and structural audit
                     [--profile audit|pdfa-1|pdfa-2|pdfa-3] [--json]
   torcular optimize <in> --out OUT.pdf  full rewrite/compaction (gc, stream dedupe,
