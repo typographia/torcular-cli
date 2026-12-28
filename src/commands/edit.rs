@@ -521,14 +521,14 @@ pub(crate) fn pages_command(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        let source = match torcular_engine::Document::open_path_with(source_path, &engine_options(args))
-        {
-            Ok(document) => document,
-            Err(error) => {
-                eprintln!("torcular pages: {source_path}: {error}");
-                return ExitCode::from(1);
-            }
-        };
+        let source =
+            match torcular_engine::Document::open_path_with(source_path, &engine_options(args)) {
+                Ok(document) => document,
+                Err(error) => {
+                    eprintln!("torcular pages: {source_path}: {error}");
+                    return ExitCode::from(1);
+                }
+            };
         return match document.import_pages(&source, selection, save_mode(incremental)) {
             Ok((bytes, imported)) => {
                 let status = pages_write(output, bytes);
@@ -619,13 +619,8 @@ pub(crate) fn pages_command(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        return match document.set_page_action(
-            page,
-            trigger,
-            script,
-            clear,
-            save_mode(incremental),
-        ) {
+        return match document.set_page_action(page, trigger, script, clear, save_mode(incremental))
+        {
             Ok(bytes) => pages_write(output, bytes),
             Err(error) => {
                 eprintln!("torcular pages: {error}");
@@ -843,9 +838,7 @@ pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
         }
     };
     if document_timestamp && tsa_pair.is_none() {
-        eprintln!(
-            "torcular signatures: --document-timestamp needs --tsa-key and --tsa-cert"
-        );
+        eprintln!("torcular signatures: --document-timestamp needs --tsa-key and --tsa-cert");
         return ExitCode::from(2);
     }
     let read_dss_files = |flag: &str| -> Result<Vec<Vec<u8>>, String> {
@@ -875,7 +868,8 @@ pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let document = match torcular_engine::Document::open_with(bytes.clone(), &engine_options(args)) {
+    let document = match torcular_engine::Document::open_with(bytes.clone(), &engine_options(args))
+    {
         Ok(document) => document,
         Err(error) => {
             eprintln!("torcular signatures: {path}: {error}");
@@ -1115,6 +1109,7 @@ pub(crate) fn redact_command(args: &[String]) -> ExitCode {
             "operations_removed": report.operations_removed,
             "annotations_removed": report.annotations_removed,
             "vector_paths_removed": report.vector_paths_removed,
+            "vector_paths_clipped": report.vector_paths_clipped,
             "objects_removed": report.objects_removed,
             "saved_incrementally": report.saved_incrementally,
         });
@@ -1127,11 +1122,12 @@ pub(crate) fn redact_command(args: &[String]) -> ExitCode {
         }
     } else {
         println!(
-            "pages: {}  operations: {}  annotations: {}  paths: {}  objects: {}  save: {}",
+            "pages: {}  operations: {}  annotations: {}  paths: {}  clipped: {}  objects: {}  save: {}",
             report.pages_touched,
             report.operations_removed,
             report.annotations_removed,
             report.vector_paths_removed,
+            report.vector_paths_clipped,
             report.objects_removed,
             if report.saved_incrementally {
                 "incremental"
