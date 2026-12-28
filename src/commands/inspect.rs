@@ -641,13 +641,27 @@ pub(crate) fn show_signatures(path: &str, args: &[String]) -> ExitCode {
         let covered = torcular_content::byte_range_covers_document(&signature.byte_range, file_len);
         let verification = signature.verify_with_trust(&bytes, trust.as_ref());
         let archive_valid = !archive_chain.timestamps.is_empty() && archive_chain.valid;
+        let signature_end = if signature.byte_range.len() >= 4 {
+            let offset = signature.byte_range[signature.byte_range.len() - 2];
+            let length = signature.byte_range[signature.byte_range.len() - 1];
+            u64::try_from(offset.saturating_add(length)).unwrap_or(0)
+        } else {
+            0
+        };
+        let archive_covers_signature = signature_end > 0
+            && archive_chain
+                .timestamps
+                .iter()
+                .any(|entry| entry.verified && entry.coverage_end >= signature_end);
+        let timestamped = signature.sub_filter.as_deref() == Some("ETSI.RFC3161")
+            || verification.signature_timestamp_verified == Some(true);
         let level = if !verification.verified {
             "invalid"
-        } else if archive_valid {
+        } else if timestamped && archive_valid && archive_covers_signature {
             "B-LTA"
-        } else if dss_present && verification.signature_timestamp_verified != Some(false) {
+        } else if timestamped && dss_present {
             "B-LT"
-        } else if verification.signature_timestamp_verified == Some(true) {
+        } else if timestamped {
             "B-T"
         } else {
             "B-B"
@@ -655,7 +669,8 @@ pub(crate) fn show_signatures(path: &str, args: &[String]) -> ExitCode {
         let ltv_ready = verification.verified
             && verification.certificate_trusted
             && matches!(level, "B-LTA" | "B-LT")
-            && (level != "B-LTA" || archive_valid);
+            && dss_present
+            && (level != "B-LTA" || (archive_valid && archive_covers_signature));
         serde_json::json!({
             "name": signature.name,
             "signed": signature.signed,
@@ -690,6 +705,7 @@ pub(crate) fn show_signatures(path: &str, args: &[String]) -> ExitCode {
                 "ready": ltv_ready,
                 "dss_present": dss_present,
                 "archive_chain_valid": archive_valid,
+                "archive_covers_signature": archive_covers_signature,
             },
         })
     };

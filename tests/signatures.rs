@@ -192,7 +192,10 @@ fn signs_with_local_timestamp_authority() {
     assert!(catalog.get(b"DSS").is_ok(), "DSS missing");
     let report = signatures(&output_path);
     assert_eq!(report["signatures"][0]["verified"], true);
-    assert_eq!(report["signatures"][0]["verification"]["status"], "verified");
+    assert_eq!(
+        report["signatures"][0]["verification"]["status"],
+        "verified"
+    );
     assert_eq!(
         report["signatures"][0]["verification"]["signature_timestamp_verified"],
         true
@@ -221,10 +224,8 @@ fn adds_document_timestamp_to_signed_pdf() {
     let fixture = root.join("../torcular-content/tests/fixtures/a11y_160f.pdf");
     let tsa_key = root.join("../torcular-write/tests/fixtures/sign_ec256_key.pem");
     let tsa_cert = root.join("../torcular-write/tests/fixtures/sign_ec256_cert.pem");
-    let output_path = std::env::temp_dir().join(format!(
-        "torcular-doc-timestamp-{}.pdf",
-        std::process::id()
-    ));
+    let output_path =
+        std::env::temp_dir().join(format!("torcular-doc-timestamp-{}.pdf", std::process::id()));
     let output = Command::new(env!("CARGO_BIN_EXE_torcular"))
         .arg("signatures")
         .arg(&fixture)
@@ -262,4 +263,100 @@ fn adds_document_timestamp_to_signed_pdf() {
         .expect("run torcular signatures without TSA args");
     assert_eq!(missing.status.code(), Some(2));
     std::fs::remove_file(&output_path).ok();
+}
+
+#[test]
+fn ltv_levels_progress_from_b_b_to_b_lta() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fixture = root.join("../torcular-content/tests/fixtures/a11y_160f.pdf");
+    let key = root.join("../torcular-write/tests/fixtures/sign_rsa_key.pem");
+    let cert = root.join("../torcular-write/tests/fixtures/sign_rsa_cert.pem");
+    let tsa_key = root.join("../torcular-write/tests/fixtures/sign_ec256_key.pem");
+    let tsa_cert = root.join("../torcular-write/tests/fixtures/sign_ec256_cert.pem");
+    let dir = std::env::temp_dir().join(format!("torcular-ltv-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |args: &[&std::ffi::OsStr]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_torcular"))
+            .arg("signatures")
+            .args(args)
+            .output()
+            .expect("run signatures");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let b_b = dir.join("b-b.pdf");
+    let b_t = dir.join("b-t.pdf");
+    let b_lt = dir.join("b-lt.pdf");
+    let b_lta = dir.join("b-lta.pdf");
+    let sign = |out: &PathBuf, extra: &[&std::ffi::OsStr]| {
+        let mut args: Vec<&std::ffi::OsStr> = vec![
+            fixture.as_os_str(),
+            "--sign".as_ref(),
+            key.as_os_str(),
+            "--cert".as_ref(),
+            cert.as_os_str(),
+            "--name".as_ref(),
+            "Sig".as_ref(),
+        ];
+        args.extend_from_slice(extra);
+        args.push("--out".as_ref());
+        args.push(out.as_os_str());
+        run(&args);
+    };
+    sign(&b_b, &[]);
+    assert_eq!(signatures(&b_b)["signatures"][0]["ltv"]["level"], "B-B");
+    sign(
+        &b_t,
+        &[
+            "--tsa-key".as_ref(),
+            tsa_key.as_os_str(),
+            "--tsa-cert".as_ref(),
+            tsa_cert.as_os_str(),
+        ],
+    );
+    assert_eq!(signatures(&b_t)["signatures"][0]["ltv"]["level"], "B-T");
+    sign(
+        &b_lt,
+        &[
+            "--tsa-key".as_ref(),
+            tsa_key.as_os_str(),
+            "--tsa-cert".as_ref(),
+            tsa_cert.as_os_str(),
+            "--dss-cert".as_ref(),
+            tsa_cert.as_os_str(),
+        ],
+    );
+    let lt = signatures(&b_lt);
+    assert_eq!(lt["signatures"][0]["ltv"]["level"], "B-LT");
+    assert_eq!(lt["signatures"][0]["ltv"]["dss_present"], true);
+    run(&[
+        b_lt.as_os_str(),
+        "--document-timestamp".as_ref(),
+        "--tsa-key".as_ref(),
+        tsa_key.as_os_str(),
+        "--tsa-cert".as_ref(),
+        tsa_cert.as_os_str(),
+        "--out".as_ref(),
+        b_lta.as_os_str(),
+    ]);
+    let lta = signatures(&b_lta);
+    let sig = lta["signatures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "Sig")
+        .expect("Sig entry");
+    assert_eq!(sig["ltv"]["level"], "B-LTA");
+    assert_eq!(sig["ltv"]["archive_covers_signature"], true);
+    let timestamp = lta["signatures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["sub_filter"] == "ETSI.RFC3161")
+        .expect("document timestamp entry");
+    assert_eq!(timestamp["ltv"]["level"], "B-LTA");
+    let _ = std::fs::remove_dir_all(&dir);
 }
