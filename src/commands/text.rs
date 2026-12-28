@@ -138,6 +138,8 @@ pub(crate) fn tables_cli(path: &str, args: &[String]) -> ExitCode {
     };
     const PT: f64 = 1_000_000.0;
     let mut pages_json: Vec<serde_json::Value> = Vec::new();
+    let mut selected_pages = 0usize;
+    let mut failed_pages = 0usize;
     let mut csv_tables: Vec<Vec<Vec<String>>> = Vec::new();
     let mut markdown_tables: Vec<(u32, Vec<Vec<String>>)> = Vec::new();
     for page in &info.pages {
@@ -153,7 +155,10 @@ pub(crate) fn tables_cli(path: &str, args: &[String]) -> ExitCode {
             page.index,
             page.page_box.clone(),
         );
+        selected_pages += 1;
         if interpreter.run_page(&document, page.object_id).is_err() {
+            failed_pages += 1;
+            eprintln!("warning: page {}: cannot interpret page", page.index);
             continue;
         }
         let (layout, display) = interpreter.finish_page();
@@ -206,6 +211,10 @@ pub(crate) fn tables_cli(path: &str, args: &[String]) -> ExitCode {
         if !tables.is_empty() {
             pages_json.push(serde_json::json!({ "page": page.index, "tables": tables }));
         }
+    }
+    if selected_pages > 0 && failed_pages == selected_pages {
+        eprintln!("torcular tables: all {failed_pages} selected page(s) failed");
+        return ExitCode::from(1);
     }
     if json {
         let payload = serde_json::json!({
@@ -1771,6 +1780,8 @@ pub(crate) fn emit_text_pages(
     let mut map_out = std::collections::BTreeMap::new();
     let mut map_pages: Vec<serde_json::Value> = Vec::new();
     let mut recycled_page: Option<torcular_layout::LayoutPage> = None;
+    let mut failed_pages = 0usize;
+    let mut succeeded_pages = 0usize;
     for page in pages.iter().filter(|page| {
         page_number.is_none_or(|number| page.index == number)
             && page_filter
@@ -1789,6 +1800,7 @@ pub(crate) fn emit_text_pages(
             Ok(layout) => layout,
             Err(err) => {
                 eprintln!("warning: page {}: {err}", page.index);
+                failed_pages += 1;
                 continue;
             }
         };
@@ -1826,6 +1838,7 @@ pub(crate) fn emit_text_pages(
                 }));
             }
             recycled_page = Some(layout);
+            succeeded_pages += 1;
             continue;
         }
         let text_page = match order {
@@ -1836,6 +1849,7 @@ pub(crate) fn emit_text_pages(
                 Ok(page) => page,
                 Err(message) => {
                     eprintln!("torcular text: page {}: {message}", page.index);
+                    failed_pages += 1;
                     continue;
                 }
             },
@@ -1871,6 +1885,7 @@ pub(crate) fn emit_text_pages(
                 "chunks": page_chunks,
             }));
             recycled_page = Some(layout);
+            succeeded_pages += 1;
             continue;
         }
         for line in &text_page.lines {
@@ -1933,6 +1948,11 @@ pub(crate) fn emit_text_pages(
             plain.push(String::new());
         }
         recycled_page = Some(layout);
+        succeeded_pages += 1;
+    }
+    if failed_pages > 0 && succeeded_pages == 0 {
+        eprintln!("torcular text: all {failed_pages} selected page(s) failed");
+        return ExitCode::from(1);
     }
 
     if chunks {
