@@ -84,7 +84,8 @@ pub(crate) fn optimize_command(args: &[String]) -> ExitCode {
     let Some(input) = args.get(1) else {
         eprintln!(
             "usage: torcular optimize <in> --out OUT.pdf [--no-gc] [--no-dedupe] \
-             [--no-compress] [--no-object-streams] [--linearize] [--allow-growth] \
+             [--no-compress] [--no-object-streams] [--keep-thumbnails] \
+             [--keep-alternate-images] [--no-merge-content] [--linearize] [--allow-growth] \
              [--images] [--image-quality N] [--max-image-dim N] [--json]"
         );
         return ExitCode::from(2);
@@ -123,6 +124,9 @@ pub(crate) fn optimize_command(args: &[String]) -> ExitCode {
         compress_images: has_flag(args, "--images"),
         image_quality,
         max_image_dimension,
+        remove_thumbnails: !has_flag(args, "--keep-thumbnails"),
+        remove_alternate_images: !has_flag(args, "--keep-alternate-images"),
+        merge_content_streams: !has_flag(args, "--no-merge-content"),
     };
     let document = match torcular_engine::Document::open_path_with(input, &engine_options(args)) {
         Ok(document) => document,
