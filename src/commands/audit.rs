@@ -83,10 +83,14 @@ pub(crate) fn preflight_command(path: &str, args: &[String]) -> ExitCode {
 pub(crate) fn optimize_command(args: &[String]) -> ExitCode {
     let Some(input) = args.get(1) else {
         eprintln!(
-            "usage: torcular optimize <in> --out OUT.pdf [--no-gc] [--no-dedupe] \
-             [--no-compress] [--no-object-streams] [--keep-thumbnails] \
-             [--keep-alternate-images] [--no-merge-content] [--linearize] [--allow-growth] \
-             [--images] [--image-quality N] [--max-image-dim N] [--json]"
+            "usage: torcular optimize <in> --out OUT.pdf [--password INPUT_PW] \
+             [--no-gc] [--no-dedupe] [--no-compress] [--no-object-streams] \
+             [--keep-thumbnails] [--keep-alternate-images] [--no-merge-content] \
+             [--linearize] [--allow-growth] [--images] [--image-quality N] \
+             [--max-image-dim N] [--user-password PW | --owner-password PW] \
+             [--no-print] [--no-high-quality-print] [--no-copy] [--no-modify] \
+             [--no-annotate] [--no-form-fill] [--no-assemble] [--no-encrypt-metadata] \
+             [--json]"
         );
         return ExitCode::from(2);
     };
@@ -114,6 +118,19 @@ pub(crate) fn optimize_command(args: &[String]) -> ExitCode {
         },
         None => None,
     };
+    let protect_requested = flag_value(args, "--user-password").is_some()
+        || flag_value(args, "--owner-password").is_some();
+    let protect = if protect_requested {
+        match build_protect_options(args) {
+            Ok(options) => Some(options),
+            Err(message) => {
+                eprintln!("torcular optimize: {message}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        None
+    };
     let options = OptimizeOptions {
         garbage_collect: !has_flag(args, "--no-gc"),
         deduplicate_streams: !has_flag(args, "--no-dedupe"),
@@ -127,6 +144,8 @@ pub(crate) fn optimize_command(args: &[String]) -> ExitCode {
         remove_thumbnails: !has_flag(args, "--keep-thumbnails"),
         remove_alternate_images: !has_flag(args, "--keep-alternate-images"),
         merge_content_streams: !has_flag(args, "--no-merge-content"),
+        input_password: password(args).map(str::to_owned),
+        protect,
     };
     let document = match torcular_engine::Document::open_path_with(input, &engine_options(args)) {
         Ok(document) => document,
@@ -154,7 +173,7 @@ pub(crate) fn optimize_command(args: &[String]) -> ExitCode {
     } else {
         let saved = report.input_bytes.saturating_sub(report.output_bytes);
         println!(
-            "wrote {output} ({} bytes, saved {} bytes; removed {} objects, deduplicated {} streams, compressed {} streams, recompressed {} images{}{}{}{})",
+            "wrote {output} ({} bytes, saved {} bytes; removed {} objects, deduplicated {} streams, compressed {} streams, recompressed {} images{}{}{}{}{}{})",
             report.output_bytes,
             saved,
             report.removed_objects,
@@ -170,10 +189,36 @@ pub(crate) fn optimize_command(args: &[String]) -> ExitCode {
             },
             if report.linearized_input && !report.linearized_output { ", linearization dropped" } else { "" },
             if report.kept_original { ", kept original" } else { "" },
+            if report.input_encrypted { ", decrypted input" } else { "" },
+            if report.output_encrypted { ", encrypted" } else { "" },
             ""
         );
     }
     ExitCode::SUCCESS
+}
+
+pub(crate) fn build_protect_options(args: &[String]) -> Result<ProtectOptions, String> {
+    let user_password = flag_value(args, "--user-password").unwrap_or("");
+    let owner_password = flag_value(args, "--owner-password");
+    if user_password.is_empty() && owner_password.map(str::is_empty).unwrap_or(true) {
+        return Err("pass --user-password or --owner-password".to_string());
+    }
+    let allow_printing = !has_flag(args, "--no-print");
+    Ok(ProtectOptions {
+        user_password: user_password.to_string(),
+        owner_password: owner_password.map(str::to_string),
+        permissions: ProtectPermissions {
+            allow_printing,
+            allow_high_quality_printing: allow_printing
+                && !has_flag(args, "--no-high-quality-print"),
+            allow_copying: !has_flag(args, "--no-copy"),
+            allow_modifying: !has_flag(args, "--no-modify"),
+            allow_annotations: !has_flag(args, "--no-annotate"),
+            allow_form_filling: !has_flag(args, "--no-form-fill"),
+            allow_document_assembly: !has_flag(args, "--no-assemble"),
+        },
+        encrypt_metadata: !has_flag(args, "--no-encrypt-metadata"),
+    })
 }
 
 pub(crate) fn protect_command(args: &[String]) -> ExitCode {
@@ -189,27 +234,12 @@ pub(crate) fn protect_command(args: &[String]) -> ExitCode {
         eprintln!("torcular protect: --out PDF is required");
         return ExitCode::from(2);
     };
-    let user_password = flag_value(args, "--user-password").unwrap_or("");
-    let owner_password = flag_value(args, "--owner-password");
-    if user_password.is_empty() && owner_password.map(str::is_empty).unwrap_or(true) {
-        eprintln!("torcular protect: pass --user-password or --owner-password");
-        return ExitCode::from(2);
-    }
-    let allow_printing = !has_flag(args, "--no-print");
-    let options = ProtectOptions {
-        user_password: user_password.to_string(),
-        owner_password: owner_password.map(str::to_string),
-        permissions: ProtectPermissions {
-            allow_printing,
-            allow_high_quality_printing: allow_printing
-                && !has_flag(args, "--no-high-quality-print"),
-            allow_copying: !has_flag(args, "--no-copy"),
-            allow_modifying: !has_flag(args, "--no-modify"),
-            allow_annotations: !has_flag(args, "--no-annotate"),
-            allow_form_filling: !has_flag(args, "--no-form-fill"),
-            allow_document_assembly: !has_flag(args, "--no-assemble"),
-        },
-        encrypt_metadata: !has_flag(args, "--no-encrypt-metadata"),
+    let options = match build_protect_options(args) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("torcular protect: {message}");
+            return ExitCode::from(2);
+        }
     };
     let document = match torcular_engine::Document::open_path_with(input, &engine_options(args)) {
         Ok(document) => document,
@@ -267,9 +297,12 @@ pub(crate) fn protect_command(args: &[String]) -> ExitCode {
 pub(crate) fn sanitize_command(args: &[String]) -> ExitCode {
     let Some(input) = args.get(1) else {
         eprintln!(
-            "usage: torcular sanitize <in> --out OUT.pdf \
+            "usage: torcular sanitize <in> --out OUT.pdf [--password INPUT_PW] \
              [--keep-metadata] [--keep-embedded-files] [--keep-xfa] \
-             [--keep-javascript] [--remove-annotations] [--keep-thumbnails] [--json]"
+             [--keep-javascript] [--remove-annotations] [--keep-thumbnails] \
+             [--user-password PW | --owner-password PW] [--no-print] \
+             [--no-high-quality-print] [--no-copy] [--no-modify] [--no-annotate] \
+             [--no-form-fill] [--no-assemble] [--no-encrypt-metadata] [--json]"
         );
         return ExitCode::from(2);
     };
@@ -286,6 +319,23 @@ pub(crate) fn sanitize_command(args: &[String]) -> ExitCode {
         annotations: has_flag(args, "--remove-annotations"),
         thumbnails: defaults.thumbnails && !has_flag(args, "--keep-thumbnails"),
     };
+    let protect_requested = flag_value(args, "--user-password").is_some()
+        || flag_value(args, "--owner-password").is_some();
+    let protect = if protect_requested {
+        match build_protect_options(args) {
+            Ok(options) => Some(options),
+            Err(message) => {
+                eprintln!("torcular sanitize: {message}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        None
+    };
+    let crypto = torcular_engine::CryptoOptions {
+        input_password: password(args).map(str::to_owned),
+        protect,
+    };
     let document = match torcular_engine::Document::open_path_with(input, &engine_options(args)) {
         Ok(document) => document,
         Err(error) => {
@@ -293,7 +343,7 @@ pub(crate) fn sanitize_command(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let (bytes, report) = match document.sanitize(&options) {
+    let (bytes, report) = match document.sanitize_with(&options, &crypto) {
         Ok(result) => result,
         Err(error) => {
             eprintln!("torcular sanitize: {input}: {error}");
@@ -311,7 +361,7 @@ pub(crate) fn sanitize_command(args: &[String]) -> ExitCode {
         }
     } else {
         println!(
-            "wrote {output} ({} bytes; removed {} objects, {} metadata entries, {} embedded-file entries, {} XFA entries, {} JavaScript entries, {} annotations, {} thumbnails)",
+            "wrote {output} ({} bytes; removed {} objects, {} metadata entries, {} embedded-file entries, {} XFA entries, {} JavaScript entries, {} annotations, {} thumbnails{})",
             report.output_bytes,
             report.removed_objects,
             report.removed_metadata,
@@ -319,7 +369,8 @@ pub(crate) fn sanitize_command(args: &[String]) -> ExitCode {
             report.removed_xfa,
             report.removed_javascript,
             report.removed_annotations,
-            report.removed_thumbnails
+            report.removed_thumbnails,
+            if report.output_encrypted { ", encrypted" } else { "" }
         );
     }
     ExitCode::SUCCESS

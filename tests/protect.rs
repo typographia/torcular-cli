@@ -11,13 +11,23 @@ fn minimal_pdf() -> Vec<u8> {
     let pages_id = document.new_object_id();
     let content_id = document.add_object(Stream::new(
         dictionary! {},
-        b"BT 12 Tf 72 720 Td (protected hello) Tj ET".to_vec(),
+        b"BT /F1 12 Tf 72 720 Td (protected hello) Tj ET".to_vec(),
     ));
     let page_id = document.add_object(dictionary! {
         "Type" => "Page",
         "Parent" => Object::Reference(pages_id),
         "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
         "Contents" => Object::Reference(content_id),
+        "Resources" => dictionary! {
+            "Font" => dictionary! {
+                "F1" => dictionary! {
+                    "Type" => "Font",
+                    "Subtype" => "Type1",
+                    "BaseFont" => "Helvetica",
+                    "Encoding" => "WinAnsiEncoding",
+                },
+            },
+        },
     });
     document.objects.insert(
         pages_id,
@@ -269,5 +279,113 @@ fn protect_can_decrypt_and_reprotect_an_encrypted_input() {
     let page_id = *unlocked.get_pages().get(&1).unwrap();
     assert!(unlocked
         .get_page_content(page_id)
-        .starts_with(b"BT 12 Tf 72 720 Td (protected hello) Tj ET"));
+        .starts_with(b"BT /F1 12 Tf 72 720 Td (protected hello) Tj ET"));
+}
+
+#[test]
+fn optimize_sanitize_and_redact_close_the_reencrypt_loop() {
+    let dir = work_dir("crypto-loop");
+    let input = dir.join("in.pdf");
+    let protected = dir.join("protected.pdf");
+    std::fs::write(&input, minimal_pdf()).expect("fixture");
+    let protect_result = run(&[
+        "protect".as_ref(),
+        input.as_os_str(),
+        "--out".as_ref(),
+        protected.as_os_str(),
+        "--user-password".as_ref(),
+        "old-pass".as_ref(),
+    ]);
+    assert!(
+        protect_result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&protect_result.stderr)
+    );
+
+    let optimized = dir.join("optimized.pdf");
+    let optimize_result = run(&[
+        "optimize".as_ref(),
+        protected.as_os_str(),
+        "--password".as_ref(),
+        "old-pass".as_ref(),
+        "--user-password".as_ref(),
+        "opt-pass".as_ref(),
+        "--out".as_ref(),
+        optimized.as_os_str(),
+        "--json".as_ref(),
+    ]);
+    assert!(
+        optimize_result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&optimize_result.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&optimize_result.stdout).expect("optimize JSON");
+    assert_eq!(report["inputEncrypted"], true);
+    assert_eq!(report["outputEncrypted"], true);
+    let opt_file = PdfFile::from_bytes(std::fs::read(&optimized).expect("optimized"));
+    assert!(opt_file.document_with_password(Some("old-pass")).is_err());
+    assert!(opt_file.document_with_password(Some("opt-pass")).is_ok());
+
+    let sanitized = dir.join("sanitized.pdf");
+    let sanitize_result = run(&[
+        "sanitize".as_ref(),
+        protected.as_os_str(),
+        "--password".as_ref(),
+        "old-pass".as_ref(),
+        "--user-password".as_ref(),
+        "san-pass".as_ref(),
+        "--out".as_ref(),
+        sanitized.as_os_str(),
+        "--json".as_ref(),
+    ]);
+    assert!(
+        sanitize_result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sanitize_result.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&sanitize_result.stdout).expect("sanitize JSON");
+    assert_eq!(report["inputEncrypted"], true);
+    assert_eq!(report["outputEncrypted"], true);
+    let san_file = PdfFile::from_bytes(std::fs::read(&sanitized).expect("sanitized"));
+    assert!(san_file.document_with_password(Some("old-pass")).is_err());
+    let san_unlocked = san_file
+        .document_with_password(Some("san-pass"))
+        .expect("sanitized password");
+    assert!(san_unlocked.trailer.get(b"Info").is_err());
+
+    let redacted = dir.join("redacted.pdf");
+    let redact_result = run(&[
+        "redact".as_ref(),
+        protected.as_os_str(),
+        "--password".as_ref(),
+        "old-pass".as_ref(),
+        "--region".as_ref(),
+        "1:0,0,612,792".as_ref(),
+        "--user-password".as_ref(),
+        "red-pass".as_ref(),
+        "--out".as_ref(),
+        redacted.as_os_str(),
+        "--json".as_ref(),
+    ]);
+    assert!(
+        redact_result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&redact_result.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&redact_result.stdout).expect("redact JSON");
+    assert_eq!(report["input_encrypted"], true);
+    assert_eq!(report["output_encrypted"], true);
+    let red_file = PdfFile::from_bytes(std::fs::read(&redacted).expect("redacted"));
+    assert!(red_file.document_with_password(Some("old-pass")).is_err());
+    let red_unlocked = red_file
+        .document_with_password(Some("red-pass"))
+        .expect("redacted password");
+    let page_id = *red_unlocked.get_pages().get(&1).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&red_unlocked.get_page_content(page_id))
+            .contains("protected hello")
+    );
 }

@@ -1028,8 +1028,11 @@ pub(crate) fn show_annotate(path: &str, args: &[String]) -> ExitCode {
 pub(crate) fn redact_command(args: &[String]) -> ExitCode {
     let Some(path) = args.get(1) else {
         eprintln!(
-            "usage: torcular redact <in> --out OUT.pdf [--annotations] \
-             [--region PAGE:LEFT,BOTTOM,RIGHT,TOP ...] [--fill R,G,B] [--json]"
+            "usage: torcular redact <in> --out OUT.pdf [--password INPUT_PW] \
+             [--annotations] [--region PAGE:LEFT,BOTTOM,RIGHT,TOP ...] [--fill R,G,B] \
+             [--user-password PW | --owner-password PW] [--no-print] \
+             [--no-high-quality-print] [--no-copy] [--no-modify] [--no-annotate] \
+             [--no-form-fill] [--no-assemble] [--no-encrypt-metadata] [--json]"
         );
         return ExitCode::from(2);
     };
@@ -1066,6 +1069,23 @@ pub(crate) fn redact_command(args: &[String]) -> ExitCode {
         }
         plan.fill = rgb;
     }
+    let protect_requested = flag_value(args, "--user-password").is_some()
+        || flag_value(args, "--owner-password").is_some();
+    let protect = if protect_requested {
+        match super::audit::build_protect_options(args) {
+            Ok(options) => Some(options),
+            Err(message) => {
+                eprintln!("torcular redact: {message}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        None
+    };
+    let crypto = torcular_engine::CryptoOptions {
+        input_password: password(args).map(str::to_owned),
+        protect,
+    };
     for spec in region_specs {
         match parse_redaction_region(spec) {
             Some(region) => plan.regions.push(region),
@@ -1085,14 +1105,14 @@ pub(crate) fn redact_command(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let document = match torcular_engine::Document::open(bytes) {
+    let document = match torcular_engine::Document::open_with(bytes, &engine_options(args)) {
         Ok(document) => document,
         Err(error) => {
             eprintln!("torcular redact: {path}: {error}");
             return ExitCode::from(2);
         }
     };
-    let (output, report) = match document.redact(&plan) {
+    let (output, report) = match document.redact_with(&plan, &crypto) {
         Ok(result) => result,
         Err(error) => {
             eprintln!("torcular redact: {path}: {error}");
@@ -1114,6 +1134,8 @@ pub(crate) fn redact_command(args: &[String]) -> ExitCode {
             "layers_removed": report.layers_removed,
             "objects_removed": report.objects_removed,
             "saved_incrementally": report.saved_incrementally,
+            "input_encrypted": report.input_encrypted,
+            "output_encrypted": report.output_encrypted,
         });
         match serde_json::to_string_pretty(&record) {
             Ok(text) => println!("{text}"),
@@ -1124,7 +1146,7 @@ pub(crate) fn redact_command(args: &[String]) -> ExitCode {
         }
     } else {
         println!(
-            "pages: {}  operations: {}  annotations: {}  paths: {}  clipped: {}  image_pixels: {}  layers: {}  objects: {}  save: {}",
+            "pages: {}  operations: {}  annotations: {}  paths: {}  clipped: {}  image_pixels: {}  layers: {}  objects: {}  save: {}  encrypted: {}/{}",
             report.pages_touched,
             report.operations_removed,
             report.annotations_removed,
@@ -1137,7 +1159,9 @@ pub(crate) fn redact_command(args: &[String]) -> ExitCode {
                 "incremental"
             } else {
                 "full"
-            }
+            },
+            report.input_encrypted,
+            report.output_encrypted
         );
     }
     ExitCode::SUCCESS
