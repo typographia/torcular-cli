@@ -1006,7 +1006,8 @@ pub(crate) fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitC
         Measure::ON
     } else {
         Measure::OFF
-    };
+    }
+    .with_punctuation_compression(args.iter().any(|arg| arg == "--punctuation-compression"));
     let shaped_measure = measure.shaped
         && font_data
             .as_deref()
@@ -1355,6 +1356,7 @@ pub(crate) fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitC
                         size: size.max(5.0),
                         text: target,
                         shaped: shaped_measure,
+                        punctuation_compression: measure.compress_punctuation,
                         mcid: source_mcid,
                         cover: None,
                     });
@@ -1611,6 +1613,7 @@ pub(crate) fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitC
                         text: line.text.clone(),
                         cover: if index == 0 { cover } else { None },
                         shaped: shaped_measure,
+                        punctuation_compression: measure.compress_punctuation,
                         mcid,
                     });
                 }
@@ -1855,6 +1858,7 @@ pub(crate) fn translate_pdf(input: &str, output: &str, args: &[String]) -> ExitC
                             size: size.max(5.0),
                             text: target.to_string(),
                             shaped: shaped_measure,
+                            punctuation_compression: measure.compress_punctuation,
                             mcid: source_mcid,
                             cover: if surgical
                                 || graphic_kind.is_some()
@@ -2780,49 +2784,103 @@ pub(crate) fn unsupported_layout_reason(vertical: bool, rtl: bool, orientation: 
 }
 
 
-/// Flags lines that form a vertical CJK run: three or more consecutive
-/// single-glyph CJK lines set at the same x and stepping down the page.  Some
-/// PDFs set vertical writing without a vertical font mode, so the layout sees
-/// ordinary 0-degree lines; the geometry still makes the column obvious.
+fn vertical_cjk_line_glyphs(
+    layout: &torcular_layout::LayoutPage,
+    line: &torcular_layout::Line,
+) -> usize {
+    let text = line_text(layout, line);
+    let text = text.trim();
+    if text.is_empty()
+        || !text
+            .chars()
+            .all(|ch| is_cjk(ch) || is_cjk_punctuation(ch))
+    {
+        return 0;
+    }
+    let char_count = text.chars().count();
+    if char_count == 1 {
+        return usize::from(text.chars().all(is_cjk));
+    }
+    if line.orientation != 0 || char_count < 2 {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for run in layout.line_runs(line) {
+        for index in run.glyphs() {
+            let Some(glyph) = layout.glyph(index) else {
+                continue;
+            };
+            if glyph.glyph.is_blank() || glyph.glyph.is_invisible() {
+                continue;
+            }
+            let x = glyph.origin.x as f64 / 1_000_000.0;
+            let y = glyph.origin.y as f64 / 1_000_000.0;
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+            count += 1;
+        }
+    }
+    if count >= 2 && max_x - min_x <= 2.0 && max_y - min_y > max_x - min_x {
+        return count;
+    }
+    0
+}
+
+/// Flags lines that form a vertical CJK run: three or more CJK glyphs stacked
+/// at the same x and stepping down the page, either as single-glyph lines or
+/// as multi-glyph lines whose glyph origins share the column x.  Some PDFs set
+/// vertical writing without a vertical font mode, so the layout sees ordinary
+/// 0-degree lines; the geometry still makes the column obvious.
 pub(crate) fn vertical_cjk_lines(
     layout: &torcular_layout::LayoutPage,
     block: &torcular_layout::Block,
 ) -> Vec<bool> {
     let mut flags = vec![false; block.lines.len()];
     let mut run_start = 0usize;
-    let mut run_len = 0usize;
+    let mut run_glyphs = 0usize;
+    let mut run_lines = 0usize;
     let mut prev_x: Option<f64> = None;
+    let flush = |flags: &mut Vec<bool>,
+                 run_start: usize,
+                 run_lines: usize,
+                 run_glyphs: usize| {
+        if run_glyphs >= 3 {
+            for flag in &mut flags[run_start..run_start + run_lines] {
+                *flag = true;
+            }
+        }
+    };
     for (index, line) in block.lines.iter().enumerate() {
-        let text = line_text(layout, line);
-        let text = text.trim();
-        let mut chars = text.chars();
-        let single = matches!((chars.next(), chars.next()), (Some(ch), None) if is_cjk(ch));
+        let glyphs = vertical_cjk_line_glyphs(layout, line);
         let x = line.bbox.left as f64 / 1_000_000.0;
-        if single && prev_x.map_or(true, |prev| (prev - x).abs() <= 2.0) {
-            if run_len == 0 {
+        if glyphs > 0 && prev_x.map_or(true, |prev| (prev - x).abs() <= 2.0) {
+            if run_lines == 0 {
                 run_start = index;
             }
-            run_len += 1;
+            run_glyphs += glyphs;
+            run_lines += 1;
             prev_x = Some(x);
-        } else if single {
+            continue;
+        }
+        flush(&mut flags, run_start, run_lines, run_glyphs);
+        if glyphs > 0 {
             run_start = index;
-            run_len = 1;
+            run_glyphs = glyphs;
+            run_lines = 1;
             prev_x = Some(x);
         } else {
-            if run_len >= 3 {
-                for flag in &mut flags[run_start..run_start + run_len] {
-                    *flag = true;
-                }
-            }
-            run_len = 0;
+            run_glyphs = 0;
+            run_lines = 0;
             prev_x = None;
         }
     }
-    if run_len >= 3 {
-        for flag in &mut flags[run_start..run_start + run_len] {
-            *flag = true;
-        }
-    }
+    flush(&mut flags, run_start, run_lines, run_glyphs);
     flags
 }
 
@@ -2875,15 +2933,37 @@ pub(crate) fn is_unit_token(value: &str) -> bool {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Measure {
     shaped: bool,
+    compress_punctuation: bool,
 }
 
 
 impl Measure {
-    const OFF: Measure = Measure { shaped: false };
-    const ON: Measure = Measure { shaped: true };
+    const OFF: Measure = Measure {
+        shaped: false,
+        compress_punctuation: false,
+    };
+    const ON: Measure = Measure {
+        shaped: true,
+        compress_punctuation: false,
+    };
 
-    /// Measures one run, preferring shaped advances only when asked.
-    pub(crate) fn width(self, font_data: &[u8], text: &str, size: f64) -> Option<f64> {
+    pub(crate) fn with_punctuation_compression(mut self, enabled: bool) -> Self {
+        self.compress_punctuation = enabled;
+        self
+    }
+
+    fn adjust(self, mut width: f64, text: &str, size: f64) -> f64 {
+        if self.compress_punctuation {
+            let count = text
+                .chars()
+                .filter(|ch| torcular_write::is_compressed_punctuation(*ch))
+                .count();
+            width -= count as f64 * size * 0.5;
+        }
+        width.max(0.0)
+    }
+
+    fn raw_width(self, font_data: &[u8], text: &str, size: f64) -> Option<f64> {
         if self.shaped {
             torcular_write::shaping::measure_text_width_shaped(font_data, text, size)
         } else {
@@ -2891,11 +2971,18 @@ impl Measure {
         }
     }
 
+    /// Measures one run, preferring shaped advances only when asked.
+    pub(crate) fn width(self, font_data: &[u8], text: &str, size: f64) -> Option<f64> {
+        self.raw_width(font_data, text, size)
+            .map(|width| self.adjust(width, text, size))
+    }
+
     /// [`Measure::width`] with the standard Helvetica metrics as the last resort.
     pub(crate) fn width_or_standard(self, font_data: Option<&[u8]>, text: &str, size: f64) -> f64 {
-        font_data
-            .and_then(|data| self.width(data, text, size))
-            .unwrap_or_else(|| torcular_write::measure_standard_text_width(text, size))
+        let width = font_data
+            .and_then(|data| self.raw_width(data, text, size))
+            .unwrap_or_else(|| torcular_write::measure_standard_text_width(text, size));
+        self.adjust(width, text, size)
     }
 }
 
@@ -4009,6 +4096,26 @@ mod reflow_tests {
     }
 
     #[test]
+    fn punctuation_compression_halves_closing_punctuation_advance() {
+        let normal = wrap_text(Measure::OFF, None, "一，二", 10.0, 12.0);
+        let compressed = wrap_text(
+            Measure::OFF.with_punctuation_compression(true),
+            None,
+            "一，二",
+            10.0,
+            12.0,
+        );
+        assert_eq!(normal, vec!["一，".to_string(), "二".to_string()]);
+        assert_eq!(compressed, vec!["一，二".to_string()]);
+        assert_eq!(
+            Measure::OFF
+                .with_punctuation_compression(true)
+                .width_or_standard(None, "，", 10.0),
+            0.0
+        );
+    }
+
+    #[test]
     fn cjk_lines_never_start_with_a_closing_mark() {
         // A long ASCII-free run so the wrapping boundary lands on many
         // different glyphs, including the punctuation.
@@ -4181,6 +4288,142 @@ mod reflow_tests {
             !rects_overlap(draw, obstacle),
             "draw {draw:?} overlaps preserved {obstacle:?}"
         );
+    }
+
+    fn cjk_block_page(lines: &[(&str, &[(f64, f64)])]) -> (torcular_layout::LayoutPage, torcular_layout::Block) {
+        let mut page = torcular_layout::LayoutPage::new(
+            0,
+            torcular_layout::PageBox::default(),
+        );
+        let trm = [1_000_000, 0, 0, 1_000_000];
+        page.styles.push(torcular_layout::GlyphStyle {
+            trm,
+            font_size: 12_000_000,
+            font: 0,
+            text_object: 0,
+            show_object: 0,
+            mcid: 0,
+            marked: 0,
+            tfs: 12_000_000,
+            rise: 0,
+            italic_angle_mdeg: 0,
+            vertical: false,
+            fill_rgb: [0, 0, 0],
+            band_top: 8_000_000,
+            band_bottom: -4_000_000,
+            ink: [0; 4],
+            metric_bits: torcular_layout::GlyphStyle::compute_metrics(trm, false),
+        });
+        let mut block = torcular_layout::Block {
+            reading_order: 0,
+            bbox: torcular_layout::Rect::default(),
+            lines: Vec::new(),
+        };
+        for (index, (text, points)) in lines.iter().enumerate() {
+            let start = page.glyphs.len() as u32;
+            let mut min_x = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for &(x, y) in points.iter() {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+                page.glyphs.push(torcular_layout::GlyphCompact {
+                    text: torcular_layout::GlyphText::char(text.chars().next().unwrap_or('中')),
+                    char_code: 0,
+                    origin: [(x * 1_000_000.0) as i64, (y * 1_000_000.0) as i64],
+                    advance: [12_000_000, 0],
+                    pen_delta: [0, 0],
+                    shift: [0, 0],
+                    style: 0,
+                    dir: torcular_layout::TextDirection::Ltr,
+                    flags: torcular_layout::GlyphFlags::default(),
+                    text_flags: 0,
+                });
+                page.bboxes.push(torcular_layout::Rect::new(
+                    (x * 1_000_000.0) as i64,
+                    (y * 1_000_000.0) as i64,
+                    ((x + 12.0) * 1_000_000.0) as i64,
+                    ((y + 12.0) * 1_000_000.0) as i64,
+                ));
+            }
+            let run_start = page.runs.len() as u32;
+            page.runs.push(torcular_layout::TextRun {
+                text: (*text).to_string(),
+                font_id: 0,
+                font: std::sync::Arc::from("test"),
+                font_size: 12_000_000,
+                fill_rgb: [0, 0, 0],
+                tfs: 12_000_000,
+                italic_angle_mdeg: 0,
+                text_object: index as u32,
+                show_object: index as u32,
+                mcid: None,
+                marked: 0,
+                origin: torcular_layout::Point::new(
+                    (min_x * 1_000_000.0) as i64,
+                    (max_y * 1_000_000.0) as i64,
+                ),
+                advance: torcular_layout::Point::new(12_000_000, 0),
+                dir: torcular_layout::TextDirection::Ltr,
+                vertical: false,
+                rise: 0,
+                band_top: 8_000_000,
+                band_bottom: -4_000_000,
+                orientation: 0,
+                glyph_start: start,
+                glyph_len: points.len() as u32,
+                pending_space: false,
+                spaces: [0, 0],
+                compact: false,
+            });
+            let bbox = torcular_layout::Rect::new(
+                (min_x * 1_000_000.0) as i64,
+                (min_y * 1_000_000.0) as i64,
+                ((max_x + 12.0) * 1_000_000.0) as i64,
+                ((max_y + 12.0) * 1_000_000.0) as i64,
+            );
+            block.lines.push(torcular_layout::Line {
+                baseline: (max_y * 1_000_000.0) as i64,
+                orientation: 0,
+                bbox,
+                run_start,
+                run_len: 1,
+                mcid_start: 0,
+                mcid_len: 0,
+                text: (*text).to_string(),
+            });
+        }
+        block.bbox = block
+            .lines
+            .iter()
+            .fold(torcular_layout::Rect::default(), |acc, line| acc.union(line.bbox));
+        (page, block)
+    }
+
+    #[test]
+    fn vertical_cjk_detection_handles_multi_glyph_stacked_lines() {
+        let (page, block) = cjk_block_page(&[
+            ("中", &[(100.0, 100.0)]),
+            ("文", &[(100.0, 88.0)]),
+            ("字", &[(100.0, 76.0)]),
+        ]);
+        assert_eq!(vertical_cjk_lines(&page, &block), vec![true, true, true]);
+
+        let (page, block) = cjk_block_page(&[("中文字", &[(100.0, 100.0), (100.0, 88.0), (100.0, 76.0)])]);
+        assert_eq!(vertical_cjk_lines(&page, &block), vec![true]);
+
+        let (page, block) = cjk_block_page(&[
+            ("中文字", &[(100.0, 100.0), (112.0, 100.0), (124.0, 100.0)]),
+            ("横排版", &[(100.0, 88.0), (112.0, 88.0), (124.0, 88.0)]),
+            ("不误判", &[(100.0, 76.0), (100.0, 76.0), (100.0, 76.0)]),
+        ]);
+        assert_eq!(vertical_cjk_lines(&page, &block), vec![false, false, false]);
+
+        let (page, block) = cjk_block_page(&[("中文", &[(100.0, 100.0), (100.0, 88.0)])]);
+        assert_eq!(vertical_cjk_lines(&page, &block), vec![false]);
     }
 
     #[test]

@@ -151,7 +151,7 @@ Usage:
                                         append a text overlay (M3/M4)
   torcular translate <in> <out> --map MAP.json [--font FONT.ttf]
                      [--font-dir DIR] [--reflow] [--bilingual] [--in-place]
-                     [--surgical] [--shaped-measure] [--xfa-datasets]
+                     [--surgical] [--shaped-measure] [--punctuation-compression] [--xfa-datasets]
                      [--incremental] [--pages N[-M],...] [--report FILE] [--dry-run] [--verify]
                      [--qa] [--qa-strict] [--qa-tolerance F] [--qa-dpi D]
                                         translation (M4)
@@ -159,6 +159,8 @@ Usage:
                      shaped advances instead of per-character ones, and paint
                      the same kern as TJ adjustments on plain one-to-one runs
                      (opt-in; ligatures and joined scripts stay unshaped)
+                     --punctuation-compression  compress closing CJK
+                     punctuation advances by 0.5 em in measurement and TJ paint
                      --qa renders source and output at one dpi and reports the
                      pixel diff outside the translated boxes plus per-placement IoU
   torcular translate-dual <in> <out> --font FONT.ttf [--seed N]
