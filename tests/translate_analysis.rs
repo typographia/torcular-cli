@@ -122,3 +122,53 @@ out.write_bytes(base64.b64decode(png))
     let _ = std::fs::remove_file(&helper);
     let _ = std::fs::remove_file(&output_pdf);
 }
+
+#[test]
+fn translate_dual_rejects_a_formula_that_fails_the_tex_render_gate() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&dir).expect("target tmp");
+    let analysis = dir.join("formula-gate-fail.json");
+    std::fs::write(
+        &analysis,
+        r#"{"pages":[{"page":1,"regions":[
+          {"label":"display_formula","bbox":[50,100,200,160],"order":0,
+           "latex":"bad \\\\frac","lines":[{"bbox":[50,100,200,160],"text":"bad"}]}
+        ]}]}"#,
+    )
+    .expect("write formula analysis");
+    let helper = dir.join("fake_tex_formula_fail.py");
+    std::fs::write(
+        &helper,
+        "import sys\nif '--check' in sys.argv:\n    sys.exit(1)\n",
+    )
+    .expect("write failing helper");
+    let output_pdf = dir.join("formula-gate-output.pdf");
+    let font = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../torcular-content/data/fonts/LiberationSans-Regular.ttf"
+    );
+    let result = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("translate-dual")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/tricky.pdf"
+        ))
+        .arg(&output_pdf)
+        .arg("--font")
+        .arg(font)
+        .arg("--analysis")
+        .arg(&analysis)
+        .arg("--tex-formula")
+        .arg("--tex-formula-script")
+        .arg(&helper)
+        .arg("--mock")
+        .arg("shift")
+        .output()
+        .expect("run torcular translate-dual");
+    assert!(!result.status.success(), "failed formula render must not pass");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("failed TeX render gate"), "{stderr}");
+    assert!(!output_pdf.exists(), "failed formula must not write output");
+    let _ = std::fs::remove_file(&analysis);
+    let _ = std::fs::remove_file(&helper);
+}
