@@ -766,8 +766,15 @@ pub(crate) fn pages_command(args: &[String]) -> ExitCode {
 pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
     let document_timestamp = args.iter().any(|arg| arg == "--document-timestamp");
     let key_path = flag_value(args, "--sign");
-    if key_path.is_none() && !document_timestamp {
-        eprintln!("torcular signatures: --sign KEY.pem or --document-timestamp is required");
+    let pkcs12_path = flag_value(args, "--pkcs12");
+    if key_path.is_none() && pkcs12_path.is_none() && !document_timestamp {
+        eprintln!(
+            "torcular signatures: --sign KEY.pem, --pkcs12 FILE.pfx or --document-timestamp is required"
+        );
+        return ExitCode::from(2);
+    }
+    if key_path.is_some() && pkcs12_path.is_some() {
+        eprintln!("torcular signatures: --sign and --pkcs12 are mutually exclusive");
         return ExitCode::from(2);
     }
     let Some(output_path) = flag_value(args, "--out") else {
@@ -781,25 +788,58 @@ pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let key_pem = match key_path {
-        Some(key_path) => match std::fs::read_to_string(key_path) {
-            Ok(pem) => pem,
+    let (key_pem, cert_pem, chain_pem) = if let Some(pkcs12_path) = pkcs12_path {
+        if flag_value(args, "--cert").is_some() {
+            eprintln!("torcular signatures: --cert cannot be combined with --pkcs12");
+            return ExitCode::from(2);
+        }
+        let bundle = match std::fs::read(pkcs12_path) {
+            Ok(bytes) => bytes,
             Err(error) => {
-                eprintln!("torcular signatures: {key_path}: {error}");
+                eprintln!("torcular signatures: {pkcs12_path}: {error}");
                 return ExitCode::from(2);
             }
-        },
-        None => String::new(),
-    };
-    let cert_pem = match flag_value(args, "--cert") {
-        Some(cert_path) => match std::fs::read_to_string(cert_path) {
-            Ok(pem) => Some(pem),
+        };
+        let password = flag_value(args, "--pkcs12-password");
+        let recipient = match torcular_content::pubsec::PubSecRecipient::from_bundle_with_password(
+            &bundle, password,
+        ) {
+            Ok(recipient) => recipient,
             Err(error) => {
-                eprintln!("torcular signatures: {cert_path}: {error}");
+                eprintln!("torcular signatures: {pkcs12_path}: {error}");
                 return ExitCode::from(2);
             }
-        },
-        None => None,
+        };
+        let identity = match recipient.signing_identity_pem() {
+            Ok(identity) => identity,
+            Err(error) => {
+                eprintln!("torcular signatures: {pkcs12_path}: {error}");
+                return ExitCode::from(2);
+            }
+        };
+        (identity.key_pkcs8_pem, Some(identity.cert_pem), identity.chain_pem)
+    } else {
+        let key_pem = match key_path {
+            Some(key_path) => match std::fs::read_to_string(key_path) {
+                Ok(pem) => pem,
+                Err(error) => {
+                    eprintln!("torcular signatures: {key_path}: {error}");
+                    return ExitCode::from(2);
+                }
+            },
+            None => String::new(),
+        };
+        let cert_pem = match flag_value(args, "--cert") {
+            Some(cert_path) => match std::fs::read_to_string(cert_path) {
+                Ok(pem) => Some(pem),
+                Err(error) => {
+                    eprintln!("torcular signatures: {cert_path}: {error}");
+                    return ExitCode::from(2);
+                }
+            },
+            None => None,
+        };
+        (key_pem, cert_pem, Vec::new())
     };
     let rect = match flag_value(args, "--rect") {
         Some(spec) => match parse_box_rect(spec) {
@@ -876,11 +916,11 @@ pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let mut signed = if key_path.is_some() {
+    let mut signed = if !key_pem.is_empty() {
         let request = torcular_engine::SignRequest {
             key_pkcs8_pem: key_pem,
             cert_pem,
-            chain_pem: Vec::new(),
+            chain_pem,
             reason: flag_value(args, "--reason").map(str::to_string),
             location: flag_value(args, "--location").map(str::to_string),
             contact: flag_value(args, "--contact").map(str::to_string),

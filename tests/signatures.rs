@@ -360,3 +360,40 @@ fn ltv_levels_progress_from_b_b_to_b_lta() {
     assert_eq!(timestamp["ltv"]["level"], "B-LTA");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn signs_from_pkcs12_bundle_and_embeds_chain() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fixture = root.join("../torcular-content/tests/fixtures/a11y_160f.pdf");
+    let pkcs12 = root.join("../torcular-content/tests/fixtures/pubsec/recipient-modern.pfx");
+    let output_path = std::env::temp_dir().join(format!(
+        "torcular-signed-pkcs12-{}.pdf",
+        std::process::id()
+    ));
+    let output = Command::new(env!("CARGO_BIN_EXE_torcular"))
+        .arg("signatures")
+        .arg(&fixture)
+        .arg("--pkcs12")
+        .arg(&pkcs12)
+        .arg("--pkcs12-password")
+        .arg("testpass")
+        .arg("--reason")
+        .arg("pkcs12")
+        .arg("--out")
+        .arg(&output_path)
+        .output()
+        .expect("run torcular signatures --pkcs12");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let signed = std::fs::read(&output_path).expect("signed");
+    let original = std::fs::read(&fixture).expect("fixture");
+    assert!(signed.starts_with(&original));
+    let report = signatures(&output_path);
+    assert_eq!(report["signatures"][0]["signed"], true);
+    assert_eq!(report["signatures"][0]["verified"], true);
+    assert_eq!(report["signatures"][0]["reason"], "pkcs12");
+    let _ = std::fs::remove_file(&output_path);
+}

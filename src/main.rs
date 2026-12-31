@@ -58,6 +58,7 @@ Usage:
                     [--json] [--trust-store FILE] [--ocsp DER]...
                     [--trust-sha256 HASH]...
   torcular signatures <file> --sign KEY.pem [--cert CERT.pem] --out PDF
+                    [--pkcs12 FILE.pfx [--pkcs12-password P]]
                     [--reason R] [--location L] [--contact C] [--field NAME]
                     [--name FIELD] [--rect L,B,R,T]
                     [--tsa-key KEY.pem --tsa-cert CERT.pem]  (PAdES B-T)
@@ -372,9 +373,9 @@ fn main() -> ExitCode {
         },
         Some("signatures") => match args.get(1) {
             Some(path)
-                if args
-                    .iter()
-                    .any(|arg| arg == "--sign" || arg == "--document-timestamp") =>
+                if args.iter().any(|arg| {
+                    arg == "--sign" || arg == "--pkcs12" || arg == "--document-timestamp"
+                }) =>
             {
                 #[cfg(feature = "edit")]
                 {
