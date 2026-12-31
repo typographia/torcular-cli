@@ -880,6 +880,7 @@ pub(crate) fn sign_pdf(path: &str, args: &[String]) -> ExitCode {
         let request = torcular_engine::SignRequest {
             key_pkcs8_pem: key_pem,
             cert_pem,
+            chain_pem: Vec::new(),
             reason: flag_value(args, "--reason").map(str::to_string),
             location: flag_value(args, "--location").map(str::to_string),
             contact: flag_value(args, "--contact").map(str::to_string),
